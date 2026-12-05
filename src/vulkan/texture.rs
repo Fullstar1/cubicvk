@@ -1,0 +1,435 @@
+//! Procedural 16x16 pixel-art `VK_IMAGE_VIEW_TYPE_2D_ARRAY` texture generator & Vulkan uploader.
+//! Zero external PNG assets required and zero texture-atlas edge bleeding.
+
+use anyhow::Result;
+use ash::vk;
+
+use crate::vulkan::buffer::GpuBuffer;
+use crate::vulkan::context::VkContext;
+use crate::world::block::{GLASS_VARIANT_BASE, GLASS_VARIANT_COUNT, TEX_LAYER_COUNT};
+
+const TEX_SIZE: u32 = 16;
+
+pub struct TextureArray {
+    pub image: vk::Image,
+    pub memory: vk::DeviceMemory,
+    pub view: vk::ImageView,
+    pub sampler: vk::Sampler,
+}
+
+impl TextureArray {
+    pub fn create_procedural(ctx: &VkContext) -> Result<Self> {
+        let pixels = generate_pixels();
+        let staging = GpuBuffer::new(
+            ctx,
+            pixels.len() as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        )?;
+        staging.write_host(ctx, &pixels)?;
+
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: TEX_SIZE,
+                height: TEX_SIZE,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(TEX_LAYER_COUNT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+
+        let image = unsafe { ctx.device.create_image(&img_info, None)? };
+        let req = unsafe { ctx.device.get_image_memory_requirements(image) };
+        let mem_type =
+            ctx.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = unsafe { ctx.device.allocate_memory(&alloc, None)? };
+        unsafe { ctx.device.bind_image_memory(image, memory, 0)? };
+
+        ctx.immediate_submit(|cmd| {
+            let sub = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .level_count(1)
+                .layer_count(TEX_LAYER_COUNT);
+
+            let to_dst = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .image(image)
+                .subresource_range(sub)];
+            unsafe {
+                ctx.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_dst,
+                );
+            }
+
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(
+                    vk::ImageSubresourceLayers::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .layer_count(TEX_LAYER_COUNT),
+                )
+                .image_extent(vk::Extent3D {
+                    width: TEX_SIZE,
+                    height: TEX_SIZE,
+                    depth: 1,
+                })];
+            unsafe {
+                ctx.device.cmd_copy_buffer_to_image(
+                    cmd,
+                    staging.buffer,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copy,
+                );
+            }
+
+            let to_shader = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .image(image)
+                .subresource_range(sub)];
+            unsafe {
+                ctx.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &to_shader,
+                );
+            }
+        })?;
+
+        staging.destroy(ctx);
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .subresource_range(
+                vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .level_count(1)
+                    .layer_count(TEX_LAYER_COUNT),
+            );
+        let view = unsafe { ctx.device.create_image_view(&view_info, None)? };
+
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        let sampler = unsafe { ctx.device.create_sampler(&sampler_info, None)? };
+
+        Ok(Self {
+            image,
+            memory,
+            view,
+            sampler,
+        })
+    }
+
+    pub fn destroy(self, ctx: &VkContext) {
+        unsafe {
+            ctx.device.destroy_sampler(self.sampler, None);
+            ctx.device.destroy_image_view(self.view, None);
+            ctx.device.destroy_image(self.image, None);
+            ctx.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+fn hash2(x: u32, y: u32, seed: u32) -> f32 {
+    let mut n = x
+        .wrapping_mul(374_761_393)
+        .wrapping_add(y.wrapping_mul(668_265_263))
+        .wrapping_add(seed.wrapping_mul(1_442_695_041));
+    n ^= n >> 13;
+    n = n.wrapping_mul(1_274_126_177);
+    (n ^ (n >> 16)) as f32 / u32::MAX as f32
+}
+
+fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, r: f32, g: f32, b: f32, a: f32) {
+    let i = ((layer * 256 + y * 16 + x) * 4) as usize;
+    buf[i] = r.clamp(0.0, 255.0) as u8;
+    buf[i + 1] = g.clamp(0.0, 255.0) as u8;
+    buf[i + 2] = b.clamp(0.0, 255.0) as u8;
+    buf[i + 3] = a.clamp(0.0, 255.0) as u8;
+}
+
+fn generate_pixels() -> Vec<u8> {
+    let mut buf = vec![0u8; (TEX_SIZE * TEX_SIZE * TEX_LAYER_COUNT * 4) as usize];
+
+    // Layer 2: Dirt
+    for y in 0..16 {
+        for x in 0..16 {
+            let n = hash2(x, y, 11);
+            let n2 = hash2(x >> 1, y >> 1, 29);
+            let (mut r, mut g, mut b) = (
+                134.0 + (n - 0.5) * 26.0 + (n2 - 0.5) * 14.0,
+                93.0 + (n - 0.5) * 20.0 + (n2 - 0.5) * 10.0,
+                61.0 + (n - 0.5) * 15.0 + (n2 - 0.5) * 8.0,
+            );
+            if n > 0.91 {
+                r = 122.0;
+                g = 116.0;
+                b = 109.0;
+            }
+            put(&mut buf, 2, x, y, r, g, b, 255.0);
+        }
+    }
+
+    // Layer 0: Grass Top
+    for y in 0..16 {
+        for x in 0..16 {
+            let n = hash2(x, y, 3);
+            let c = hash2(x >> 1, y >> 1, 7);
+            put(
+                &mut buf,
+                0,
+                x,
+                y,
+                88.0 + (n - 0.5) * 18.0 + (c - 0.5) * 14.0,
+                166.0 + (n - 0.5) * 24.0 + (c - 0.5) * 18.0,
+                62.0 + (n - 0.5) * 12.0,
+                255.0,
+            );
+        }
+    }
+
+    // Layer 1: Grass Side
+    const FRINGE: [u32; 16] = [3, 4, 4, 3, 2, 3, 5, 4, 3, 3, 4, 5, 3, 2, 3, 4];
+    for y in 0..16 {
+        for x in 0..16 {
+            let cut = FRINGE[x as usize];
+            if y < cut {
+                let n = hash2(x, y, 37);
+                let s = if y + 1 == cut { 0.86 } else { 1.0 };
+                put(
+                    &mut buf,
+                    1,
+                    x,
+                    y,
+                    (86.0 + (n - 0.5) * 16.0) * s,
+                    (162.0 + (n - 0.5) * 22.0) * s,
+                    (59.0 + (n - 0.5) * 10.0) * s,
+                    255.0,
+                );
+            } else {
+                let di = ((2 * 256 + y * 16 + x) * 4) as usize;
+                let sh = if y == cut { 0.74 } else { 1.0 };
+                put(
+                    &mut buf,
+                    1,
+                    x,
+                    y,
+                    buf[di] as f32 * sh,
+                    buf[di + 1] as f32 * sh,
+                    buf[di + 2] as f32 * sh,
+                    255.0,
+                );
+            }
+        }
+    }
+
+    // Layer 3: Stone
+    for y in 0..16 {
+        let band = (y as f32 * 0.95).sin() * 4.5;
+        for x in 0..16 {
+            let n = hash2(x, y, 53);
+            let st = hash2(x >> 2, y, 61);
+            let v = 131.0 + band + (n - 0.5) * 16.0 + (st - 0.5) * 16.0;
+            put(&mut buf, 3, x, y, v - 2.0, v + 1.0, v + 7.0, 255.0);
+        }
+    }
+
+    // Layer 4: Cobblestone
+    for y in 0..16 {
+        for x in 0..16 {
+            let row = y >> 2;
+            let shift = (row & 1) * 3;
+            let sx = (x + shift) & 15;
+            let n = hash2(x, y, 71);
+            let seam = (y & 3) == 3 || (sx % 5 == 4);
+            let v = if seam {
+                72.0 + (n - 0.5) * 12.0
+            } else {
+                let cell = hash2(sx / 5, row, 79);
+                114.0 + cell * 34.0 + (n - 0.5) * 14.0
+            };
+            put(&mut buf, 4, x, y, v - 1.0, v + 1.0, v + 5.0, 255.0);
+        }
+    }
+
+    // Layer 5 & 6: Oak Log Side & Top
+    for y in 0..16 {
+        for x in 0..16 {
+            let col = hash2(x, 0, 83);
+            let grain = hash2(x, y >> 1, 89);
+            let ridge = match x % 4 {
+                0 => -16.0,
+                2 => 10.0,
+                _ => 0.0,
+            } + (col - 0.5) * 18.0;
+            let g = ridge + (grain - 0.5) * 16.0;
+            put(&mut buf, 5, x, y, 104.0 + g, 77.0 + g * 0.78, 49.0 + g * 0.55, 255.0);
+
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let n = hash2(x, y, 97);
+            if dx.abs().max(dy.abs()) > 6.4 {
+                let v = (n - 0.5) * 16.0;
+                put(&mut buf, 6, x, y, 96.0 + v, 70.0 + v * 0.75, 45.0 + v * 0.55, 255.0);
+            } else {
+                let ring = if (dx.hypot(dy) * 2.55).sin() > 0.15 { 10.0 } else { -11.0 };
+                let v = ring + (n - 0.5) * 10.0;
+                put(&mut buf, 6, x, y, 178.0 + v, 141.0 + v * 0.82, 92.0 + v * 0.62, 255.0);
+            }
+        }
+    }
+
+    // Layer 7: Oak Planks
+    for y in 0..16 {
+        let board = y >> 2;
+        let ly = y & 3;
+        let joint = (board * 7 + 4) % 16;
+        let tint = if board % 2 == 0 { 5.0 } else { -5.0 };
+        for x in 0..16 {
+            let n = hash2(x, y, 107);
+            if ly == 3 || x == joint {
+                put(&mut buf, 7, x, y, 126.0, 92.0, 54.0, 255.0);
+            } else {
+                let v = (if ly == 0 { 11.0 } else { 0.0 }) + tint + (n - 0.5) * 10.0;
+                put(&mut buf, 7, x, y, 189.0 + v, 145.0 + v * 0.8, 89.0 + v * 0.56, 255.0);
+            }
+        }
+    }
+
+    // Layer 8: Terracotta Brick
+    for y in 0..16 {
+        let row = y >> 2;
+        let ly = y & 3;
+        let shift = (row & 1) * 4;
+        for x in 0..16 {
+            let sx = (x + shift) & 15;
+            let n = hash2(x, y, 131);
+            if ly == 3 || (sx & 7) == 7 {
+                let m = 204.0 + (n - 0.5) * 12.0;
+                put(&mut buf, 8, x, y, m, m - 7.0, m - 16.0, 255.0);
+            } else {
+                let bid = hash2(sx >> 3, row, 137);
+                let t = (bid - 0.5) * 24.0 + (n - 0.5) * 12.0 + if ly == 0 { 12.0 } else { 0.0 };
+                put(&mut buf, 8, x, y, 166.0 + t, 77.0 + t * 0.48, 56.0 + t * 0.36, 255.0);
+            }
+        }
+    }
+
+    // Layer 9: Framed Glass
+    for y in 0..16 {
+        for x in 0..16 {
+            let border = x == 0 || x == 15 || y == 0 || y == 15;
+            let rim = x == 1 || x == 14 || y == 1 || y == 14;
+            let glint = matches!((x, y), (3, 4) | (4, 3) | (3, 5) | (5, 3) | (11, 12) | (12, 11));
+            if border {
+                put(&mut buf, 9, x, y, 152.0, 206.0, 224.0, 255.0);
+            } else if rim {
+                put(&mut buf, 9, x, y, 204.0, 238.0, 250.0, 210.0);
+            } else if glint {
+                put(&mut buf, 9, x, y, 240.0, 252.0, 255.0, 225.0);
+            } else {
+                put(&mut buf, 9, x, y, 165.0, 222.0, 242.0, 48.0);
+            }
+        }
+    }
+
+    // Layer 10: Amber Lamp
+    for y in 0..16 {
+        for x in 0..16 {
+            let edge = x == 0 || x == 15 || y == 0 || y == 15;
+            if edge {
+                put(&mut buf, 10, x, y, 78.0, 56.0, 42.0, 255.0);
+            } else {
+                let d = (x as f32 - 7.5).hypot(y as f32 - 7.5) / 8.5;
+                let glow = (1.0 - d * 0.58).max(0.0);
+                put(
+                    &mut buf,
+                    10,
+                    x,
+                    y,
+                    230.0 + glow * 25.0,
+                    140.0 + glow * 95.0,
+                    42.0 + glow * 105.0,
+                    255.0,
+                );
+            }
+        }
+    }
+
+    // Layers 19..34: Connectable glass edge-frame variants (bit0=left, bit1=right,
+    // bit2=bottom, bit3=top). mask=0 renders as a pure translucent pane (fully connected).
+    for mask in 0..GLASS_VARIANT_COUNT {
+        let layer = GLASS_VARIANT_BASE + mask;
+        let left_f = (mask & 0x1) != 0;
+        let right_f = (mask & 0x2) != 0;
+        let bottom_f = (mask & 0x4) != 0;
+        let top_f = (mask & 0x8) != 0;
+        for y in 0..16 {
+            for x in 0..16 {
+                let frame_edge = (left_f && x < 2)
+                    || (right_f && x >= 14)
+                    || (bottom_f && y >= 14)
+                    || (top_f && y < 2);
+                if frame_edge {
+                    let bevel = (left_f && x == 2)
+                        || (right_f && x == 13)
+                        || (bottom_f && y == 13)
+                        || (top_f && y == 2);
+                    if bevel {
+                        put(&mut buf, layer, x, y, 204.0, 238.0, 250.0, 230.0);
+                    } else {
+                        put(&mut buf, layer, x, y, 152.0, 206.0, 224.0, 255.0);
+                    }
+                } else {
+                    let glint = mask != 0
+                        && matches!(
+                            (x, y),
+                            (3, 4) | (4, 3) | (3, 5) | (5, 3) | (11, 12) | (12, 11)
+                        );
+                    if glint {
+                        put(&mut buf, layer, x, y, 240.0, 252.0, 255.0, 225.0);
+                    } else {
+                        put(&mut buf, layer, x, y, 165.0, 222.0, 242.0, 48.0);
+                    }
+                }
+            }
+        }
+    }
+
+    buf
+}

@@ -1,0 +1,64 @@
+#version 450
+
+layout(set = 0, binding = 0) uniform sampler2DArray u_textures;
+
+layout(push_constant) uniform PushConstants {
+    mat4 view_proj;
+    vec4 cam_pos_fog_start;
+    vec4 sun_dir_fog_end;
+    vec4 params; // x = alpha_cutoff
+} pc;
+
+layout(location = 0) in vec2 in_uv;
+layout(location = 1) in float in_layer;
+layout(location = 2) in float in_face;
+layout(location = 3) in float in_emissive;
+layout(location = 4) in float in_ao;
+layout(location = 5) in vec3 in_world_pos;
+
+layout(location = 0) out vec4 out_color;
+
+const vec3 NORMALS[6] = vec3[6](
+    vec3( 0.0,  1.0,  0.0),
+    vec3( 0.0, -1.0,  0.0),
+    vec3( 1.0,  0.0,  0.0),
+    vec3(-1.0,  0.0,  0.0),
+    vec3( 0.0,  0.0,  1.0),
+    vec3( 0.0,  0.0, -1.0)
+);
+
+void main() {
+    vec2 uv = clamp(in_uv, 0.001, 0.999);
+    vec4 albedo = texture(u_textures, vec3(uv, floor(in_layer + 0.5)));
+    if (albedo.a < pc.params.x) {
+        discard;
+    }
+
+    int fi = clamp(int(floor(in_face + 0.5)), 0, 5);
+    vec3 n = NORMALS[fi];
+    vec3 sun_dir = normalize(pc.sun_dir_fog_end.xyz);
+
+    float ndl = max(dot(n, sun_dir), 0.0);
+    float hemi = n.y * 0.5 + 0.5;
+    vec3 ambient = mix(vec3(0.42, 0.46, 0.54), vec3(0.66, 0.78, 0.94), hemi);
+    vec3 sun_light = vec3(1.06, 0.99, 0.88) * ndl * 0.62;
+    float face_boost = (fi == 0) ? 1.04 : (fi == 1) ? 0.70 : (fi == 2 || fi == 3) ? 0.92 : 0.84;
+    float ao_shade = mix(1.0, in_ao, 0.92);
+
+    vec3 lit = albedo.rgb * (ambient * 0.78 + sun_light) * face_boost * ao_shade;
+    if (in_emissive > 0.5) {
+        lit = mix(lit, albedo.rgb * vec3(1.18, 1.06, 0.88), 0.82);
+    }
+
+    vec3 view_vec = in_world_pos - pc.cam_pos_fog_start.xyz;
+    float dist = length(view_vec);
+    float fog_t = smoothstep(pc.cam_pos_fog_start.w, pc.sun_dir_fog_end.w, dist);
+    vec3 vdir = view_vec / max(dist, 0.0001);
+    float sun_glow = pow(max(dot(vdir, sun_dir), 0.0), 3.0);
+    vec3 fog_col = mix(vec3(0.79, 0.90, 0.99), vec3(0.95, 0.93, 0.86), sun_glow * 0.35);
+    lit = mix(lit, fog_col, fog_t);
+
+    // Subtle filmic highlight roll-off
+    lit = (lit / (vec3(1.0) + lit * 0.14)) * 1.11;
+    out_color = vec4(lit, albedo.a);
+}

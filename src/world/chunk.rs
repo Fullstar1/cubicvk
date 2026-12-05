@@ -1,0 +1,208 @@
+//! True 16x16x16 cubic chunks indexed by 3D integer coordinates `IVec3(cx, cy, cz)`.
+//! Avoids Minecraft's pillar-chunk limits (`16x384x16`):
+//! - 24x smaller single-edit remesh footprint (4,096 voxels vs 98,304)
+//! - Virtually unbounded vertical build/dig depth (`i32` chunk Y)
+//! - Zero GPU allocation for empty sky cubes or fully enclosed stone cubes
+
+use glam::IVec3;
+
+use crate::world::block::BlockId;
+
+pub const CHUNK_SIZE: usize = 16;
+pub const CHUNK_SIZE_I32: i32 = 16;
+pub const CHUNK_VOLUME: usize = CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE; // 4,096
+
+#[inline]
+pub const fn world_to_chunk_coord(w: i32) -> i32 {
+    w.div_euclid(CHUNK_SIZE_I32)
+}
+
+#[inline]
+pub const fn world_to_local_coord(w: i32) -> usize {
+    w.rem_euclid(CHUNK_SIZE_I32) as usize
+}
+
+#[inline]
+pub const fn world_to_chunk(pos: IVec3) -> IVec3 {
+    IVec3::new(
+        world_to_chunk_coord(pos.x),
+        world_to_chunk_coord(pos.y),
+        world_to_chunk_coord(pos.z),
+    )
+}
+
+#[inline]
+pub const fn local_index(lx: usize, ly: usize, lz: usize) -> usize {
+    (ly << 8) | (lz << 4) | lx
+}
+
+/// Deterministic flat terrain layers:
+/// - `y > 0`: Air
+/// - `y == 0`: Grass
+/// - `-3 <= y <= -1`: Dirt
+/// - `y <= -4`: Stone (unbounded downward)
+#[inline]
+pub const fn flat_terrain_block(wy: i32) -> BlockId {
+    if wy > 0 {
+        BlockId::Air
+    } else if wy == 0 {
+        BlockId::Grass
+    } else if wy >= -3 {
+        BlockId::Dirt
+    } else {
+        BlockId::Stone
+    }
+}
+
+pub struct CubicChunk {
+    pub coord: IVec3,
+    pub blocks: Box<[BlockId; CHUNK_VOLUME]>,
+    pub solid_count: u16,
+    pub opaque_count: u16,
+    pub dirty: bool,
+    pub modified: bool,
+    /// Visual highlight countdown (seconds) when displaying cubic chunk borders.
+    pub remesh_flash: f32,
+}
+
+impl CubicChunk {
+    pub fn new_flat(coord: IVec3) -> Self {
+        let mut blocks = Box::new([BlockId::Air; CHUNK_VOLUME]);
+        let base_y = coord.y * CHUNK_SIZE_I32;
+        let mut solid_count: u16 = 0;
+        let mut opaque_count: u16 = 0;
+
+        if base_y > 0 {
+            // Pure sky cube: zero writes needed
+        } else if base_y + CHUNK_SIZE_I32 - 1 <= -4 {
+            // Pure deep underground stone cube
+            blocks.fill(BlockId::Stone);
+            solid_count = CHUNK_VOLUME as u16;
+            opaque_count = CHUNK_VOLUME as u16;
+        } else {
+            for ly in 0..CHUNK_SIZE {
+                let id = flat_terrain_block(base_y + ly as i32);
+                if id == BlockId::Air {
+                    continue;
+                }
+                let start = ly << 8;
+                blocks[start..start + 256].fill(id);
+                solid_count += 256;
+                if id.is_opaque() {
+                    opaque_count += 256;
+                }
+            }
+        }
+
+        Self {
+            coord,
+            blocks,
+            solid_count,
+            opaque_count,
+            dirty: true,
+            modified: false,
+            remesh_flash: 0.0,
+        }
+    }
+
+    pub fn from_saved(coord: IVec3, saved: Box<[BlockId; CHUNK_VOLUME]>) -> Self {
+        let mut solid_count = 0u16;
+        let mut opaque_count = 0u16;
+        for &b in saved.iter() {
+            if b.is_solid() {
+                solid_count += 1;
+            }
+            if b.is_opaque() {
+                opaque_count += 1;
+            }
+        }
+        Self {
+            coord,
+            blocks: saved,
+            solid_count,
+            opaque_count,
+            dirty: true,
+            modified: true,
+            remesh_flash: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, lx: usize, ly: usize, lz: usize) -> BlockId {
+        self.blocks[local_index(lx, ly, lz)]
+    }
+
+    pub fn set(&mut self, lx: usize, ly: usize, lz: usize, id: BlockId) -> bool {
+        let idx = local_index(lx, ly, lz);
+        let prev = self.blocks[idx];
+        if prev == id {
+            return false;
+        }
+        if prev.is_solid() {
+            self.solid_count -= 1;
+        }
+        if prev.is_opaque() {
+            self.opaque_count -= 1;
+        }
+        if id.is_solid() {
+            self.solid_count += 1;
+        }
+        if id.is_opaque() {
+            self.opaque_count += 1;
+        }
+        self.blocks[idx] = id;
+        self.dirty = true;
+        self.modified = true;
+        true
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.solid_count == 0
+    }
+
+    #[inline]
+    pub const fn is_fully_opaque(&self) -> bool {
+        self.opaque_count as usize == CHUNK_VOLUME
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_world_coords_map_cleanly_to_cubic_chunks() {
+        assert_eq!(world_to_chunk_coord(0), 0);
+        assert_eq!(world_to_chunk_coord(15), 0);
+        assert_eq!(world_to_chunk_coord(16), 1);
+        assert_eq!(world_to_chunk_coord(-1), -1);
+        assert_eq!(world_to_chunk_coord(-16), -1);
+        assert_eq!(world_to_chunk_coord(-17), -2);
+
+        assert_eq!(world_to_local_coord(-1), 15);
+        assert_eq!(world_to_local_coord(-16), 0);
+        assert_eq!(world_to_local_coord(16), 0);
+    }
+
+    #[test]
+    fn flat_terrain_strata_and_uniform_counts() {
+        let sky = CubicChunk::new_flat(IVec3::new(0, 1, 0));
+        assert!(sky.is_empty());
+
+        let surface = CubicChunk::new_flat(IVec3::new(0, 0, 0));
+        assert_eq!(surface.solid_count, 256); // Only y = 0 grass layer
+        assert_eq!(surface.get(4, 0, 9), BlockId::Grass);
+        assert_eq!(surface.get(4, 1, 9), BlockId::Air);
+
+        let below = CubicChunk::new_flat(IVec3::new(0, -1, 0));
+        assert!(below.is_fully_opaque());
+        assert_eq!(below.get(0, 15, 0), BlockId::Dirt); // wy = -1
+        assert_eq!(below.get(0, 13, 0), BlockId::Dirt); // wy = -3
+        assert_eq!(below.get(0, 12, 0), BlockId::Stone); // wy = -4
+
+        let deep = CubicChunk::new_flat(IVec3::new(0, -20, 0));
+        assert!(deep.is_fully_opaque());
+        assert_eq!(deep.get(8, 8, 8), BlockId::Stone);
+    }
+}

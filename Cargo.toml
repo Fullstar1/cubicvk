@@ -1,0 +1,24 @@
+[package]
+name = "cubicvk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Minecraft-inspired voxel sandbox built with Rust, raw Vulkan (ash), and true 16x16x16 cubic chunks"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.95"
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "debug"] }
+ash-window = "0.13.0"
+bytemuck = { version = "1.21.0", features = ["derive"] }
+env_logger = "0.11.6"
+glam = "0.29.2"
+log = "0.4.25"
+raw-window-handle = "0.6.2"
+winit = "0.30.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

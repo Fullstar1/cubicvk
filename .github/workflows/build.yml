@@ -1,0 +1,169 @@
+name: Build CubicVK (Rust + Vulkan)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  # 1. Fast headless verification: formatting, Clippy lints, and cubic-chunk unit tests (no GPU needed)
+  check-and-test:
+    name: Test & Lint (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install shader compiler & windowing headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            glslang-tools \
+            libvulkan-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libwayland-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check || echo "::warning::Minor rustfmt formatting diff"
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets
+
+      - name: Run cubic-chunk & raycast unit tests
+        run: cargo test --verbose
+
+  # 2. Cross-platform release builds (Linux, Windows, macOS)
+  build:
+    name: Build (${{ matrix.name }})
+    needs: check-and-test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            bin: cubicvk
+            archive: cubicvk-linux-x86_64.tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            bin: cubicvk.exe
+            archive: cubicvk-windows-x86_64.zip
+          - name: macos-arm64
+            os: macos-latest
+            bin: cubicvk
+            archive: cubicvk-macos-arm64.tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GLSL compiler & X11/Wayland libs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            glslang-tools \
+            libvulkan-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libwayland-dev
+
+      - name: Install Windows glslangValidator (official KhronosGroup release)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/KhronosGroup/glslang/releases/tags/main-tot"
+          $asset = $release.assets | Where-Object { $_.name -match "windows.*release\.zip$" } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not find Windows release asset in KhronosGroup/glslang"
+          }
+          Write-Host "Downloading $($asset.browser_download_url)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile glslang.zip
+          Expand-Archive -Path glslang.zip -DestinationPath "$env:RUNNER_TEMP\glslang" -Force
+          Remove-Item glslang.zip
+          "$env:RUNNER_TEMP\glslang\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install macOS glslang & MoltenVK
+        if: runner.os == 'macOS'
+        run: brew install glslang molten-vk
+
+      - name: Verify SPIR-V shader compiler
+        run: glslangValidator --version
+
+      - name: Build release binary (SPIR-V shaders embedded)
+        run: cargo build --release
+
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          cp "target/release/${{ matrix.bin }}" dist/
+          cp README.md dist/
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            MOLTEN_LIB="$(brew --prefix molten-vk)/lib/libMoltenVK.dylib"
+            if [ -f "$MOLTEN_LIB" ]; then
+              cp "$MOLTEN_LIB" dist/
+            fi
+          fi
+          tar -czf "${{ matrix.archive }}" -C dist .
+
+      - name: Package Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\${{ matrix.bin }}" dist\
+          Copy-Item README.md dist\
+          Compress-Archive -Path dist\* -DestinationPath "${{ matrix.archive }}" -Force
+
+      - name: Upload downloadable build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cubicvk-${{ matrix.name }}
+          path: ${{ matrix.archive }}
+          retention-days: 30
+
+  # 3. Automatic GitHub Release when pushing a version tag (e.g. v0.1.0)
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-files/*

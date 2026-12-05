@@ -1,0 +1,273 @@
+//! Face-culled cubic chunk mesher with cross-chunk 4-neighbor baked Ambient Occlusion
+//! and AO-symmetric quad diagonal flipping.
+
+use bytemuck::{Pod, Zeroable};
+use glam::IVec3;
+
+use crate::world::block::{glass_edge_mask, glass_variant_layer, BlockId};
+use crate::world::chunk::{local_index, CubicChunk, CHUNK_SIZE_I32};
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct VoxelVertex {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
+    pub layer: f32,
+    pub packed_face: f32,
+    pub ao: f32,
+}
+
+#[derive(Default)]
+pub struct ChunkMeshData {
+    pub opaque_vertices: Vec<VoxelVertex>,
+    pub opaque_indices: Vec<u32>,
+    pub trans_vertices: Vec<VoxelVertex>,
+    pub trans_indices: Vec<u32>,
+}
+
+impl ChunkMeshData {
+    pub fn is_empty(&self) -> bool {
+        self.opaque_indices.is_empty() && self.trans_indices.is_empty()
+    }
+}
+
+struct FaceDef {
+    normal: [i32; 3],
+    corners: [[i32; 3]; 4],
+    uvs: [[f32; 2]; 4],
+    t_axes: [usize; 2],
+}
+
+const FACES: [FaceDef; 6] = [
+    // 0: +Y (top)
+    FaceDef {
+        normal: [0, 1, 0],
+        corners: [[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]],
+        uvs: [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        t_axes: [0, 2],
+    },
+    // 1: -Y (bottom)
+    FaceDef {
+        normal: [0, -1, 0],
+        corners: [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
+        uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        t_axes: [0, 2],
+    },
+    // 2: +X (east)
+    FaceDef {
+        normal: [1, 0, 0],
+        corners: [[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]],
+        uvs: [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        t_axes: [1, 2],
+    },
+    // 3: -X (west)
+    FaceDef {
+        normal: [-1, 0, 0],
+        corners: [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
+        uvs: [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        t_axes: [1, 2],
+    },
+    // 4: +Z (south)
+    FaceDef {
+        normal: [0, 0, 1],
+        corners: [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]],
+        uvs: [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        t_axes: [0, 1],
+    },
+    // 5: -Z (north)
+    FaceDef {
+        normal: [0, 0, -1],
+        corners: [[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]],
+        uvs: [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        t_axes: [0, 1],
+    },
+];
+
+const AO_CURVE: [f32; 4] = [0.46, 0.67, 0.84, 1.0];
+
+pub fn mesh_cubic_chunk<F, O>(
+    chunk: &CubicChunk,
+    sample_world: F,
+    neighbor_opaque: O,
+) -> ChunkMeshData
+where
+    F: Fn(IVec3) -> BlockId,
+    O: Fn(IVec3) -> bool,
+{
+    let mut out = ChunkMeshData::default();
+
+    // Fast-path 1: completely empty sky cube
+    if chunk.is_empty() {
+        return out;
+    }
+
+    // Fast-path 2: completely solid underground cube sealed by 6 fully opaque cubes
+    if chunk.is_fully_opaque()
+        && neighbor_opaque(chunk.coord + IVec3::X)
+        && neighbor_opaque(chunk.coord - IVec3::X)
+        && neighbor_opaque(chunk.coord + IVec3::Y)
+        && neighbor_opaque(chunk.coord - IVec3::Y)
+        && neighbor_opaque(chunk.coord + IVec3::Z)
+        && neighbor_opaque(chunk.coord - IVec3::Z)
+    {
+        return out;
+    }
+
+    let base = chunk.coord * CHUNK_SIZE_I32;
+    let get = |lx: i32, ly: i32, lz: i32| -> BlockId {
+        if (0..CHUNK_SIZE_I32).contains(&lx)
+            && (0..CHUNK_SIZE_I32).contains(&ly)
+            && (0..CHUNK_SIZE_I32).contains(&lz)
+        {
+            chunk.blocks[local_index(lx as usize, ly as usize, lz as usize)]
+        } else {
+            sample_world(base + IVec3::new(lx, ly, lz))
+        }
+    };
+
+    for ly in 0..CHUNK_SIZE_I32 {
+        for lz in 0..CHUNK_SIZE_I32 {
+            for lx in 0..CHUNK_SIZE_I32 {
+                let id = chunk.blocks[local_index(lx as usize, ly as usize, lz as usize)];
+                if id == BlockId::Air {
+                    continue;
+                }
+
+                let is_glass = id.is_transparent();
+                let is_emissive = id.is_emissive();
+                let (verts, indices) = if is_glass {
+                    (&mut out.trans_vertices, &mut out.trans_indices)
+                } else {
+                    (&mut out.opaque_vertices, &mut out.opaque_indices)
+                };
+
+                let wx = (base.x + lx) as f32;
+                let wy = (base.y + ly) as f32;
+                let wz = (base.z + lz) as f32;
+
+                for (fi, face) in FACES.iter().enumerate() {
+                    let [nx, ny, nz] = face.normal;
+                    let neighbor = get(lx + nx, ly + ny, lz + nz);
+
+                    if is_glass {
+                        if neighbor == id || neighbor.is_opaque() {
+                            continue;
+                        }
+                    } else if neighbor.is_opaque() {
+                        continue;
+                    }
+
+                    // Connectable glass: pick the edge-frame variant so adjacent glass panes
+                    // render as one continuous pane with a frame only on the outer perimeter.
+                    let layer = if is_glass {
+                        glass_variant_layer(glass_edge_mask(fi, get, lx, ly, lz)) as f32
+                    } else {
+                        id.face_layer(fi) as f32
+                    };
+                    let packed_face = (fi + if is_emissive { 8 } else { 0 }) as f32;
+                    let base_v = verts.len() as u32;
+                    let mut ao_levels = [3usize; 4];
+                    let [a1, a2] = face.t_axes;
+
+                    for c in 0..4 {
+                        let corner = face.corners[c];
+                        let ao = if !is_glass && !is_emissive {
+                            let s1 = if corner[a1] == 1 { 1 } else { -1 };
+                            let s2 = if corner[a2] == 1 { 1 } else { -1 };
+                            let mut d1 = [0i32; 3];
+                            let mut d2 = [0i32; 3];
+                            d1[a1] = s1;
+                            d2[a2] = s2;
+
+                            let o1 =
+                                usize::from(get(lx + nx + d1[0], ly + ny + d1[1], lz + nz + d1[2]).is_opaque());
+                            let o2 =
+                                usize::from(get(lx + nx + d2[0], ly + ny + d2[1], lz + nz + d2[2]).is_opaque());
+                            let oc = if o1 == 1 && o2 == 1 {
+                                1
+                            } else {
+                                usize::from(
+                                    get(
+                                        lx + nx + d1[0] + d2[0],
+                                        ly + ny + d1[1] + d2[1],
+                                        lz + nz + d1[2] + d2[2],
+                                    )
+                                    .is_opaque(),
+                                )
+                            };
+                            if o1 == 1 && o2 == 1 {
+                                0
+                            } else {
+                                3 - (o1 + o2 + oc)
+                            }
+                        } else {
+                            3
+                        };
+                        ao_levels[c] = ao;
+
+                        verts.push(VoxelVertex {
+                            pos: [
+                                wx + corner[0] as f32,
+                                wy + corner[1] as f32,
+                                wz + corner[2] as f32,
+                            ],
+                            uv: face.uvs[c],
+                            layer,
+                            packed_face,
+                            ao: AO_CURVE[ao],
+                        });
+                    }
+
+                    // Flip diagonal to prevent AO interpolation anisotropy
+                    if ao_levels[0] + ao_levels[2] < ao_levels[1] + ao_levels[3] {
+                        indices.extend_from_slice(&[
+                            base_v + 1,
+                            base_v + 2,
+                            base_v + 3,
+                            base_v + 1,
+                            base_v + 3,
+                            base_v,
+                        ]);
+                    } else {
+                        indices.extend_from_slice(&[
+                            base_v,
+                            base_v + 1,
+                            base_v + 2,
+                            base_v,
+                            base_v + 2,
+                            base_v + 3,
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::chunk::flat_terrain_block;
+
+    #[test]
+    fn sky_and_sealed_stone_chunks_produce_zero_triangles() {
+        let sky = CubicChunk::new_flat(IVec3::new(0, 2, 0));
+        let sky_mesh = mesh_cubic_chunk(&sky, |p| flat_terrain_block(p.y), |_| false);
+        assert!(sky_mesh.is_empty());
+
+        let deep = CubicChunk::new_flat(IVec3::new(0, -3, 0));
+        let deep_mesh = mesh_cubic_chunk(&deep, |p| flat_terrain_block(p.y), |_| true);
+        assert!(deep_mesh.is_empty());
+    }
+
+    #[test]
+    fn flat_surface_chunk_emits_only_top_256_quads() {
+        let surface = CubicChunk::new_flat(IVec3::new(0, 0, 0));
+        let mesh = mesh_cubic_chunk(&surface, |p| flat_terrain_block(p.y), |c| c.y < 0);
+        // Bottom faces culled against cy=-1 dirt; side faces culled against neighbor grass!
+        assert_eq!(mesh.opaque_indices.len(), 256 * 6);
+        assert_eq!(mesh.opaque_vertices.len(), 256 * 4);
+    }
+}

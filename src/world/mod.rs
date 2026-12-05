@@ -1,0 +1,330 @@
+pub mod block;
+pub mod chunk;
+pub mod mesher;
+pub mod raycast;
+
+use std::collections::{HashMap, HashSet};
+
+use glam::{IVec3, Vec3};
+
+use crate::world::block::BlockId;
+use crate::world::chunk::{
+    flat_terrain_block, world_to_chunk, world_to_local_coord, CubicChunk, CHUNK_SIZE,
+    CHUNK_SIZE_I32, CHUNK_VOLUME,
+};
+
+pub const HORIZ_RADIUS: i32 = 5;
+pub const VERT_RADIUS: i32 = 3;
+
+pub struct CubicWorld {
+    pub chunks: HashMap<IVec3, CubicChunk>,
+    pub dirty: HashSet<IVec3>,
+    saved_edits: HashMap<IVec3, Box<[BlockId; CHUNK_VOLUME]>>,
+    last_center: Option<IVec3>,
+}
+
+impl CubicWorld {
+    pub fn new(with_showcase: bool) -> Self {
+        let mut world = Self {
+            chunks: HashMap::new(),
+            dirty: HashSet::new(),
+            saved_edits: HashMap::new(),
+            last_center: None,
+        };
+        world.stream_around(Vec3::new(0.0, 2.0, 0.0));
+        if with_showcase {
+            world.stamp_showcase();
+        }
+        world
+    }
+
+    pub fn reset(&mut self, with_showcase: bool) -> Vec<IVec3> {
+        let removed: Vec<IVec3> = self.chunks.keys().copied().collect();
+        self.chunks.clear();
+        self.dirty.clear();
+        self.saved_edits.clear();
+        self.last_center = None;
+        self.stream_around(Vec3::new(0.0, 2.0, 0.0));
+        if with_showcase {
+            self.stamp_showcase();
+        }
+        removed
+    }
+
+    pub fn get_or_create(&mut self, coord: IVec3) -> &mut CubicChunk {
+        if !self.chunks.contains_key(&coord) {
+            let chunk = if let Some(saved) = self.saved_edits.remove(&coord) {
+                CubicChunk::from_saved(coord, saved)
+            } else {
+                CubicChunk::new_flat(coord)
+            };
+            self.chunks.insert(coord, chunk);
+            self.dirty.insert(coord);
+        }
+        self.chunks.get_mut(&coord).expect("chunk inserted above")
+    }
+
+    pub fn get_block(&self, pos: IVec3) -> BlockId {
+        let ccoord = world_to_chunk(pos);
+        match self.chunks.get(&ccoord) {
+            Some(c) => c.get(
+                world_to_local_coord(pos.x),
+                world_to_local_coord(pos.y),
+                world_to_local_coord(pos.z),
+            ),
+            None => flat_terrain_block(pos.y),
+        }
+    }
+
+    pub fn is_chunk_fully_opaque(&self, ccoord: IVec3) -> bool {
+        match self.chunks.get(&ccoord) {
+            Some(c) => c.is_fully_opaque(),
+            None => ccoord.y * CHUNK_SIZE_I32 + (CHUNK_SIZE_I32 - 1) <= 0,
+        }
+    }
+
+    /// Sets a block at any 3D coordinate `(x, y, z)` with unbounded vertical `cy`.
+    /// Only the single touched 16x16x16 cubic chunk is marked dirty (plus border neighbors
+    /// when the edit falls on local coordinate `0` or `15` so face culling & AO stay seamless).
+    pub fn set_block(&mut self, pos: IVec3, id: BlockId, flash: bool) -> bool {
+        let ccoord = world_to_chunk(pos);
+        let lx = world_to_local_coord(pos.x);
+        let ly = world_to_local_coord(pos.y);
+        let lz = world_to_local_coord(pos.z);
+
+        let changed = self.get_or_create(ccoord).set(lx, ly, lz, id);
+        if !changed {
+            return false;
+        }
+
+        if let Some(c) = self.chunks.get_mut(&ccoord) {
+            c.dirty = true;
+            if flash {
+                c.remesh_flash = 0.65;
+            }
+        }
+        self.dirty.insert(ccoord);
+
+        let dx_list: &[i32] = if lx == 0 {
+            &[-1, 0]
+        } else if lx == CHUNK_SIZE - 1 {
+            &[0, 1]
+        } else {
+            &[0]
+        };
+        let dy_list: &[i32] = if ly == 0 {
+            &[-1, 0]
+        } else if ly == CHUNK_SIZE - 1 {
+            &[0, 1]
+        } else {
+            &[0]
+        };
+        let dz_list: &[i32] = if lz == 0 {
+            &[-1, 0]
+        } else if lz == CHUNK_SIZE - 1 {
+            &[0, 1]
+        } else {
+            &[0]
+        };
+
+        for &dx in dx_list {
+            for &dy in dy_list {
+                for &dz in dz_list {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let ncoord = ccoord + IVec3::new(dx, dy, dz);
+                    if dy != 0 && dx == 0 && dz == 0 {
+                        self.get_or_create(ncoord);
+                    }
+                    if let Some(nc) = self.chunks.get_mut(&ncoord) {
+                        nc.dirty = true;
+                        if flash {
+                            nc.remesh_flash = 0.65;
+                        }
+                        self.dirty.insert(ncoord);
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
+    /// Streams 16x16x16 cubic chunks around the camera both horizontally and vertically.
+    /// Returns unloaded chunk coordinates whose Vulkan buffers should be freed.
+    pub fn stream_around(&mut self, pos: Vec3) -> Vec<IVec3> {
+        let center = world_to_chunk(pos.floor().as_ivec3());
+        if self.last_center == Some(center) {
+            return Vec::new();
+        }
+        self.last_center = Some(center);
+
+        let min_cy = (-2).min(center.y - VERT_RADIUS);
+        let max_cy = 1.max(center.y + VERT_RADIUS);
+
+        for cx in (center.x - HORIZ_RADIUS)..=(center.x + HORIZ_RADIUS) {
+            for cz in (center.z - HORIZ_RADIUS)..=(center.z + HORIZ_RADIUS) {
+                let d2 = (cx - center.x).pow(2) + (cz - center.z).pow(2);
+                if d2 > HORIZ_RADIUS * HORIZ_RADIUS + 2 {
+                    continue;
+                }
+                for cy in min_cy..=max_cy {
+                    self.get_or_create(IVec3::new(cx, cy, cz));
+                }
+            }
+        }
+
+        let unload_h2 = (HORIZ_RADIUS + 2).pow(2);
+        let unload_v = VERT_RADIUS + 3;
+        let to_remove: Vec<IVec3> = self
+            .chunks
+            .iter()
+            .filter_map(|(&coord, c)| {
+                let d = coord - center;
+                let far_h = d.x * d.x + d.z * d.z > unload_h2;
+                let far_v = d.y.abs() > unload_v && !(c.modified && d.y.abs() <= unload_v + 6);
+                (far_h || far_v).then_some(coord)
+            })
+            .collect();
+
+        for coord in &to_remove {
+            if let Some(c) = self.chunks.remove(coord) {
+                if c.modified {
+                    self.saved_edits.insert(*coord, c.blocks);
+                }
+            }
+            self.dirty.remove(coord);
+        }
+
+        to_remove
+    }
+
+    pub fn tick_flashes(&mut self, dt: f32) {
+        for c in self.chunks.values_mut() {
+            if c.remesh_flash > 0.0 {
+                c.remesh_flash = (c.remesh_flash - dt).max(0.0);
+            }
+        }
+    }
+
+    fn stamp_showcase(&mut self) {
+        // Stepped cutaway revealing Grass (y=0), Dirt (y=-1..-3), Stone (y=-4..-5)
+        for x in -9..=-3 {
+            for z in -9..=-4 {
+                self.set_block(IVec3::new(x, 0, z), BlockId::Air, false);
+                self.set_block(IVec3::new(x, -1, z), BlockId::Air, false);
+                if x <= -4 && z <= -5 {
+                    self.set_block(IVec3::new(x, -2, z), BlockId::Air, false);
+                    self.set_block(IVec3::new(x, -3, z), BlockId::Air, false);
+                }
+                if x <= -5 && z <= -6 {
+                    self.set_block(IVec3::new(x, -4, z), BlockId::Air, false);
+                    self.set_block(IVec3::new(x, -5, z), BlockId::Air, false);
+                }
+            }
+        }
+        self.set_block(IVec3::new(-9, -4, -9), BlockId::Lamp, false);
+
+        // Compact workshop pavilion + sky-seam tower crossing y=15 -> y=16 (cy=0 -> cy=1)
+        let ox = 4;
+        let oz = -11;
+        for x in ox..=ox + 6 {
+            for z in oz..=oz + 5 {
+                self.set_block(IVec3::new(x, 0, z), BlockId::Cobble, false);
+            }
+        }
+        for y in 1..=4 {
+            for x in ox..=ox + 6 {
+                for z in oz..=oz + 5 {
+                    let on_x = x == ox || x == ox + 6;
+                    let on_z = z == oz || z == oz + 5;
+                    if !on_x && !on_z {
+                        continue;
+                    }
+                    let id = if on_x && on_z {
+                        BlockId::Log
+                    } else if z == oz + 5 && (x == ox + 2 || x == ox + 3) && y <= 2 {
+                        BlockId::Air
+                    } else if (2..=3).contains(&y)
+                        && ((z == oz + 5 && x == ox + 5)
+                            || ((x == ox || x == ox + 6) && (z == oz + 2 || z == oz + 3)))
+                    {
+                        BlockId::Glass
+                    } else if y == 1 {
+                        BlockId::Brick
+                    } else {
+                        BlockId::Planks
+                    };
+                    self.set_block(IVec3::new(x, y, z), id, false);
+                }
+            }
+        }
+        for x in (ox - 1)..=(ox + 7) {
+            for z in (oz - 1)..=(oz + 6) {
+                let edge = x == ox - 1 || x == ox + 7 || z == oz - 1 || z == oz + 6;
+                self.set_block(
+                    IVec3::new(x, 5, z),
+                    if edge { BlockId::Brick } else { BlockId::Planks },
+                    false,
+                );
+            }
+        }
+
+        let tx = ox + 5;
+        let tz = oz + 1;
+        for y in 6..=17 {
+            let id = if y == 15 || y == 16 {
+                BlockId::Brick
+            } else if y % 3 == 0 {
+                BlockId::Cobble
+            } else {
+                BlockId::Stone
+            };
+            self.set_block(IVec3::new(tx, y, tz), id, false);
+        }
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                self.set_block(IVec3::new(tx + dx, 17, tz + dz), BlockId::Planks, false);
+                if dx != 0 || dz != 0 {
+                    let id = if dx.abs() == 1 && dz.abs() == 1 {
+                        BlockId::Log
+                    } else {
+                        BlockId::Glass
+                    };
+                    self.set_block(IVec3::new(tx + dx, 18, tz + dz), id, false);
+                }
+            }
+        }
+        self.set_block(IVec3::new(tx, 18, tz), BlockId::Lamp, false);
+        self.set_block(IVec3::new(tx, 19, tz), BlockId::Lamp, false);
+
+        for c in self.chunks.values_mut() {
+            c.remesh_flash = 0.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_interior_block_only_dirties_one_cubic_chunk() {
+        let mut world = CubicWorld::new(false);
+        world.dirty.clear();
+
+        // Interior block (5, 5, 5) of cube (0, 0, 0)
+        assert!(world.set_block(IVec3::new(5, 5, 5), BlockId::Brick, true));
+        assert_eq!(world.dirty.len(), 1);
+        assert!(world.dirty.contains(&IVec3::new(0, 0, 0)));
+    }
+
+    #[test]
+    fn building_high_in_sky_allocates_vertical_cubic_chunk_dynamically() {
+        let mut world = CubicWorld::new(false);
+        assert!(world.set_block(IVec3::new(2, 512, 2), BlockId::Lamp, false));
+        assert_eq!(world.get_block(IVec3::new(2, 512, 2)), BlockId::Lamp);
+        assert!(world.chunks.contains_key(&IVec3::new(0, 32, 0)));
+    }
+}
