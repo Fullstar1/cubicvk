@@ -28,7 +28,6 @@ use crate::player_model::{build_hand_mesh, build_player_mesh, skin_layers, Pose}
 use crate::prototype::BlockRegistry;
 use crate::ui::{build_ui, UiAction, UiFrame, UiModel, UiScreen};
 use crate::vulkan::VulkanRenderer;
-use crate::world::block::BlockId;
 use crate::world::chunk::world_to_chunk;
 use crate::world::mesher::{mesh_cubic_chunk, VoxelVertex};
 use crate::world::raycast::{raycast_voxel, RaycastHit};

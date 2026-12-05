@@ -455,7 +455,7 @@ impl BlockRegistry {
             match &proto.texture_rgba {
                 Some(pixels) => {
                     feed(&[1]);
-                    feed(pixels);
+                    feed(&pixels[..]);
                 }
                 None => feed(&[0]),
             }
