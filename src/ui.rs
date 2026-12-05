@@ -1,5 +1,6 @@
-//! Small immediate-mode HUD drawn by one Vulkan draw call. No GUI framework, font atlas,
-//! texture uploads or platform UI dependency: glyphs are packed 8x8 public-domain bitmaps.
+//! Small immediate-mode HUD drawn by one Vulkan draw call. No GUI framework, font atlas
+//! or platform UI dependency: glyphs are packed 8x8 public-domain bitmaps. Block icons
+//! in the hotbar sample the world's 16x16 texture array through the same descriptor set.
 
 use bytemuck::{Pod, Zeroable};
 use font8x8::{UnicodeFonts, BASIC_FONTS};
@@ -15,6 +16,9 @@ const ORANGE: [f32; 4] = [1.0, 0.55, 0.22, 1.0];
 const GREEN: [f32; 4] = [0.44, 0.88, 0.68, 1.0];
 const PANEL: [f32; 4] = [0.035, 0.064, 0.11, 0.86];
 const SOLID: [u32; 2] = [u32::MAX; 2];
+/// `HudVertex::layer` value for flat colours and bitmap glyphs (anything not sampling
+/// the block texture array).
+pub const NO_TEXTURE: f32 = -1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiScreen {
@@ -43,6 +47,9 @@ pub struct HudVertex {
     pub uv: [f32; 2],
     pub color: [f32; 4],
     pub glyph: [u32; 2],
+    /// Layer of the block texture array to sample across `uv`, or `NO_TEXTURE` to treat
+    /// `uv` as glyph coordinates and `color` as a flat colour.
+    pub layer: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -120,18 +127,18 @@ impl Painter {
 
     fn vertex(
         &self,
-        x: f32,
-        y: f32,
-        u: f32,
-        v: f32,
+        pos: [f32; 2],
+        uv: [f32; 2],
         color: [f32; 4],
         glyph: [u32; 2],
+        layer: f32,
     ) -> HudVertex {
         HudVertex {
-            pos: [x * self.frame.scale, y * self.frame.scale],
-            uv: [u, v],
+            pos: [pos[0] * self.frame.scale, pos[1] * self.frame.scale],
+            uv,
             color,
             glyph,
+            layer,
         }
     }
 
@@ -140,10 +147,10 @@ impl Painter {
         let y = rect.y;
         let r = x + rect.w;
         let b = y + rect.h;
-        let a = self.vertex(x, y, 0.0, 0.0, color, glyph);
-        let c = self.vertex(r, y, 1.0, 0.0, color, glyph);
-        let d = self.vertex(r, b, 1.0, 1.0, color, glyph);
-        let e = self.vertex(x, b, 0.0, 1.0, color, glyph);
+        let a = self.vertex([x, y], [0.0, 0.0], color, glyph, NO_TEXTURE);
+        let c = self.vertex([r, y], [1.0, 0.0], color, glyph, NO_TEXTURE);
+        let d = self.vertex([r, b], [1.0, 1.0], color, glyph, NO_TEXTURE);
+        let e = self.vertex([x, b], [0.0, 1.0], color, glyph, NO_TEXTURE);
         self.frame.vertices.extend_from_slice(&[a, c, d, a, d, e]);
     }
 
@@ -230,39 +237,59 @@ impl Painter {
         self.frame.buttons.push(Button { rect, action });
     }
 
-    fn cube(&mut self, cx: f32, cy: f32, color: [u8; 3], transparent: bool) {
-        // Three flat-shaded faces form a readable block silhouette in each hotbar slot.
-        let [r, g, b] = color.map(|value| f32::from(value) / 255.0);
+    /// Isometric block icon for the hotbar: the top face shows the prototype's top
+    /// texture layer and both side faces its side layer, shaded 1.0 / 0.72 / 0.52 so the
+    /// silhouette stays readable at slot size.
+    fn cube(&mut self, cx: f32, cy: f32, layers: [u32; 3], transparent: bool) {
         let alpha = if transparent { 0.78 } else { 1.0 };
-        self.diamond(
+        let top = layers[0] as f32;
+        let side = layers[2] as f32;
+        // Top face: back, right, front, left corners.
+        self.parallelogram(
             [cx, cy - 11.0],
             [cx + 10.0, cy - 6.0],
             [cx, cy - 1.0],
             [cx - 10.0, cy - 6.0],
-            [r, g, b, alpha],
+            [1.0, 1.0, 1.0, alpha],
+            top,
         );
-        self.diamond(
+        // Left face: top-left, top-right, bottom-right, bottom-left corners.
+        self.parallelogram(
             [cx - 10.0, cy - 6.0],
             [cx, cy - 1.0],
             [cx, cy + 11.0],
             [cx - 10.0, cy + 5.0],
-            [r * 0.72, g * 0.72, b * 0.72, alpha],
+            [0.72, 0.72, 0.72, alpha],
+            side,
         );
-        self.diamond(
+        // Right face.
+        self.parallelogram(
             [cx, cy - 1.0],
             [cx + 10.0, cy - 6.0],
             [cx + 10.0, cy + 5.0],
             [cx, cy + 11.0],
-            [r * 0.52, g * 0.52, b * 0.52, alpha],
+            [0.52, 0.52, 0.52, alpha],
+            side,
         );
     }
 
-    fn diamond(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2], color: [f32; 4]) {
-        for p in [a, b, c, a, c, d] {
-            self.frame
-                .vertices
-                .push(self.vertex(p[0], p[1], 0.5, 0.5, color, SOLID));
-        }
+    /// Maps the unit square (uv 0..1) affinely onto the parallelogram `a b c d`, listed
+    /// clockwise from its top-left corner. With `NO_TEXTURE` it is a flat colour fill.
+    fn parallelogram(
+        &mut self,
+        a: [f32; 2],
+        b: [f32; 2],
+        c: [f32; 2],
+        d: [f32; 2],
+        color: [f32; 4],
+        layer: f32,
+    ) {
+        // Triangles a-b-c and a-c-d; each corner carries its unit-square uv.
+        let p = self.vertex(a, [0.0, 0.0], color, SOLID, layer);
+        let q = self.vertex(b, [1.0, 0.0], color, SOLID, layer);
+        let r = self.vertex(c, [1.0, 1.0], color, SOLID, layer);
+        let s = self.vertex(d, [0.0, 1.0], color, SOLID, layer);
+        self.frame.vertices.extend_from_slice(&[p, q, r, p, r, s]);
     }
 
     fn modal_base(&mut self, heading: &str, subtitle: &str, panel_h: f32) -> (f32, f32, f32) {
@@ -418,7 +445,7 @@ pub fn build_ui(
         painter.cube(
             rect.x + slot / 2.0,
             rect.y + slot / 2.0 + 3.0,
-            proto.color,
+            proto.layers,
             proto.transparent,
         );
         painter.text(
@@ -674,5 +701,68 @@ mod tests {
             frame.action_at((last.rect.x + 8.0) * 2.0, (last.rect.y + 8.0) * 2.0),
             Some(UiAction::SelectSlot(8))
         );
+    }
+
+    #[test]
+    fn hotbar_icons_sample_each_blocks_top_and_side_texture_layers() {
+        let registry = BlockRegistry::builtin();
+        let player = Player::new();
+        let frame = build_ui(
+            1280,
+            720,
+            1.0,
+            None,
+            &UiModel {
+                screen: UiScreen::Playing,
+                player: &player,
+                registry: &registry,
+                target: None,
+                fps: 60,
+                chunk_count: 0,
+                gpu_chunks: 0,
+                show_grid: false,
+            },
+        );
+        // Hotbar icons are the only textured HUD quads: three faces of six vertices each,
+        // emitted in slot order (top face, left face, right face).
+        let textured: Vec<HudVertex> = frame
+            .vertices
+            .iter()
+            .filter(|vertex| vertex.layer >= 0.0)
+            .copied()
+            .collect();
+        assert_eq!(textured.len(), 9 * 18);
+        for (slot, id) in registry.hotbar.iter().take(9).enumerate() {
+            let proto = registry.get(*id);
+            let icon = &textured[slot * 18..slot * 18 + 18];
+            assert!(
+                icon[..6].iter().all(|v| v.layer == proto.layers[0] as f32),
+                "slot {slot}: top face must sample layer {}",
+                proto.layers[0]
+            );
+            assert!(
+                icon[6..].iter().all(|v| v.layer == proto.layers[2] as f32),
+                "slot {slot}: side faces must sample layer {}",
+                proto.layers[2]
+            );
+            // Face shading is kept as a tint, and every face spans the whole unit square
+            // so the 16x16 texture is neither cropped nor stretched.
+            assert_eq!(icon[0].color[0], 1.0);
+            assert_eq!(icon[6].color[0], 0.72);
+            assert_eq!(icon[12].color[0], 0.52);
+            const FACE_UVS: [[f32; 2]; 6] = [
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+            ];
+            for face in icon.chunks(6) {
+                for (v, uv) in face.iter().zip(FACE_UVS) {
+                    assert_eq!(v.uv, uv, "slot {slot}: face corner uv");
+                }
+            }
+        }
     }
 }

@@ -533,6 +533,15 @@ impl VulkanRenderer {
             // Pass 4: one depth-free draw for the entire HUD (panels, glyphs, hotbar).
             if !hud.vertices.is_empty() {
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.hud);
+                // Hotbar icons sample the block texture array through the same set as the world.
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipes.hud_layout,
+                    0,
+                    &[self.desc_set],
+                    &[],
+                );
                 let resolution = [extent.width as f32, extent.height as f32];
                 device.cmd_push_constants(
                     cmd,
