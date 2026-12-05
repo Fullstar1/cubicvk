@@ -281,7 +281,8 @@ impl App {
             if self.lan.is_hosting() {
                 self.lan.broadcast_local_edit(hit.block, BlockId::Air, true);
             } else if self.lan.is_connected() {
-                self.lan.request_edit(&mut self.world, hit.block, BlockId::Air);
+                self.lan
+                    .request_edit(&mut self.world, hit.block, BlockId::Air);
             }
         }
     }
