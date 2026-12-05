@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Result};
 
+use self::protocol::FrameBuffer;
 use client::LanClient;
 use discovery::{Discovery, ServerInfo};
 use glam::{IVec3, Vec3};
 use host::LanHost;
-use self::protocol::FrameBuffer;
 
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
@@ -92,7 +92,9 @@ pub enum LanState {
         error: Option<String>,
     },
     /// Connected to a host; the local world is a client replica.
-    Playing { client: LanClient },
+    Playing {
+        client: LanClient,
+    },
 }
 
 impl LanSession {
@@ -119,7 +121,12 @@ impl LanSession {
         let address = host.local_addr();
         let mut beacon = Discovery::bind(crate::net::protocol::DISCOVERY_PORT)?;
         let _ = beacon.beacon(address, "PLAYER");
-        self.state = LanState::Hosting { beacon_due: Instant::now(), beacon, host, address };
+        self.state = LanState::Hosting {
+            beacon_due: Instant::now(),
+            beacon,
+            host,
+            address,
+        };
         self.status = format!("Hosting on {}", address);
         Ok(address)
     }
@@ -148,7 +155,10 @@ impl LanSession {
 
     /// Send a discovery probe and collect beacons for a short window.
     pub fn scan(&mut self) -> Result<()> {
-        let LanState::Joining { discovery, servers, .. } = &mut self.state else {
+        let LanState::Joining {
+            discovery, servers, ..
+        } = &mut self.state
+        else {
             bail!("not in the joining screen");
         };
         let found = discovery.scan(Duration::from_secs(2))?;
@@ -170,13 +180,22 @@ impl LanSession {
 
     /// Type one character into the manual IP field (digits, dot, backspace, enter).
     pub fn type_ip_char(&mut self, ch: char) -> bool {
-        let LanState::Joining { manual_ip, error, .. } = &mut self.state else {
+        let LanState::Joining {
+            manual_ip, error, ..
+        } = &mut self.state
+        else {
             return false;
         };
         error.take();
         match ch {
-            '\u{8}' => { manual_ip.pop(); true }
-            '\u{7f}' => { manual_ip.pop(); true }
+            '\u{8}' => {
+                manual_ip.pop();
+                true
+            }
+            '\u{7f}' => {
+                manual_ip.pop();
+                true
+            }
             '\n' | '\r' => false, // handled by connect_manual
             ch if ch.is_ascii_digit() || ch == '.' => {
                 if manual_ip.len() < 64 {
@@ -232,9 +251,9 @@ impl LanSession {
         world: &mut CubicWorld,
     ) -> Result<()> {
         let chosen = match &self.state {
-            LanState::Joining { servers, selected, .. } => {
-                selected.map(|index| servers[index].addr)
-            }
+            LanState::Joining {
+                servers, selected, ..
+            } => selected.map(|index| servers[index].addr),
             _ => None,
         };
         let Some(addr) = chosen else {
@@ -262,7 +281,13 @@ impl LanSession {
     /// One listen-server tick. Advertise on the LAN once per second. Returns peer ids that
     /// left since the last tick.
     pub fn tick_host(&mut self) -> Vec<u8> {
-        let LanState::Hosting { host, address, beacon, beacon_due, .. } = &mut self.state
+        let LanState::Hosting {
+            host,
+            address,
+            beacon,
+            beacon_due,
+            ..
+        } = &mut self.state
         else {
             return Vec::new();
         };

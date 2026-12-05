@@ -507,12 +507,8 @@ pub fn build_ui(
             _ => 0.0,
         };
         let subtitle = match (&model.screen, &model.lan.state) {
-            (UiScreen::Paused, LanState::Hosting { .. }) => {
-                "LAN SERVER • OTHER PLAYERS CAN JOIN"
-            }
-            (UiScreen::Paused, LanState::Joining { .. }) => {
-                "BROWSE LAN OR ENTER AN IP ADDRESS"
-            }
+            (UiScreen::Paused, LanState::Hosting { .. }) => "LAN SERVER • OTHER PLAYERS CAN JOIN",
+            (UiScreen::Paused, LanState::Joining { .. }) => "BROWSE LAN OR ENTER AN IP ADDRESS",
             (UiScreen::Paused, _) => "PAUSED / WORLD SIMULATION STOPPED",
             (UiScreen::Help, _) => "CONTROLS / PLAY GUIDE",
             (UiScreen::Mods, _) => "DATA-STAGE PROTOTYPES / RESTART TO RELOAD",
@@ -584,11 +580,7 @@ pub fn build_ui(
                 painter.center_text(
                     x + w * 0.5,
                     y + 112.0,
-                    &format!(
-                        "Players ({}): {}",
-                        names.len(),
-                        names.join(", ")
-                    ),
+                    &format!("Players ({}): {}", names.len(), names.join(", ")),
                     1.4,
                     INK,
                 );
@@ -598,9 +590,23 @@ pub fn build_ui(
                     UiAction::StopHost,
                     false,
                 );
-                painter.button(button_rect(1, y + 158.0), "RESUME GAME", UiAction::Resume, true);
+                painter.button(
+                    button_rect(1, y + 158.0),
+                    "RESUME GAME",
+                    UiAction::Resume,
+                    true,
+                );
             }
-            (UiScreen::Paused, LanState::Joining { servers, selected, manual_ip, error, .. }) => {
+            (
+                UiScreen::Paused,
+                LanState::Joining {
+                    servers,
+                    selected,
+                    manual_ip,
+                    error,
+                    ..
+                },
+            ) => {
                 if let Some(err) = error {
                     painter.center_text(x + w * 0.5, y + 88.0, err, 1.3, ORANGE);
                 } else {
@@ -609,10 +615,13 @@ pub fn build_ui(
                 painter.text(x + pad, y + 112.0, "DISCOVERED SERVERS", 1.2, MUTED);
                 for (index, server) in servers.iter().enumerate().take(6) {
                     let ly = y + 134.0 + index as f32 * 18.0;
-                    let row = Rect { x: x + pad, y: ly - 2.0, w: w - pad * 2.0, h: 16.0 };
-                    let hovered = painter
-                        .hover
-                        .is_some_and(|(hx, hy)| row.contains(hx, hy));
+                    let row = Rect {
+                        x: x + pad,
+                        y: ly - 2.0,
+                        w: w - pad * 2.0,
+                        h: 16.0,
+                    };
+                    let hovered = painter.hover.is_some_and(|(hx, hy)| row.contains(hx, hy));
                     if hovered {
                         painter.rect(row.x, row.y, row.w, row.h, [0.19, 0.29, 0.40, 0.98]);
                     } else if Some(index) == *selected {
@@ -651,9 +660,19 @@ pub fn build_ui(
                     INK,
                 );
                 painter.button(button_rect(0, y + 296.0), "SCAN", UiAction::Scan, false);
-                painter.button(button_rect(1, y + 296.0), "CONNECT", UiAction::Connect, true);
                 painter.button(
-                    Rect { x: x + pad, y: y + 340.0, w: w - pad * 2.0, h: 36.0 },
+                    button_rect(1, y + 296.0),
+                    "CONNECT",
+                    UiAction::Connect,
+                    true,
+                );
+                painter.button(
+                    Rect {
+                        x: x + pad,
+                        y: y + 340.0,
+                        w: w - pad * 2.0,
+                        h: 36.0,
+                    },
                     "BACK",
                     UiAction::Back,
                     false,

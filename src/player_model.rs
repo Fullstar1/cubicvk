@@ -31,7 +31,13 @@ pub struct SkinLayers {
 /// textures of the shared texture array.
 pub fn skin_layers(block_layers: u32, player_id: u8) -> SkinLayers {
     let base = block_layers + (u32::from(player_id) % SKIN_VARIANTS) * SKIN_PARTS;
-    SkinLayers { face: base, hair: base + 1, shirt: base + 2, arm: base + 3, leg: base + 4 }
+    SkinLayers {
+        face: base,
+        hair: base + 1,
+        shirt: base + 2,
+        arm: base + 3,
+        leg: base + 4,
+    }
 }
 
 /// Orientation and walk cycle of one remote player.
@@ -90,7 +96,9 @@ pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut V
         rot_x: pose.pitch,
         // Turning by -yaw maps the rig's -Z front onto `Player::look_dir`.
         rot_y: -pose.yaw,
-        layers: [skin.hair, skin.hair, skin.hair, skin.hair, skin.hair, skin.face],
+        layers: [
+            skin.hair, skin.hair, skin.hair, skin.hair, skin.hair, skin.face,
+        ],
     };
     let torso = Part {
         min: [-4.0, 12.0, -2.0],
@@ -187,8 +195,7 @@ pub fn paint_skin_layers(buf: &mut [u8], first_layer: u32) {
                 let mut face = jitter(skin, x, y, 1);
                 if y < 2 || (y == 2 && (x < 2 || x > 13)) {
                     face = jitter(hair, x, y, 2);
-                } else if (y == 4 || y == 5) && ((4..=5).contains(&x) || (10..=11).contains(&x))
-                {
+                } else if (y == 4 || y == 5) && ((4..=5).contains(&x) || (10..=11).contains(&x)) {
                     let pupil = y == 5 && (x == 5 || x == 10);
                     face = if pupil { EYE_DARK } else { EYE_WHITE };
                 } else if y == 10 && (6..=9).contains(&x) {
@@ -202,15 +209,27 @@ pub fn paint_skin_layers(buf: &mut [u8], first_layer: u32) {
                 put(buf, base + 1, x, y, jitter(top, x, y, 3));
 
                 // Shirt: collar at the top, hem at the bottom.
-                let body = if y < 2 || y == 15 { scaled(shirt, 0.72) } else { shirt };
+                let body = if y < 2 || y == 15 {
+                    scaled(shirt, 0.72)
+                } else {
+                    shirt
+                };
                 put(buf, base + 2, x, y, jitter(body, x, y, 4));
 
                 // Arm: short sleeve, bare skin below.
-                let limb = if y < 4 { jitter(shirt, x, y, 5) } else { jitter(skin, x, y, 6) };
+                let limb = if y < 4 {
+                    jitter(shirt, x, y, 5)
+                } else {
+                    jitter(skin, x, y, 6)
+                };
                 put(buf, base + 3, x, y, limb);
 
                 // Leg: trousers with a shoe.
-                let leg = if y >= 12 { jitter(SHOES, x, y, 7) } else { jitter(PANTS, x, y, 8) };
+                let leg = if y >= 12 {
+                    jitter(SHOES, x, y, 7)
+                } else {
+                    jitter(PANTS, x, y, 8)
+                };
                 put(buf, base + 4, x, y, leg);
             }
         }
@@ -224,7 +243,11 @@ mod tests {
     #[test]
     fn rig_spans_the_collision_height_and_is_centred_above_the_feet() {
         let skin = skin_layers(35, 3);
-        let pose = Pose { yaw: 0.0, pitch: 0.0, swing: 0.0 };
+        let pose = Pose {
+            yaw: 0.0,
+            pitch: 0.0,
+            swing: 0.0,
+        };
         let mut mesh = Vec::new();
         build_player_mesh(Vec3::new(10.0, 2.0, -3.0), &pose, &skin, &mut mesh);
         // 6 boxes x 6 faces x 6 vertices.
@@ -235,7 +258,10 @@ mod tests {
             max_y = max_y.max(vertex.pos[1]);
         }
         assert!((min_y - 2.0).abs() < 1e-4, "feet at y=2, got {min_y}");
-        assert!((max_y - 2.0 - PLAYER_HEIGHT).abs() < 1e-4, "head at 2 + height");
+        assert!(
+            (max_y - 2.0 - PLAYER_HEIGHT).abs() < 1e-4,
+            "head at 2 + height"
+        );
         // Every vertex references a skin layer of the variant.
         for vertex in &mesh {
             assert!((skin.face..skin.leg + 1).contains(&(vertex.layer as u32)));
@@ -252,7 +278,10 @@ mod tests {
         // Front (-Z) face of the head is the 6th face of the 1st box.
         let face_front = &mesh[5 * 6..6 * 6];
         let mean_x: f32 = face_front.iter().map(|v| v.pos[0]).sum::<f32>() / 6.0;
-        assert!(mean_x > 0.2, "face should point towards +X, mean x = {mean_x}");
+        assert!(
+            mean_x > 0.2,
+            "face should point towards +X, mean x = {mean_x}"
+        );
     }
 
     #[test]

@@ -161,12 +161,20 @@ impl Message {
         let mut w = Writer::default();
         w.u8(self.kind() as u8);
         match self {
-            Self::Hello { version, name, registry_hash } => {
+            Self::Hello {
+                version,
+                name,
+                registry_hash,
+            } => {
                 w.u16(*version);
                 w.text(name);
                 w.u64(*registry_hash);
             }
-            Self::Welcome { your_id, showcase, players } => {
+            Self::Welcome {
+                your_id,
+                showcase,
+                players,
+            } => {
                 w.u8(*your_id);
                 w.bool(*showcase);
                 w.u16(players.len() as u16);
@@ -216,7 +224,10 @@ impl Message {
 
     /// Decodes one frame payload, i.e. the bytes after the length prefix.
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut r = Reader { bytes: payload, pos: 0 };
+        let mut r = Reader {
+            bytes: payload,
+            pos: 0,
+        };
         let kind = MessageKind::from_byte(r.u8()?)?;
         let message = match kind {
             MessageKind::Hello => Self::Hello {
@@ -234,10 +245,17 @@ impl Message {
                     let name = r.text()?;
                     players.push((id, name));
                 }
-                Self::Welcome { your_id, showcase, players }
+                Self::Welcome {
+                    your_id,
+                    showcase,
+                    players,
+                }
             }
             MessageKind::Reject => Self::Reject { reason: r.text()? },
-            MessageKind::PlayerJoin => Self::PlayerJoin { id: r.u8()?, name: r.text()? },
+            MessageKind::PlayerJoin => Self::PlayerJoin {
+                id: r.u8()?,
+                name: r.text()?,
+            },
             MessageKind::PlayerLeave => Self::PlayerLeave { id: r.u8()? },
             MessageKind::PlayerState => Self::PlayerState(decode_player_info(&mut r)?),
             MessageKind::Snapshot => {
@@ -295,7 +313,13 @@ fn encode_player_info(w: &mut Writer, info: &PlayerInfo) {
 }
 
 fn decode_player_info(r: &mut Reader<'_>) -> Result<PlayerInfo> {
-    Ok(PlayerInfo { id: r.u8()?, pos: r.vec3()?, yaw: r.f32()?, pitch: r.f32()?, flags: r.u8()? })
+    Ok(PlayerInfo {
+        id: r.u8()?,
+        pos: r.vec3()?,
+        yaw: r.f32()?,
+        pitch: r.f32()?,
+        flags: r.u8()?,
+    })
 }
 
 /// Printable, space-free, length-capped player name for the wire and LAN discovery.
@@ -555,6 +579,9 @@ mod tests {
         assert_eq!(sanitize_name("steve the miner"), "steve_the_miner");
         assert_eq!(sanitize_name("\u{1b}[31m").len(), 5);
         assert_eq!(sanitize_name(""), "PLAYER");
-        assert_eq!(sanitize_name("abcdefghijklmnopqrstuvwxyz").len(), MAX_NAME_LEN);
+        assert_eq!(
+            sanitize_name("abcdefghijklmnopqrstuvwxyz").len(),
+            MAX_NAME_LEN
+        );
     }
 }

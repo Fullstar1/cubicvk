@@ -21,8 +21,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::net::protocol::{PlayerInfo, FLAG_MOVING};
 use crate::net::{LanSession, LanState};
-use crate::net::protocol::{FLAG_MOVING, PlayerInfo};
 use crate::player::{Player, REACH_DISTANCE};
 use crate::player_model::{build_player_mesh, skin_layers, Pose};
 use crate::prototype::BlockRegistry;
@@ -178,16 +178,18 @@ impl App {
                 let _ = self.lan.scan();
             }
             UiAction::SelectServer(index) => self.lan.select_server(index),
-            UiAction::Connect => match self
-                .lan
-                .connect_selected("PLAYER", &self.registry, &mut self.world)
-            {
-                Ok(()) => {
-                    self.screen = UiScreen::Playing;
-                    self.resume_playing();
+            UiAction::Connect => {
+                match self
+                    .lan
+                    .connect_selected("PLAYER", &self.registry, &mut self.world)
+                {
+                    Ok(()) => {
+                        self.screen = UiScreen::Playing;
+                        self.resume_playing();
+                    }
+                    Err(err) => self.lan.status = format!("Connect failed: {err:#}"),
                 }
-                Err(err) => self.lan.status = format!("Connect failed: {err:#}"),
-            },
+            }
         }
     }
 
@@ -289,8 +291,11 @@ impl App {
             self.remesh_edit(&touched);
             self.update_raycast();
             if self.lan.is_hosting() {
-                self.lan
-                    .broadcast_local_edit(target, self.player.selected_block(&self.registry), true);
+                self.lan.broadcast_local_edit(
+                    target,
+                    self.player.selected_block(&self.registry),
+                    true,
+                );
             }
         }
     }
@@ -365,27 +370,20 @@ impl App {
             let playing_and_locked = self.screen == UiScreen::Playing && self.cursor_locked;
             // Moving drives the remote walk animation; keys are only tracked while playing.
             let moving = playing_and_locked
-                && self
-                    .keys
-                    .iter()
-                    .any(|c| {
-                        matches!(
-                            c,
-                            KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD
-                        )
-                    });
+                && self.keys.iter().any(|c| {
+                    matches!(
+                        c,
+                        KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD
+                    )
+                });
             if playing_and_locked {
                 self.player.step(FIXED_DT, &self.keys, &self.world);
             }
             self.lan_time += FIXED_DT;
             // LAN: the host keeps ticking even while its menu is open.
             if self.lan.is_hosting() {
-                self.lan.set_host_pose(
-                    self.player.pos,
-                    self.player.yaw,
-                    self.player.pitch,
-                    moving,
-                );
+                self.lan
+                    .set_host_pose(self.player.pos, self.player.yaw, self.player.pitch, moving);
                 let _departed = self.lan.tick_host();
             } else if self.lan.is_connected() {
                 let local = PlayerInfo {
@@ -425,7 +423,11 @@ impl App {
             } else {
                 0.0
             };
-            let pose = Pose { yaw: info.yaw, pitch: info.pitch, swing };
+            let pose = Pose {
+                yaw: info.yaw,
+                pitch: info.pitch,
+                swing,
+            };
             build_player_mesh(info.pos, &pose, &skin, &mut remote_vertices);
             remote_ranges.push((start, remote_vertices.len() as u32 - start));
         }
@@ -547,7 +549,10 @@ impl App {
                             return;
                         }
                     };
-                    match self.lan.connect("PLAYER", &self.registry, addr, &mut self.world) {
+                    match self
+                        .lan
+                        .connect("PLAYER", &self.registry, addr, &mut self.world)
+                    {
                         Ok(()) => {
                             self.screen = UiScreen::Playing;
                             self.resume_playing();
