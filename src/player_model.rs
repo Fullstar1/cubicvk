@@ -88,6 +88,7 @@ impl Part {
 }
 
 /// Appends the six boxes of a player standing with their feet at `feet`, facing `pose`.
+#[allow(clippy::cast_possible_truncation)] // face_index is 0-5, always fits in u32
 pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut Vec<VoxelVertex>) {
     let head = Part {
         min: [-4.0, 24.0, -4.0],
@@ -143,8 +144,8 @@ pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut V
                         feet.z + corner[2] * PX,
                     ],
                     uv: face.uvs[index],
-                    layer: part.layers[face_index] as f32,
-                    packed_face: face_index as f32,
+                    layer: f32::from(part.layers[face_index]),
+                    packed_face: f32::from(face_index as u32),
                     ao: 1.0,
                 });
             }
@@ -166,6 +167,7 @@ const SHOES: Rgb = [42.0, 34.0, 32.0];
 const EYE_WHITE: Rgb = [245.0, 245.0, 240.0];
 const EYE_DARK: Rgb = [36.0, 40.0, 56.0];
 
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] // rgb components are 0..255
 fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, rgb: Rgb) {
     let index = ((layer * 256 + y * 16 + x) * 4) as usize;
     buf[index..index + 4].copy_from_slice(&[rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, 255]);
@@ -173,7 +175,7 @@ fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, rgb: Rgb) {
 
 /// Deterministic +-6% brightness jitter so flat areas still read as fabric or skin.
 fn jitter(rgb: Rgb, x: u32, y: u32, salt: u32) -> Rgb {
-    let factor = 0.94 + 0.02 * ((x * 7 + y * 13 + salt * 5) % 7) as f32;
+    let factor = 0.94 + 0.02 * f32::from((x * 7 + y * 13 + salt * 5) % 7);
     [rgb[0] * factor, rgb[1] * factor, rgb[2] * factor]
 }
 
@@ -264,7 +266,7 @@ mod tests {
         );
         // Every vertex references a skin layer of the variant.
         for vertex in &mesh {
-            assert!((skin.face..skin.leg + 1).contains(&(vertex.layer as u32)));
+            assert!((skin.face..skin.leg + 1).contains(&u32::try_from(vertex.layer).expect("layer is a whole number")));
         }
     }
 

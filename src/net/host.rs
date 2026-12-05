@@ -319,13 +319,6 @@ impl Drop for LanHost {
     }
 }
 
-impl Default for LanHost {
-    fn default() -> Self {
-        Self::bind("0.0.0.0:7777", Arc::new(BlockRegistry::builtin()))
-            .expect("LAN listen server binds 0.0.0.0:7777")
-    }
-}
-
 fn pump_reads(peer: &mut Peer) -> Result<()> {
     let mut chunk = [0u8; 16 * 1024];
     loop {

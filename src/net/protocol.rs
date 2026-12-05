@@ -177,7 +177,7 @@ impl Message {
             } => {
                 w.u8(*your_id);
                 w.bool(*showcase);
-                w.u16(players.len() as u16);
+                w.u16(u16::try_from(players.len()).expect("player count fits in u16"));
                 for (id, name) in players {
                     w.u8(*id);
                     w.text(name);
@@ -191,7 +191,7 @@ impl Message {
             Self::PlayerLeave { id } => w.u8(*id),
             Self::PlayerState(info) => encode_player_info(&mut w, info),
             Self::Snapshot { players } => {
-                w.u16(players.len() as u16);
+                w.u16(u16::try_from(players.len()).expect("player count fits in u16"));
                 for info in players {
                     encode_player_info(&mut w, info);
                 }
@@ -207,7 +207,7 @@ impl Message {
             }
             Self::ChunkData { coord, blocks } => {
                 w.ivec3(*coord);
-                w.u16(CHUNK_VOLUME as u16);
+                w.u16(u16::try_from(CHUNK_VOLUME).expect("chunk volume fits in u16"));
                 for block in blocks {
                     w.u16(block.0);
                 }
@@ -217,7 +217,9 @@ impl Message {
             Self::ResetRequest => {}
         }
         let mut frame = Vec::with_capacity(w.bytes.len() + 4);
-        frame.extend_from_slice(&(w.bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(
+            &(u32::try_from(w.bytes.len()).expect("frame length fits in u32")).to_le_bytes(),
+        );
         frame.extend_from_slice(&w.bytes);
         frame
     }
@@ -403,7 +405,7 @@ impl Writer {
     fn text(&mut self, value: &str) {
         let bytes = value.as_bytes();
         let len = bytes.len().min(u16::MAX as usize);
-        self.u16(len as u16);
+        self.u16(u16::try_from(len).expect("length fits in u16"));
         self.bytes.extend_from_slice(&bytes[..len]);
     }
 

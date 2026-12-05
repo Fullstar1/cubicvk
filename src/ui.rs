@@ -251,8 +251,8 @@ impl Painter {
     /// silhouette stays readable at slot size.
     fn cube(&mut self, cx: f32, cy: f32, layers: [u32; 3], transparent: bool) {
         let alpha = if transparent { 0.78 } else { 1.0 };
-        let top = layers[0] as f32;
-        let side = layers[2] as f32;
+        let top = f32::from(layers[0]);
+        let side = f32::from(layers[2]);
         // Top face: back, right, front, left corners.
         self.parallelogram(
             [cx, cy - 11.0],

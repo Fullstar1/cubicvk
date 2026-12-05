@@ -49,7 +49,7 @@ impl Discovery {
         payload.extend_from_slice(&listen_addr.port().to_le_bytes());
         let name_bytes = name.as_bytes();
         ensure_name_len(name_bytes)?;
-        payload.push(name_bytes.len() as u8);
+        payload.push(u8::try_from(name_bytes.len()).expect("name length is <= u8::MAX"));
         payload.extend_from_slice(name_bytes);
         let dest = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
@@ -130,7 +130,7 @@ mod tests {
         payload.push(0x01);
         payload.extend_from_slice(&7777u16.to_le_bytes());
         let name = b"test-host";
-        payload.push(name.len() as u8);
+        payload.push(u8::try_from(name.len()).expect("name length fits in u8"));
         payload.extend_from_slice(name);
 
         let client = Discovery::bind(DISCOVERY_PORT).unwrap();
