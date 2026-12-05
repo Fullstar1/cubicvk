@@ -59,6 +59,7 @@ impl LanClient {
     ) -> Result<Self> {
         let name = protocol::sanitize_name(name);
         let mut stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
         let hello = Message::Hello {
             version: protocol::PROTOCOL_VERSION,
             name: name.clone(),
@@ -74,11 +75,24 @@ impl LanClient {
         let mut dirty_chunks = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         // Blocking-ish handshake: read until Welcome + SyncDone or timeout.
+        let mut replied = false;
         while Instant::now() < deadline {
             let mut chunk = [0u8; 16 * 1024];
             match stream.read(&mut chunk) {
-                Ok(0) => bail!("host closed the connection during the handshake"),
-                Ok(count) => inbox.extend(&chunk[..count]),
+                Ok(0) => {
+                    if replied {
+                        bail!("host closed the connection during the handshake");
+                    }
+                    // Nothing ever came back: the host never saw us, or something
+                    // in between (proxy/VPN/firewall) cut the link after connect.
+                    bail!(
+                        "connection cut before the host replied - check proxy/VPN/firewall"
+                    );
+                }
+                Ok(count) => {
+                    replied = true;
+                    inbox.extend(&chunk[..count]);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -303,5 +317,30 @@ mod tests {
     fn handshake_assigns_our_id_and_records_the_roster() {
         // Covered indirectly by the host test connecting a real client.
         let _ = SNAPSHOT_INTERVAL;
+    }
+
+    #[test]
+    fn a_connection_cut_before_any_reply_reports_the_proxy_path() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test listener");
+        let addr = listener.local_addr().expect("listener address");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                // Read the Hello, then hang up without ever replying.
+                let mut buf = [0u8; 64];
+                let _ = stream.read(&mut buf);
+            }
+        });
+
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut world = CubicWorld::new(false, Arc::clone(&registry));
+        let err = match LanClient::connect(addr, "PLAYER", &registry, &mut world) {
+            Ok(_) => panic!("a silent host must fail the handshake"),
+            Err(err) => err,
+        };
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("connection cut before the host replied"),
+            "unexpected error: {text}"
+        );
     }
 }
