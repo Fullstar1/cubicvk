@@ -274,7 +274,7 @@ mod tests {
     #[test]
     fn yaw_turns_the_face_towards_the_look_direction() {
         let skin = skin_layers(0, 0);
-        let mut facing = Pose {
+        let facing = Pose {
             yaw: std::f32::consts::FRAC_PI_2, // look_dir = +X
             ..Default::default()
         };
