@@ -1,11 +1,11 @@
-//! LAN listen server: one game keeps ticking while paused, accepts players, serialises its
-//! world, streams modified chunks to joiners, and authoritative-ises every block edit.
+//! LAN listen server: one game keeps ticking while paused, accepts players, serialises
+//! the game's world (passed to `tick`), streams modified chunks to joiners, and
+//! authoritative-ises every block edit.
 //! Builds on `protocol` only — a headless dedicated binary can reuse it unchanged.
 
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, ensure, Result};
@@ -13,15 +13,13 @@ use glam::{IVec3, Vec3};
 
 use super::flush_outbox;
 use crate::net::protocol::{self, FrameBuffer, Message, MAX_PLAYERS};
-use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::CubicWorld;
 
-/// Everything the LAN server owns: its listening socket, connected peers, and the
-/// authoritative world it drives forward.
+/// Everything the LAN server owns: its listening socket and connected peers. The
+/// authoritative world is handed to `tick` each call, so it is always the game's own.
 pub struct LanHost {
     listener: TcpListener,
-    world: CubicWorld,
     /// player id -> open connection
     peers: HashMap<u8, Peer>,
     next_player_id: u8,
@@ -44,12 +42,13 @@ struct Peer {
 
 impl LanHost {
     /// Listen on `address` (port 0 lets the OS pick one; read `local_addr()` for it).
-    pub fn bind(address: &str, registry: Arc<BlockRegistry>) -> Result<Self> {
+    /// The caller's `CubicWorld` is handed to `tick`, so the listen server and the
+    /// game always share one world instead of drifting apart.
+    pub fn bind(address: &str) -> Result<Self> {
         let listener = TcpListener::bind(address)?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
-            world: CubicWorld::new(false, registry),
             peers: HashMap::new(),
             next_player_id: 1,
             rejected: Vec::new(),
@@ -80,8 +79,9 @@ impl LanHost {
         self.peers.values().filter_map(|peer| peer.state).collect()
     }
 
-    /// Tell every peer the world was reset (host applies it locally itself).
+    /// Tell every peer the world was reset (the game applies it locally itself).
     pub fn broadcast_world_reset(&mut self, showcase: bool) {
+        self.showcase = showcase;
         let frame = Message::WorldReset { showcase }.encode();
         for peer in self.peers.values_mut() {
             peer.outbox.extend_from_slice(&frame);
@@ -104,10 +104,11 @@ impl LanHost {
         }
     }
 
-    /// One listen-server tick. Call at the game's fixed tick rate.
+    /// One listen-server tick. Call at the game's fixed tick rate with the game's
+    /// own `world`: peer edits and resets land there, joiners stream from it.
     ///
     /// Returns ids of peers that disconnected, so the UI can show "left the game".
-    pub fn tick(&mut self) -> Vec<u8> {
+    pub fn tick(&mut self, world: &mut CubicWorld) -> Vec<u8> {
         let mut departed = Vec::new();
 
         // 1. Accept new connections.
@@ -177,7 +178,7 @@ impl LanHost {
                 if !welcomed && !matches!(message, Message::Hello { .. }) {
                     continue;
                 }
-                if self.handle_message(id, message).is_err() {
+                if self.handle_message(id, message, world).is_err() {
                     departed.push(id);
                     break;
                 }
@@ -223,7 +224,7 @@ impl LanHost {
         departed
     }
 
-    fn handle_message(&mut self, id: u8, message: Message) -> Result<()> {
+    fn handle_message(&mut self, id: u8, message: Message, world: &mut CubicWorld) -> Result<()> {
         match message {
             Message::Hello {
                 version,
@@ -238,7 +239,7 @@ impl LanHost {
                         "protocol version {version} != {}",
                         protocol::PROTOCOL_VERSION
                     ))
-                } else if registry_hash != self.world.registry.content_hash() {
+                } else if registry_hash != world.registry.content_hash() {
                     let hint = "block/mod registry mismatch - both sides need identical mods";
                     Some(hint.to_owned())
                 } else {
@@ -274,7 +275,7 @@ impl LanHost {
                 {
                     let joining = self.peers.get_mut(&id).expect("the connecting peer");
                     joining.outbox.extend_from_slice(&welcome.encode());
-                    for (coord, blocks) in self.world.modified_chunk_snapshots() {
+                    for (coord, blocks) in world.modified_chunk_snapshots() {
                         joining
                             .outbox
                             .extend_from_slice(&Message::ChunkData { coord, blocks }.encode());
@@ -299,7 +300,7 @@ impl LanHost {
                 peer.state = Some(info);
             }
             Message::EditRequest { pos, id: block } => {
-                self.world.set_block(pos, block, true);
+                world.set_block(pos, block, true);
                 let frame = Message::BlockEdit {
                     pos,
                     id: block,
@@ -311,7 +312,7 @@ impl LanHost {
                 }
             }
             Message::ResetRequest => {
-                self.world.reset(true);
+                world.reset(true);
                 self.showcase = true;
                 let frame = Message::WorldReset { showcase: true }.encode();
                 for peer in self.peers.values_mut() {
@@ -372,7 +373,10 @@ fn pump_reads(peer: &mut Peer) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::Arc;
     use std::time::Duration;
+
+    use crate::prototype::BlockRegistry;
 
     /// Reads exactly `need` bytes from `stream`, honouring its read timeout.
     fn read_exact(stream: &mut TcpStream, need: usize) -> Vec<u8> {
@@ -427,8 +431,9 @@ mod tests {
     #[test]
     fn valid_hello_gets_welcome_and_sync_done() {
         let registry = Arc::new(BlockRegistry::builtin());
-        let mut host = LanHost::bind("127.0.0.1:0", Arc::clone(&registry)).expect("host binds");
+        let mut host = LanHost::bind("127.0.0.1:0").expect("host binds");
         let addr = host.local_addr();
+        let mut world = CubicWorld::new(false, Arc::clone(&registry));
         let mut client = connect_client(addr);
         client
             .write_all(
@@ -441,7 +446,7 @@ mod tests {
             )
             .expect("client sends hello");
         // One tick accepts, reads, and replies.
-        host.tick();
+        host.tick(&mut world);
         let welcome = read_frame(&mut client).expect("welcome arrives");
         match welcome {
             protocol::Message::Welcome {
@@ -463,8 +468,9 @@ mod tests {
     #[test]
     fn mismatched_registry_hash_rejects_and_drops_the_peer() {
         let registry = Arc::new(BlockRegistry::builtin());
-        let mut host = LanHost::bind("127.0.0.1:0", registry).expect("host binds");
+        let mut host = LanHost::bind("127.0.0.1:0").expect("host binds");
         let addr = host.local_addr();
+        let mut world = CubicWorld::new(false, Arc::clone(&registry));
         let mut client = connect_client(addr);
         client
             .write_all(
@@ -476,7 +482,7 @@ mod tests {
                 .encode(),
             )
             .expect("client sends hello");
-        host.tick();
+        host.tick(&mut world);
         // The peer is told why before being dropped.
         let frame = read_frame(&mut client).expect("rejection arrives");
         match frame {
@@ -492,8 +498,9 @@ mod tests {
     #[test]
     fn wrong_protocol_version_is_rejected_with_a_reason() {
         let registry = Arc::new(BlockRegistry::builtin());
-        let mut host = LanHost::bind("127.0.0.1:0", Arc::clone(&registry)).expect("host binds");
+        let mut host = LanHost::bind("127.0.0.1:0").expect("host binds");
         let addr = host.local_addr();
+        let mut world = CubicWorld::new(false, Arc::clone(&registry));
         let mut client = connect_client(addr);
         client
             .write_all(
@@ -505,7 +512,7 @@ mod tests {
                 .encode(),
             )
             .expect("client sends hello");
-        host.tick();
+        host.tick(&mut world);
         let frame = read_frame(&mut client).expect("rejection arrives");
         assert!(
             matches!(frame, protocol::Message::Reject { .. }),
@@ -517,8 +524,9 @@ mod tests {
     #[test]
     fn edit_request_is_authoritative() {
         let registry = Arc::new(BlockRegistry::builtin());
-        let mut host = LanHost::bind("127.0.0.1:0", Arc::clone(&registry)).expect("host binds");
+        let mut host = LanHost::bind("127.0.0.1:0").expect("host binds");
         let addr = host.local_addr();
+        let mut world = CubicWorld::new(false, Arc::clone(&registry));
         let mut client = connect_client(addr);
         client
             .write_all(
@@ -530,7 +538,7 @@ mod tests {
                 .encode(),
             )
             .expect("client sends hello");
-        host.tick();
+        host.tick(&mut world);
         read_frame(&mut client); // welcome
         read_frame(&mut client); // sync done
 
@@ -543,7 +551,65 @@ mod tests {
                 .encode(),
             )
             .expect("client sends edit");
-        host.tick();
-        assert_eq!(host.world.get_block(IVec3::new(5, 4, -3)), BlockId(9));
+        host.tick(&mut world);
+        assert_eq!(world.get_block(IVec3::new(5, 4, -3)), BlockId(9));
+    }
+
+    #[test]
+    fn welcome_streams_edits_made_in_the_callers_world() {
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut host = LanHost::bind("127.0.0.1:0").expect("host binds");
+        let addr = host.local_addr();
+        // The host player edits the *game's* world; a joiner must still receive it.
+        let mut world = CubicWorld::new(false, Arc::clone(&registry));
+        world.set_block(IVec3::new(5, 4, -3), BlockId(9), false);
+        let mut client = connect_client(addr);
+        client.set_nonblocking(true).ok();
+        client
+            .write_all(
+                &protocol::Message::Hello {
+                    version: protocol::PROTOCOL_VERSION,
+                    name: "carol".to_owned(),
+                    registry_hash: registry.content_hash(),
+                }
+                .encode(),
+            )
+            .expect("client sends hello");
+        // The join payload can span several ticks (flush writes only what the socket
+        // accepts), and a read may stop mid-frame - accumulate like FrameBuffer does.
+        let mut inbox: Vec<u8> = Vec::new();
+        let mut chunks = 0;
+        let mut synced = false;
+        for _ in 0..2000 {
+            host.tick(&mut world);
+            let mut piece = [0u8; 32 * 1024];
+            if let Ok(count) = client.read(&mut piece) {
+                inbox.extend_from_slice(&piece[..count]);
+            }
+            loop {
+                if inbox.len() < 4 {
+                    break;
+                }
+                let len = u32::from_le_bytes([inbox[0], inbox[1], inbox[2], inbox[3]]) as usize;
+                if inbox.len() < 4 + len {
+                    break;
+                }
+                let payload: Vec<u8> = inbox[4..4 + len].to_vec();
+                inbox.drain(..4 + len);
+                let message = protocol::Message::decode(&payload).expect("frame decodes");
+                match message {
+                    protocol::Message::Welcome { .. } => {}
+                    protocol::Message::ChunkData { .. } => chunks += 1,
+                    protocol::Message::SyncDone => synced = true,
+                    protocol::Message::Snapshot { .. } => {}
+                    other => panic!("unexpected handshake frame {other:?}"),
+                }
+            }
+            if synced {
+                break;
+            }
+        }
+        assert!(synced, "SyncDone arrives after the chunks");
+        assert!(chunks > 0, "the game world's edits must stream to joiners");
     }
 }
