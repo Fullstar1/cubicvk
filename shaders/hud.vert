@@ -14,8 +14,10 @@ layout(location = 1) out vec4 out_color;
 layout(location = 2) flat out uvec2 out_glyph;
 
 void main() {
-    // HUD positions are physical pixels, with (0, 0) at the top left.
-    vec2 ndc = in_pos / pc.resolution * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
+    // HUD positions are physical pixels, with (0, 0) at the top left. Vulkan clip space
+    // has Y pointing down, exactly like framebuffer/pixel coordinates, so (0, 0) maps to
+    // NDC (-1, -1) and `resolution` maps to (1, 1) without any flip.
+    vec2 ndc = in_pos / pc.resolution * 2.0 - 1.0;
     gl_Position = vec4(ndc, 0.0, 1.0);
     out_uv = in_uv;
     out_color = in_color;
