@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use glam::{IVec3, Mat4, Vec3, Vec4};
 use winit::keyboard::KeyCode;
 
-use crate::world::block::{BlockId, HOTBAR_BLOCKS};
+use crate::prototype::BlockRegistry;
+use crate::world::block::BlockId;
 use crate::world::CubicWorld;
 
 pub const PLAYER_RADIUS: f32 = 0.3;
@@ -66,8 +67,8 @@ impl Player {
         Vec3::new(self.yaw.sin() * cp, self.pitch.sin(), -self.yaw.cos() * cp).normalize()
     }
 
-    pub fn selected_block(&self) -> BlockId {
-        HOTBAR_BLOCKS[self.selected_slot % HOTBAR_BLOCKS.len()]
+    pub fn selected_block(&self, registry: &BlockRegistry) -> BlockId {
+        registry.hotbar[self.selected_slot % registry.hotbar.len()]
     }
 
     pub fn on_mouse_delta(&mut self, dx: f64, dy: f64) {
@@ -87,8 +88,8 @@ impl Player {
         }
     }
 
-    pub fn select_scroll(&mut self, delta: i32) {
-        let len = HOTBAR_BLOCKS.len() as i32;
+    pub fn select_scroll(&mut self, delta: i32, registry: &BlockRegistry) {
+        let len = registry.hotbar.len() as i32;
         self.selected_slot = (self.selected_slot as i32 + delta).rem_euclid(len) as usize;
     }
 
@@ -134,7 +135,10 @@ impl Player {
         for by in min_y..=max_y {
             for bz in min_z..=max_z {
                 for bx in min_x..=max_x {
-                    if world.get_block(IVec3::new(bx, by, bz)).is_solid() {
+                    if world
+                        .registry
+                        .is_solid(world.get_block(IVec3::new(bx, by, bz)))
+                    {
                         return true;
                     }
                 }

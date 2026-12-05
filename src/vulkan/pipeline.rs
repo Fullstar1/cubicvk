@@ -7,6 +7,7 @@ use anyhow::Result;
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
 
+use crate::ui::HudVertex;
 use crate::vulkan::context::VkContext;
 use crate::world::mesher::VoxelVertex;
 
@@ -14,6 +15,8 @@ const VOXEL_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/voxel.ve
 const VOXEL_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/voxel.frag.spv"));
 const LINE_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/line.vert.spv"));
 const LINE_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/line.frag.spv"));
+const HUD_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hud.vert.spv"));
+const HUD_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hud.frag.spv"));
 
 /// 112-byte push constant block (<= 128-byte guaranteed Vulkan minimum).
 #[repr(C)]
@@ -38,6 +41,8 @@ pub struct Pipelines {
     pub voxel_trans: vk::Pipeline,
     pub line_layout: vk::PipelineLayout,
     pub line: vk::Pipeline,
+    pub hud_layout: vk::PipelineLayout,
+    pub hud: vk::Pipeline,
 }
 
 impl Pipelines {
@@ -50,6 +55,8 @@ impl Pipelines {
         let v_frag = create_shader_module(ctx, VOXEL_FRAG_SPV)?;
         let l_vert = create_shader_module(ctx, LINE_VERT_SPV)?;
         let l_frag = create_shader_module(ctx, LINE_FRAG_SPV)?;
+        let h_vert = create_shader_module(ctx, HUD_VERT_SPV)?;
+        let h_frag = create_shader_module(ctx, HUD_FRAG_SPV)?;
 
         let set_layouts = [tex_set_layout];
         let v_push = [vk::PushConstantRange::default()
@@ -82,11 +89,25 @@ impl Pipelines {
         };
         let line = build_line_pipeline(ctx, render_pass, line_layout, l_vert, l_frag)?;
 
+        let h_push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX)
+            .offset(0)
+            .size(size_of::<[f32; 2]>() as u32)];
+        let hud_layout = unsafe {
+            ctx.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&h_push),
+                None,
+            )?
+        };
+        let hud = build_hud_pipeline(ctx, render_pass, hud_layout, h_vert, h_frag)?;
+
         unsafe {
             ctx.device.destroy_shader_module(v_vert, None);
             ctx.device.destroy_shader_module(v_frag, None);
             ctx.device.destroy_shader_module(l_vert, None);
             ctx.device.destroy_shader_module(l_frag, None);
+            ctx.device.destroy_shader_module(h_vert, None);
+            ctx.device.destroy_shader_module(h_frag, None);
         }
 
         Ok(Self {
@@ -95,6 +116,8 @@ impl Pipelines {
             voxel_trans,
             line_layout,
             line,
+            hud_layout,
+            hud,
         })
     }
 
@@ -105,6 +128,8 @@ impl Pipelines {
             ctx.device.destroy_pipeline_layout(self.voxel_layout, None);
             ctx.device.destroy_pipeline(self.line, None);
             ctx.device.destroy_pipeline_layout(self.line_layout, None);
+            ctx.device.destroy_pipeline(self.hud, None);
+            ctx.device.destroy_pipeline_layout(self.hud_layout, None);
         }
     }
 }
@@ -315,4 +340,98 @@ fn build_line_pipeline(
             .map_err(|(_, e)| e)?
     };
     Ok(pipelines[0])
+}
+
+/// One depth-free, alpha-blended triangle pass for every HUD shape and bitmap glyph.
+fn build_hud_pipeline(
+    ctx: &VkContext,
+    render_pass: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    vert: vk::ShaderModule,
+    frag: vk::ShaderModule,
+) -> Result<vk::Pipeline> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert)
+            .name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag)
+            .name(c"main"),
+    ];
+    let bindings = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(size_of::<HudVertex>() as u32)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let attributes = [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(offset_of!(HudVertex, pos) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(offset_of!(HudVertex, uv) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .location(2)
+            .binding(0)
+            .format(vk::Format::R32G32B32A32_SFLOAT)
+            .offset(offset_of!(HudVertex, color) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .location(3)
+            .binding(0)
+            .format(vk::Format::R32G32_UINT)
+            .offset(offset_of!(HudVertex, glyph) as u32),
+    ];
+    let input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attributes);
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(false)
+        .depth_write_enable(false);
+    let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+        .alpha_blend_op(vk::BlendOp::ADD)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(0);
+    Ok(unsafe {
+        ctx.device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+            .map_err(|(_, err)| err)?[0]
+    })
 }

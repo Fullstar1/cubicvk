@@ -16,7 +16,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SHADERS: &[&str] = &["voxel.vert", "voxel.frag", "line.vert", "line.frag"];
+const SHADERS: &[&str] = &[
+    "voxel.vert",
+    "voxel.frag",
+    "line.vert",
+    "line.frag",
+    "hud.vert",
+    "hud.frag",
+];
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 
 enum Compiler {

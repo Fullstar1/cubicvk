@@ -1,0 +1,678 @@
+//! Small immediate-mode HUD drawn by one Vulkan draw call. No GUI framework, font atlas,
+//! texture uploads or platform UI dependency: glyphs are packed 8x8 public-domain bitmaps.
+
+use bytemuck::{Pod, Zeroable};
+use font8x8::{UnicodeFonts, BASIC_FONTS};
+
+use crate::player::Player;
+use crate::prototype::BlockRegistry;
+use crate::world::chunk::world_to_chunk;
+use crate::world::raycast::RaycastHit;
+
+const INK: [f32; 4] = [0.95, 0.97, 1.0, 1.0];
+const MUTED: [f32; 4] = [0.63, 0.72, 0.83, 1.0];
+const ORANGE: [f32; 4] = [1.0, 0.55, 0.22, 1.0];
+const GREEN: [f32; 4] = [0.44, 0.88, 0.68, 1.0];
+const PANEL: [f32; 4] = [0.035, 0.064, 0.11, 0.86];
+const SOLID: [u32; 2] = [u32::MAX; 2];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiScreen {
+    Playing,
+    Paused,
+    Help,
+    Mods,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiAction {
+    Resume,
+    Reset,
+    Quit,
+    Help,
+    Mods,
+    Back,
+    ToggleGrid,
+    SelectSlot(usize),
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+pub struct HudVertex {
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    pub glyph: [u32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl Rect {
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Button {
+    rect: Rect,
+    action: UiAction,
+}
+
+/// All content is rebuilt into one host-visible frame-local buffer on each redraw.
+pub struct UiFrame {
+    pub vertices: Vec<HudVertex>,
+    buttons: Vec<Button>,
+    scale: f32,
+}
+
+impl UiFrame {
+    /// Position is in physical pixels as reported by winit::WindowEvent::CursorMoved.
+    pub fn action_at(&self, px: f32, py: f32) -> Option<UiAction> {
+        let x = px / self.scale;
+        let y = py / self.scale;
+        self.buttons
+            .iter()
+            .rev()
+            .find(|button| button.rect.contains(x, y))
+            .map(|button| button.action)
+    }
+}
+
+pub struct UiModel<'a> {
+    pub screen: UiScreen,
+    pub player: &'a Player,
+    pub registry: &'a BlockRegistry,
+    pub target: Option<RaycastHit>,
+    pub fps: u32,
+    pub chunk_count: usize,
+    pub gpu_chunks: usize,
+    pub show_grid: bool,
+}
+
+struct Painter {
+    frame: UiFrame,
+    width: f32,
+    height: f32,
+    hover: Option<(f32, f32)>,
+}
+
+impl Painter {
+    fn new(width: u32, height: u32, dpi: f32, hover: Option<(f32, f32)>) -> Self {
+        let scale = dpi.clamp(1.0, 2.5);
+        Self {
+            frame: UiFrame {
+                vertices: Vec::with_capacity(2400),
+                buttons: Vec::new(),
+                scale,
+            },
+            width: width as f32 / scale,
+            height: height as f32 / scale,
+            hover: hover.map(|(x, y)| (x / scale, y / scale)),
+        }
+    }
+
+    fn vertex(
+        &self,
+        x: f32,
+        y: f32,
+        u: f32,
+        v: f32,
+        color: [f32; 4],
+        glyph: [u32; 2],
+    ) -> HudVertex {
+        HudVertex {
+            pos: [x * self.frame.scale, y * self.frame.scale],
+            uv: [u, v],
+            color,
+            glyph,
+        }
+    }
+
+    fn quad(&mut self, rect: Rect, color: [f32; 4], glyph: [u32; 2]) {
+        let x = rect.x;
+        let y = rect.y;
+        let r = x + rect.w;
+        let b = y + rect.h;
+        let a = self.vertex(x, y, 0.0, 0.0, color, glyph);
+        let c = self.vertex(r, y, 1.0, 0.0, color, glyph);
+        let d = self.vertex(r, b, 1.0, 1.0, color, glyph);
+        let e = self.vertex(x, b, 0.0, 1.0, color, glyph);
+        self.frame.vertices.extend_from_slice(&[a, c, d, a, d, e]);
+    }
+
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        if w > 0.0 && h > 0.0 {
+            self.quad(Rect { x, y, w, h }, color, SOLID);
+        }
+    }
+
+    fn outline(&mut self, rect: Rect, thickness: f32, color: [f32; 4]) {
+        self.rect(rect.x, rect.y, rect.w, thickness, color);
+        self.rect(
+            rect.x,
+            rect.y + rect.h - thickness,
+            rect.w,
+            thickness,
+            color,
+        );
+        self.rect(rect.x, rect.y, thickness, rect.h, color);
+        self.rect(
+            rect.x + rect.w - thickness,
+            rect.y,
+            thickness,
+            rect.h,
+            color,
+        );
+    }
+
+    fn text(&mut self, x: f32, y: f32, text: &str, size: f32, color: [f32; 4]) {
+        let advance = 8.0 * size;
+        for (index, letter) in text.chars().enumerate() {
+            let char_x = x + index as f32 * advance;
+            if char_x + advance > self.width - 4.0 {
+                break;
+            }
+            let char = if letter.is_ascii() { letter } else { '?' };
+            let bytes = BASIC_FONTS.get(char).unwrap_or([0; 8]);
+            let glyph = [
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            ];
+            if glyph != [0, 0] {
+                self.quad(
+                    Rect {
+                        x: char_x,
+                        y,
+                        w: advance,
+                        h: advance,
+                    },
+                    color,
+                    glyph,
+                );
+            }
+        }
+    }
+
+    fn center_text(&mut self, center_x: f32, y: f32, text: &str, size: f32, color: [f32; 4]) {
+        let x = (center_x - text.chars().count() as f32 * 4.0 * size).max(5.0);
+        self.text(x, y, text, size, color);
+    }
+
+    fn button(&mut self, rect: Rect, label: &str, action: UiAction, accent: bool) {
+        let hover = self.hover.is_some_and(|(x, y)| rect.contains(x, y));
+        let bg = if accent {
+            if hover {
+                [0.98, 0.60, 0.30, 0.98]
+            } else {
+                [0.93, 0.48, 0.19, 0.98]
+            }
+        } else if hover {
+            [0.19, 0.29, 0.40, 0.98]
+        } else {
+            [0.12, 0.18, 0.25, 0.96]
+        };
+        self.rect(rect.x, rect.y, rect.w, rect.h, bg);
+        let fg = if accent { [0.06, 0.09, 0.13, 1.0] } else { INK };
+        self.center_text(
+            rect.x + rect.w / 2.0,
+            rect.y + (rect.h - 16.0) / 2.0,
+            label,
+            2.0,
+            fg,
+        );
+        self.frame.buttons.push(Button { rect, action });
+    }
+
+    fn cube(&mut self, cx: f32, cy: f32, color: [u8; 3], transparent: bool) {
+        // Three flat-shaded faces form a readable block silhouette in each hotbar slot.
+        let [r, g, b] = color.map(|value| f32::from(value) / 255.0);
+        let alpha = if transparent { 0.78 } else { 1.0 };
+        self.diamond(
+            [cx, cy - 11.0],
+            [cx + 10.0, cy - 6.0],
+            [cx, cy - 1.0],
+            [cx - 10.0, cy - 6.0],
+            [r, g, b, alpha],
+        );
+        self.diamond(
+            [cx - 10.0, cy - 6.0],
+            [cx, cy - 1.0],
+            [cx, cy + 11.0],
+            [cx - 10.0, cy + 5.0],
+            [r * 0.72, g * 0.72, b * 0.72, alpha],
+        );
+        self.diamond(
+            [cx, cy - 1.0],
+            [cx + 10.0, cy - 6.0],
+            [cx + 10.0, cy + 5.0],
+            [cx, cy + 11.0],
+            [r * 0.52, g * 0.52, b * 0.52, alpha],
+        );
+    }
+
+    fn diamond(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2], color: [f32; 4]) {
+        for p in [a, b, c, a, c, d] {
+            self.frame
+                .vertices
+                .push(self.vertex(p[0], p[1], 0.5, 0.5, color, SOLID));
+        }
+    }
+
+    fn modal_base(&mut self, heading: &str, subtitle: &str, panel_h: f32) -> (f32, f32, f32) {
+        self.rect(
+            0.0,
+            0.0,
+            self.width,
+            self.height,
+            [0.015, 0.027, 0.05, 0.60],
+        );
+        let panel_w = (self.width - 24.0).min(470.0);
+        let panel_h = panel_h.min(self.height - 20.0);
+        let x = (self.width - panel_w) * 0.5;
+        let y = (self.height - panel_h) * 0.5;
+        self.rect(x, y, panel_w, panel_h, [0.035, 0.063, 0.11, 0.97]);
+        self.outline(
+            Rect {
+                x,
+                y,
+                w: panel_w,
+                h: panel_h,
+            },
+            1.0,
+            [0.19, 0.30, 0.40, 0.93],
+        );
+        self.rect(x, y, 4.0, 68.0_f32.min(panel_h), ORANGE);
+        self.center_text(x + panel_w * 0.5, y + 16.0, heading, 2.5, INK);
+        self.center_text(x + panel_w * 0.5, y + 45.0, subtitle, 1.2, MUTED);
+        (x, y, panel_w)
+    }
+}
+
+/// The same build produces both GPU vertices and hit-test targets, so mouse actions and
+/// render layout cannot drift apart on resize or high-DPI displays.
+pub fn build_ui(
+    physical_width: u32,
+    physical_height: u32,
+    scale_factor: f32,
+    hover: Option<(f32, f32)>,
+    model: &UiModel<'_>,
+) -> UiFrame {
+    let mut painter = Painter::new(physical_width, physical_height, scale_factor, hover);
+    if painter.width < 280.0 || painter.height < 180.0 {
+        return painter.frame;
+    }
+
+    let chunk = world_to_chunk(model.player.pos.floor().as_ivec3());
+    painter.rect(12.0, 12.0, 254.0_f32.min(painter.width - 24.0), 59.0, PANEL);
+    painter.rect(12.0, 12.0, 3.0, 59.0, ORANGE);
+    painter.text(24.0, 20.0, "CUBICVK", 2.0, INK);
+    painter.text(156.0, 22.0, &format!("{} FPS", model.fps), 1.3, GREEN);
+    painter.text(
+        24.0,
+        42.0,
+        &format!(
+            "XYZ {:.1} {:.1} {:.1}",
+            model.player.pos.x, model.player.pos.y, model.player.pos.z
+        ),
+        1.2,
+        MUTED,
+    );
+    painter.text(
+        24.0,
+        57.0,
+        &format!(
+            "CHUNK {} {} {}  |  {} GPU",
+            chunk.x, chunk.y, chunk.z, model.gpu_chunks
+        ),
+        1.0,
+        MUTED,
+    );
+
+    if painter.width > 630.0 {
+        let label = if model.show_grid {
+            "G GRID ON"
+        } else {
+            "G GRID"
+        };
+        let right = painter.width - 166.0;
+        painter.rect(right - 8.0, 12.0, 162.0, 29.0, PANEL);
+        painter.text(
+            right,
+            19.0,
+            label,
+            1.35,
+            if model.show_grid { GREEN } else { MUTED },
+        );
+        painter.text(right + 100.0, 19.0, "F1", 1.35, ORANGE);
+        painter.frame.buttons.push(Button {
+            rect: Rect {
+                x: right - 8.0,
+                y: 12.0,
+                w: 85.0,
+                h: 29.0,
+            },
+            action: UiAction::ToggleGrid,
+        });
+        if model.player.flying {
+            painter.rect(right - 8.0, 47.0, 72.0, 22.0, [0.08, 0.29, 0.31, 0.84]);
+            painter.text(right, 50.0, "FLYING", 1.15, GREEN);
+        }
+    }
+
+    if model.screen == UiScreen::Playing {
+        let cx = painter.width * 0.5;
+        let cy = painter.height * 0.5;
+        painter.rect(cx - 1.0, cy - 9.0, 2.0, 18.0, [0.08, 0.12, 0.17, 0.85]);
+        painter.rect(cx - 9.0, cy - 1.0, 18.0, 2.0, [0.08, 0.12, 0.17, 0.85]);
+        painter.rect(cx - 1.0, cy - 7.0, 2.0, 14.0, INK);
+        painter.rect(cx - 7.0, cy - 1.0, 14.0, 2.0, INK);
+    }
+
+    let hotbar = &model.registry.hotbar;
+    let page = model.player.selected_slot / 9;
+    let visible = hotbar.len().saturating_sub(page * 9).min(9);
+    let slot = if painter.width < 660.0 { 37.0 } else { 46.0 };
+    let gap = 4.0;
+    let width = visible as f32 * (slot + gap) + 14.0;
+    let hx = (painter.width - width) * 0.5;
+    let hy = painter.height - slot - 24.0;
+    painter.rect(hx, hy - 7.0, width, slot + 14.0, PANEL);
+    for offset in 0..visible {
+        let idx = page * 9 + offset;
+        let id = hotbar[idx];
+        let proto = model.registry.get(id);
+        let rect = Rect {
+            x: hx + 7.0 + offset as f32 * (slot + gap),
+            y: hy,
+            w: slot,
+            h: slot,
+        };
+        let active = model.player.selected_slot == idx;
+        painter.rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            if active {
+                [0.24, 0.19, 0.16, 0.97]
+            } else {
+                [0.10, 0.16, 0.22, 0.85]
+            },
+        );
+        painter.outline(
+            rect,
+            if active { 2.0 } else { 1.0 },
+            if active {
+                ORANGE
+            } else {
+                [0.24, 0.34, 0.41, 0.83]
+            },
+        );
+        painter.cube(
+            rect.x + slot / 2.0,
+            rect.y + slot / 2.0 + 3.0,
+            proto.color,
+            proto.transparent,
+        );
+        painter.text(
+            rect.x + 4.0,
+            rect.y + 3.0,
+            &(offset + 1).to_string(),
+            1.0,
+            if active { ORANGE } else { MUTED },
+        );
+        painter.frame.buttons.push(Button {
+            rect,
+            action: UiAction::SelectSlot(idx),
+        });
+    }
+
+    let selected = model
+        .registry
+        .get(model.player.selected_block(model.registry));
+    let selection = if hotbar.len() > 9 {
+        format!(
+            "{}  |  PAGE {}/{}  SCROLL",
+            selected.name,
+            page + 1,
+            hotbar.len().div_ceil(9)
+        )
+    } else {
+        selected.name.clone()
+    };
+    painter.center_text(painter.width * 0.5, hy - 45.0, &selected.key, 1.0, MUTED);
+    painter.center_text(painter.width * 0.5, hy - 30.0, &selection, 1.7, INK);
+
+    if let Some(hit) = model.target {
+        let name = &model.registry.get(hit.block_id).name;
+        painter.center_text(
+            painter.width * 0.5,
+            painter.height * 0.5 + 22.0,
+            name,
+            1.4,
+            INK,
+        );
+    }
+
+    if model.screen != UiScreen::Playing {
+        let body_h = match model.screen {
+            UiScreen::Paused => 318.0,
+            UiScreen::Help => 404.0,
+            UiScreen::Mods => 350.0,
+            UiScreen::Playing => 0.0,
+        };
+        let subtitle = match model.screen {
+            UiScreen::Paused => "PAUSED / WORLD SIMULATION STOPPED",
+            UiScreen::Help => "CONTROLS / PLAY GUIDE",
+            UiScreen::Mods => "DATA-STAGE PROTOTYPES / RESTART TO RELOAD",
+            UiScreen::Playing => "",
+        };
+        let (x, y, w) = painter.modal_base("CUBICVK", subtitle, body_h);
+        let pad = 27.0;
+        let bw = (w - pad * 2.0 - 10.0) * 0.5;
+        let button_rect = |col: usize, row_y: f32| Rect {
+            x: x + pad + col as f32 * (bw + 10.0),
+            y: row_y,
+            w: bw,
+            h: 40.0,
+        };
+
+        match model.screen {
+            UiScreen::Paused => {
+                painter.text(
+                    x + pad,
+                    y + 89.0,
+                    &format!("{} CUBES LOADED", model.chunk_count),
+                    1.5,
+                    MUTED,
+                );
+                painter.text(
+                    x + pad,
+                    y + 112.0,
+                    &format!(
+                        "{} MODS / {} BLOCKS",
+                        model.registry.mods.len(),
+                        hotbar.len()
+                    ),
+                    1.5,
+                    MUTED,
+                );
+                painter.button(button_rect(0, y + 150.0), "RESUME", UiAction::Resume, true);
+                painter.button(
+                    button_rect(1, y + 150.0),
+                    "RESET FLAT",
+                    UiAction::Reset,
+                    false,
+                );
+                painter.button(button_rect(0, y + 198.0), "CONTROLS", UiAction::Help, false);
+                painter.button(button_rect(1, y + 198.0), "MODS", UiAction::Mods, false);
+                painter.button(
+                    Rect {
+                        x: x + pad,
+                        y: y + 246.0,
+                        w: w - pad * 2.0,
+                        h: 40.0,
+                    },
+                    "QUIT",
+                    UiAction::Quit,
+                    false,
+                );
+                painter.center_text(x + w * 0.5, y + 294.0, "ESC TO RESUME", 1.1, MUTED);
+            }
+            UiScreen::Help => {
+                let rows = [
+                    ("MOVE", "W A S D"),
+                    ("LOOK", "MOUSE"),
+                    ("BREAK / PLACE", "LEFT / RIGHT OR E"),
+                    ("PICK BLOCK", "MIDDLE OR Q"),
+                    ("HOTBAR", "1-9 / SCROLL"),
+                    ("JUMP / FLY", "SPACE / F"),
+                    ("SPRINT / DESCEND", "SHIFT"),
+                    ("CHUNK GRID", "G"),
+                    ("MODS", "F2"),
+                    ("PAUSE / RESUME", "ESC"),
+                ];
+                for (index, (key, value)) in rows.iter().enumerate() {
+                    let ly = y + 82.0 + index as f32 * 25.0;
+                    painter.text(x + pad, ly, key, 1.4, MUTED);
+                    painter.text(x + w * 0.48, ly, value, 1.35, INK);
+                }
+                painter.button(button_rect(0, y + 341.0), "BACK", UiAction::Back, false);
+                painter.button(button_rect(1, y + 341.0), "RESUME", UiAction::Resume, true);
+            }
+            UiScreen::Mods => {
+                if model.registry.mods.is_empty() {
+                    painter.text(x + pad, y + 94.0, "NO MODS LOADED", 1.6, INK);
+                    painter.text(
+                        x + pad,
+                        y + 122.0,
+                        "ADD MOD FOLDERS NEXT TO THE GAME",
+                        1.2,
+                        MUTED,
+                    );
+                } else {
+                    for (index, manifest) in model.registry.mods.iter().take(6).enumerate() {
+                        let ly = y + 86.0 + index as f32 * 31.0;
+                        painter.rect(x + pad, ly, 4.0, 22.0, GREEN);
+                        painter.text(x + pad + 13.0, ly + 1.0, &manifest.title, 1.55, INK);
+                        painter.text(
+                            x + pad + 13.0,
+                            ly + 15.0,
+                            &format!(
+                                "{}  V{}  {} BLOCKS",
+                                manifest.id, manifest.version, manifest.block_count
+                            ),
+                            1.0,
+                            MUTED,
+                        );
+                    }
+                    if model.registry.mods.len() > 6 {
+                        painter.text(
+                            x + pad,
+                            y + 275.0,
+                            "MORE MODS LOADED; SEE GAME LOG",
+                            1.1,
+                            MUTED,
+                        );
+                    }
+                }
+                painter.button(button_rect(0, y + 284.0), "BACK", UiAction::Back, false);
+                painter.button(button_rect(1, y + 284.0), "RESUME", UiAction::Resume, true);
+                painter.center_text(
+                    x + w * 0.5,
+                    y + 330.0,
+                    "MODS LOAD AT GAME START",
+                    1.0,
+                    MUTED,
+                );
+            }
+            UiScreen::Playing => {}
+        }
+    }
+
+    painter.frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prototype::BlockRegistry;
+
+    fn test_frame(screen: UiScreen) -> UiFrame {
+        let registry = BlockRegistry::builtin();
+        let player = Player::new();
+        build_ui(
+            1280,
+            720,
+            1.0,
+            None,
+            &UiModel {
+                screen,
+                player: &player,
+                registry: &registry,
+                target: None,
+                fps: 120,
+                chunk_count: 300,
+                gpu_chunks: 96,
+                show_grid: false,
+            },
+        )
+    }
+
+    #[test]
+    fn pause_buttons_are_clickable_and_game_stays_visible_under_hud() {
+        let frame = test_frame(UiScreen::Paused);
+        assert!(!frame.vertices.is_empty());
+        assert!(frame.vertices.len().is_multiple_of(6));
+        assert!(frame.buttons.iter().any(|b| b.action == UiAction::Quit));
+        let resume = frame
+            .buttons
+            .iter()
+            .find(|b| b.action == UiAction::Resume)
+            .unwrap();
+        assert_eq!(
+            frame.action_at(resume.rect.x + 5.0, resume.rect.y + 5.0),
+            Some(UiAction::Resume)
+        );
+    }
+
+    #[test]
+    fn hotbar_buttons_match_registry_slots_and_dpi_hit_testing() {
+        let registry = BlockRegistry::builtin();
+        let player = Player::new();
+        let frame = build_ui(
+            2560,
+            1440,
+            2.0,
+            None,
+            &UiModel {
+                screen: UiScreen::Playing,
+                player: &player,
+                registry: &registry,
+                target: None,
+                fps: 144,
+                chunk_count: 400,
+                gpu_chunks: 78,
+                show_grid: false,
+            },
+        );
+        let slots: Vec<_> = frame
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.action, UiAction::SelectSlot(_)))
+            .collect();
+        assert_eq!(slots.len(), 9);
+        let last = slots[8];
+        assert_eq!(
+            frame.action_at((last.rect.x + 8.0) * 2.0, (last.rect.y + 8.0) * 2.0),
+            Some(UiAction::SelectSlot(8))
+        );
+    }
+}

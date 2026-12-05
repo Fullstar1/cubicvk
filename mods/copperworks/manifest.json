@@ -1,0 +1,6 @@
+{
+  "id": "copperworks",
+  "title": "Copperworks",
+  "version": "0.1.0",
+  "dependencies": ["cubicvk"]
+}

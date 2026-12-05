@@ -1,10 +1,14 @@
 mod player;
+mod prototype;
+mod ui;
 mod vulkan;
 mod world;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use glam::{IVec3, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -16,8 +20,10 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::player::{Player, REACH_DISTANCE};
+use crate::prototype::BlockRegistry;
+use crate::ui::{build_ui, UiAction, UiFrame, UiModel, UiScreen};
 use crate::vulkan::VulkanRenderer;
-use crate::world::block::{BlockId, HOTBAR_BLOCKS};
+use crate::world::block::BlockId;
 use crate::world::chunk::world_to_chunk;
 use crate::world::mesher::mesh_cubic_chunk;
 use crate::world::raycast::{raycast_voxel, RaycastHit};
@@ -32,12 +38,16 @@ struct App {
     // Declared BEFORE `window` so Vulkan destroys the swapchain & surface while the window is alive.
     renderer: Option<VulkanRenderer>,
     window: Option<Window>,
+    registry: Arc<BlockRegistry>,
     world: CubicWorld,
     player: Player,
     /// Player position before the most recent fixed tick (start of the interpolation span).
     prev_pos: Vec3,
     keys: HashSet<KeyCode>,
     cursor_locked: bool,
+    screen: UiScreen,
+    cursor: Option<(f32, f32)>,
+    hud: Option<UiFrame>,
     show_chunk_grid: bool,
     current_hit: Option<RaycastHit>,
     last_frame: Instant,
@@ -48,16 +58,31 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new() -> Result<Self> {
+        let mods_dir = BlockRegistry::discover_mods_dir();
+        let registry = Arc::new(BlockRegistry::load_from_dir(&mods_dir)?);
+        log::info!("Mods directory: {}", mods_dir.display());
+        for info in &registry.mods {
+            log::info!(
+                "Loaded mod: {} v{} ({} blocks)",
+                info.id,
+                info.version,
+                info.block_count
+            );
+        }
         let player = Player::new();
-        Self {
+        Ok(Self {
             renderer: None,
             window: None,
-            world: CubicWorld::new(true),
+            world: CubicWorld::new(true, Arc::clone(&registry)),
+            registry,
             prev_pos: player.pos,
             player,
             keys: HashSet::new(),
             cursor_locked: false,
+            screen: UiScreen::Playing,
+            cursor: None,
+            hud: None,
             show_chunk_grid: false,
             current_hit: None,
             last_frame: Instant::now(),
@@ -65,7 +90,7 @@ impl App {
             fps_frames: 0,
             fps_timer: 0.0,
             fps: 60,
-        }
+        })
     }
 
     fn set_cursor_lock(&mut self, locked: bool) {
@@ -83,6 +108,45 @@ impl App {
             window.set_cursor_visible(true);
             self.cursor_locked = false;
             self.keys.clear();
+        }
+    }
+
+    fn pause(&mut self) {
+        self.screen = UiScreen::Paused;
+        self.set_cursor_lock(false);
+        self.prev_pos = self.player.pos;
+    }
+
+    fn resume_playing(&mut self) {
+        self.screen = UiScreen::Playing;
+        self.prev_pos = self.player.pos;
+        self.last_frame = Instant::now();
+        self.set_cursor_lock(true);
+    }
+
+    fn ui_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
+        match action {
+            UiAction::Resume => self.resume_playing(),
+            UiAction::Reset => {
+                self.reset_world();
+                self.resume_playing();
+            }
+            UiAction::Quit => event_loop.exit(),
+            UiAction::Help => {
+                self.screen = UiScreen::Help;
+                self.set_cursor_lock(false);
+            }
+            UiAction::Mods => {
+                self.screen = UiScreen::Mods;
+                self.set_cursor_lock(false);
+            }
+            UiAction::Back => self.screen = UiScreen::Paused,
+            UiAction::ToggleGrid => self.show_chunk_grid = !self.show_chunk_grid,
+            UiAction::SelectSlot(slot) => {
+                if slot < self.registry.hotbar.len() {
+                    self.player.selected_slot = slot;
+                }
+            }
         }
     }
 
@@ -108,6 +172,7 @@ impl App {
         };
         let world = &self.world;
         let mesh = mesh_cubic_chunk(
+            &self.registry,
             chunk,
             |p| world.get_block(p),
             |n| world.is_chunk_fully_opaque(n),
@@ -173,9 +238,9 @@ impl App {
         if self.player.overlaps_block(target) {
             return;
         }
-        let touched = self
-            .world
-            .set_block(target, self.player.selected_block(), true);
+        let touched =
+            self.world
+                .set_block(target, self.player.selected_block(&self.registry), true);
         if !touched.is_empty() {
             self.remesh_edit(&touched);
             self.update_raycast();
@@ -185,7 +250,7 @@ impl App {
     fn pick_block(&mut self) {
         self.update_raycast();
         if let Some(hit) = self.current_hit {
-            if let Some(idx) = HOTBAR_BLOCKS.iter().position(|&b| b == hit.block_id) {
+            if let Some(idx) = self.registry.hotbar.iter().position(|&b| b == hit.block_id) {
                 self.player.selected_slot = idx;
             }
         }
@@ -227,7 +292,9 @@ impl App {
             gpu_chunks,
             self.world.chunks.len(),
             self.player.selected_slot + 1,
-            self.player.selected_block().name(),
+            self.registry
+                .get(self.player.selected_block(&self.registry))
+                .name,
             mode,
             grid,
             lock_hint,
@@ -244,7 +311,7 @@ impl App {
             // Remember where this tick started; rendering interpolates from here.
             self.prev_pos = self.player.pos;
             self.world.tick_flashes(FIXED_DT);
-            if self.cursor_locked {
+            if self.screen == UiScreen::Playing && self.cursor_locked {
                 self.player.step(FIXED_DT, &self.keys, &self.world);
             }
             let unloaded = self.world.stream_around(self.player.pos);
@@ -257,7 +324,11 @@ impl App {
         }
 
         self.flush_dirty_chunks(64, MESH_BUDGET_PER_FRAME);
-        self.update_raycast();
+        if self.screen == UiScreen::Playing {
+            self.update_raycast();
+        } else {
+            self.current_hit = None;
+        }
 
         // Draw the camera between the last two ticks: smooth motion on 120/144/240 Hz
         // displays while the simulation stays at a fixed 60 Hz. Mouse look is not
@@ -266,16 +337,40 @@ impl App {
         let mut view = self.player.clone();
         view.pos = self.prev_pos.lerp(self.player.pos, alpha);
 
-        if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
-            if let Err(err) = renderer.render(
-                window,
-                &self.world,
-                &view,
-                self.current_hit,
-                self.show_chunk_grid,
-            ) {
-                log::error!("Vulkan render error: {err:#}");
+        if let Some(window) = &self.window {
+            let size = window.inner_size();
+            let hud = build_ui(
+                size.width,
+                size.height,
+                window.scale_factor() as f32,
+                self.cursor,
+                &UiModel {
+                    screen: self.screen,
+                    player: &self.player,
+                    registry: &self.registry,
+                    target: self.current_hit,
+                    fps: self.fps,
+                    chunk_count: self.world.chunks.len(),
+                    gpu_chunks: self
+                        .renderer
+                        .as_ref()
+                        .map_or(0, VulkanRenderer::active_gpu_chunks),
+                    show_grid: self.show_chunk_grid,
+                },
+            );
+            if let Some(renderer) = &mut self.renderer {
+                if let Err(err) = renderer.render(
+                    window,
+                    &self.world,
+                    &view,
+                    self.current_hit,
+                    self.show_chunk_grid,
+                    &hud,
+                ) {
+                    log::error!("Vulkan render error: {err:#}");
+                }
             }
+            self.hud = Some(hud);
         }
 
         self.fps_frames += 1;
@@ -290,7 +385,38 @@ impl App {
 
     fn on_key_pressed(&mut self, code: KeyCode) {
         match code {
-            KeyCode::Escape => self.set_cursor_lock(!self.cursor_locked),
+            KeyCode::Escape => {
+                match self.screen {
+                    UiScreen::Playing => self.pause(),
+                    UiScreen::Paused => self.resume_playing(),
+                    UiScreen::Help | UiScreen::Mods => self.screen = UiScreen::Paused,
+                }
+                return;
+            }
+            KeyCode::F1 => {
+                if self.screen == UiScreen::Help {
+                    self.screen = UiScreen::Paused;
+                } else {
+                    self.screen = UiScreen::Help;
+                    self.set_cursor_lock(false);
+                }
+                return;
+            }
+            KeyCode::F2 => {
+                if self.screen == UiScreen::Mods {
+                    self.screen = UiScreen::Paused;
+                } else {
+                    self.screen = UiScreen::Mods;
+                    self.set_cursor_lock(false);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.screen != UiScreen::Playing {
+            return;
+        }
+        match code {
             KeyCode::KeyG => self.show_chunk_grid = !self.show_chunk_grid,
             KeyCode::KeyF => {
                 self.player.flying = !self.player.flying;
@@ -300,15 +426,32 @@ impl App {
             KeyCode::KeyQ => self.pick_block(),
             KeyCode::KeyR => self.reset_world(),
             KeyCode::Space => self.player.on_space_pressed(),
-            KeyCode::Digit1 => self.player.selected_slot = 0,
-            KeyCode::Digit2 => self.player.selected_slot = 1,
-            KeyCode::Digit3 => self.player.selected_slot = 2,
-            KeyCode::Digit4 => self.player.selected_slot = 3,
-            KeyCode::Digit5 => self.player.selected_slot = 4,
-            KeyCode::Digit6 => self.player.selected_slot = 5,
-            KeyCode::Digit7 => self.player.selected_slot = 6,
-            KeyCode::Digit8 => self.player.selected_slot = 7,
-            KeyCode::Digit9 => self.player.selected_slot = 8,
+            KeyCode::Digit1
+            | KeyCode::Digit2
+            | KeyCode::Digit3
+            | KeyCode::Digit4
+            | KeyCode::Digit5
+            | KeyCode::Digit6
+            | KeyCode::Digit7
+            | KeyCode::Digit8
+            | KeyCode::Digit9 => {
+                let offset = match code {
+                    KeyCode::Digit1 => 0,
+                    KeyCode::Digit2 => 1,
+                    KeyCode::Digit3 => 2,
+                    KeyCode::Digit4 => 3,
+                    KeyCode::Digit5 => 4,
+                    KeyCode::Digit6 => 5,
+                    KeyCode::Digit7 => 6,
+                    KeyCode::Digit8 => 7,
+                    KeyCode::Digit9 => 8,
+                    _ => unreachable!(),
+                };
+                let slot = self.player.selected_slot / 9 * 9 + offset;
+                if slot < self.registry.hotbar.len() {
+                    self.player.selected_slot = slot;
+                }
+            }
             _ => {}
         }
     }
@@ -325,7 +468,8 @@ impl ApplicationHandler for App {
         let window = event_loop
             .create_window(attrs)
             .expect("failed to create window");
-        let renderer = VulkanRenderer::new(&window).expect("failed to initialize Vulkan renderer");
+        let renderer = VulkanRenderer::new(&window, &self.registry)
+            .expect("failed to initialize Vulkan renderer");
 
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -344,13 +488,40 @@ impl ApplicationHandler for App {
                     renderer.mark_resized();
                 }
             }
-            WindowEvent::Focused(false) => self.set_cursor_lock(false),
+            WindowEvent::Focused(false) => {
+                if self.screen == UiScreen::Playing {
+                    self.pause();
+                } else {
+                    self.set_cursor_lock(false);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = Some((position.x as f32, position.y as f32));
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button,
                 ..
             } => {
+                if self.screen != UiScreen::Playing {
+                    if button == MouseButton::Left {
+                        if let Some(action) = self.cursor.and_then(|(x, y)| {
+                            self.hud.as_ref().and_then(|frame| frame.action_at(x, y))
+                        }) {
+                            self.ui_action(action, event_loop);
+                        }
+                    }
+                    return;
+                }
                 if !self.cursor_locked {
+                    if button == MouseButton::Left {
+                        if let Some(action) = self.cursor.and_then(|(x, y)| {
+                            self.hud.as_ref().and_then(|frame| frame.action_at(x, y))
+                        }) {
+                            self.ui_action(action, event_loop);
+                            return;
+                        }
+                    }
                     self.set_cursor_lock(true);
                     return;
                 }
@@ -366,8 +537,9 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
-                if y.abs() > 0.01 {
-                    self.player.select_scroll(if y < 0.0 { 1 } else { -1 });
+                if y.abs() > 0.01 && self.screen == UiScreen::Playing {
+                    self.player
+                        .select_scroll(if y < 0.0 { 1 } else { -1 }, &self.registry);
                     self.update_title();
                 }
             }
@@ -380,7 +552,11 @@ impl ApplicationHandler for App {
                         if !event.repeat {
                             self.on_key_pressed(code);
                         }
-                        self.keys.insert(code);
+                        if self.screen == UiScreen::Playing
+                            && !matches!(code, KeyCode::Escape | KeyCode::F1 | KeyCode::F2)
+                        {
+                            self.keys.insert(code);
+                        }
                     }
                     ElementState::Released => {
                         self.keys.remove(&code);
@@ -412,10 +588,11 @@ impl ApplicationHandler for App {
     }
 }
 
-fn main() {
+fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let event_loop = EventLoop::new().expect("failed to create event loop");
+    let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new();
-    event_loop.run_app(&mut app).expect("event loop error");
+    let mut app = App::new()?;
+    event_loop.run_app(&mut app)?;
+    Ok(())
 }

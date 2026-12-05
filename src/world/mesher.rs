@@ -4,7 +4,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::IVec3;
 
-use crate::world::block::{glass_edge_mask, glass_variant_layer, BlockId};
+use crate::prototype::BlockRegistry;
+use crate::world::block::{connected_edge_mask, BlockId};
 use crate::world::chunk::{local_index, CubicChunk, CHUNK_SIZE_I32};
 
 #[repr(C)]
@@ -86,6 +87,7 @@ const FACES: [FaceDef; 6] = [
 const AO_CURVE: [f32; 4] = [0.46, 0.67, 0.84, 1.0];
 
 pub fn mesh_cubic_chunk<F, O>(
+    registry: &BlockRegistry,
     chunk: &CubicChunk,
     sample_world: F,
     neighbor_opaque: O,
@@ -133,8 +135,9 @@ where
                     continue;
                 }
 
-                let is_glass = id.is_transparent();
-                let is_emissive = id.is_emissive();
+                let prototype = registry.get(id);
+                let is_glass = prototype.transparent;
+                let is_emissive = prototype.emissive;
                 let (verts, indices) = if is_glass {
                     (&mut out.trans_vertices, &mut out.trans_indices)
                 } else {
@@ -150,20 +153,31 @@ where
                     let neighbor = get(lx + nx, ly + ny, lz + nz);
 
                     if is_glass {
-                        if neighbor == id || neighbor.is_opaque() {
+                        if registry.connects(id, neighbor)
+                            || neighbor == id
+                            || registry.is_opaque(neighbor)
+                        {
                             continue;
                         }
-                    } else if neighbor.is_opaque() {
+                    } else if registry.is_opaque(neighbor) {
                         continue;
                     }
 
                     // Connectable glass: pick the edge-frame variant so adjacent glass panes
                     // render as one continuous pane with a frame only on the outer perimeter.
-                    let layer = if is_glass {
-                        glass_variant_layer(glass_edge_mask(fi, get, lx, ly, lz)) as f32
-                    } else {
-                        id.face_layer(fi) as f32
-                    };
+                    let layer = prototype.connected_start.map_or_else(
+                        || prototype.face_layer(fi),
+                        |start| {
+                            let mask = connected_edge_mask(
+                                fi,
+                                |x, y, z| registry.connects(id, get(x, y, z)),
+                                lx,
+                                ly,
+                                lz,
+                            );
+                            start + u32::from(mask)
+                        },
+                    ) as f32;
                     let packed_face = (fi + if is_emissive { 8 } else { 0 }) as f32;
                     let base_v = verts.len() as u32;
                     let mut ao_levels = [3usize; 4];
@@ -179,23 +193,24 @@ where
                             d1[a1] = s1;
                             d2[a2] = s2;
 
-                            let o1 = usize::from(
-                                get(lx + nx + d1[0], ly + ny + d1[1], lz + nz + d1[2]).is_opaque(),
-                            );
-                            let o2 = usize::from(
-                                get(lx + nx + d2[0], ly + ny + d2[1], lz + nz + d2[2]).is_opaque(),
-                            );
+                            let o1 = usize::from(registry.is_opaque(get(
+                                lx + nx + d1[0],
+                                ly + ny + d1[1],
+                                lz + nz + d1[2],
+                            )));
+                            let o2 = usize::from(registry.is_opaque(get(
+                                lx + nx + d2[0],
+                                ly + ny + d2[1],
+                                lz + nz + d2[2],
+                            )));
                             let oc = if o1 == 1 && o2 == 1 {
                                 1
                             } else {
-                                usize::from(
-                                    get(
-                                        lx + nx + d1[0] + d2[0],
-                                        ly + ny + d1[1] + d2[1],
-                                        lz + nz + d1[2] + d2[2],
-                                    )
-                                    .is_opaque(),
-                                )
+                                usize::from(registry.is_opaque(get(
+                                    lx + nx + d1[0] + d2[0],
+                                    ly + ny + d1[1] + d2[1],
+                                    lz + nz + d1[2] + d2[2],
+                                )))
                             };
                             if o1 == 1 && o2 == 1 {
                                 0
@@ -255,21 +270,23 @@ mod tests {
 
     #[test]
     fn sky_and_sealed_stone_chunks_produce_zero_triangles() {
+        let registry = BlockRegistry::builtin();
         let sky = CubicChunk::new_flat(IVec3::new(0, 2, 0));
-        let sky_mesh = mesh_cubic_chunk(&sky, |p| flat_terrain_block(p.y), |_| false);
+        let sky_mesh = mesh_cubic_chunk(&registry, &sky, |p| flat_terrain_block(p.y), |_| false);
         assert!(sky_mesh.is_empty());
 
         let deep = CubicChunk::new_flat(IVec3::new(0, -3, 0));
-        let deep_mesh = mesh_cubic_chunk(&deep, |p| flat_terrain_block(p.y), |_| true);
+        let deep_mesh = mesh_cubic_chunk(&registry, &deep, |p| flat_terrain_block(p.y), |_| true);
         assert!(deep_mesh.is_empty());
     }
 
     #[test]
     fn stacked_glass_panes_connect_without_inner_frames() {
+        let registry = BlockRegistry::builtin();
         let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
-        chunk.set(8, 7, 8, BlockId::Glass);
-        chunk.set(8, 8, 8, BlockId::Glass);
-        let mesh = mesh_cubic_chunk(&chunk, |_| BlockId::Air, |_| false);
+        chunk.set(8, 7, 8, BlockId::Glass, &registry);
+        chunk.set(8, 8, 8, BlockId::Glass, &registry);
+        let mesh = mesh_cubic_chunk(&registry, &chunk, |_| BlockId::Air, |_| false);
 
         // 2 panes x 4 sides + top + bottom = 10 quads; the shared glass face is culled.
         assert_eq!(mesh.trans_indices.len(), 10 * 6);
@@ -282,15 +299,22 @@ mod tests {
             .filter(|v| v.packed_face as usize == 2)
             .map(|v| v.layer)
             .collect();
-        assert!(east_layers.contains(&(glass_variant_layer(0b0111) as f32)));
-        assert!(east_layers.contains(&(glass_variant_layer(0b1011) as f32)));
-        assert!(!east_layers.contains(&(glass_variant_layer(0b1111) as f32)));
+        let start = registry.get(BlockId::Glass).connected_start.unwrap();
+        assert!(east_layers.contains(&((start + 0b0111) as f32)));
+        assert!(east_layers.contains(&((start + 0b1011) as f32)));
+        assert!(!east_layers.contains(&((start + 0b1111) as f32)));
     }
 
     #[test]
     fn flat_surface_chunk_emits_only_top_256_quads() {
+        let registry = BlockRegistry::builtin();
         let surface = CubicChunk::new_flat(IVec3::new(0, 0, 0));
-        let mesh = mesh_cubic_chunk(&surface, |p| flat_terrain_block(p.y), |c| c.y < 0);
+        let mesh = mesh_cubic_chunk(
+            &registry,
+            &surface,
+            |p| flat_terrain_block(p.y),
+            |c| c.y < 0,
+        );
         // Bottom faces culled against cy=-1 dirt; side faces culled against neighbor grass!
         assert_eq!(mesh.opaque_indices.len(), 256 * 6);
         assert_eq!(mesh.opaque_vertices.len(), 256 * 4);

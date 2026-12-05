@@ -13,6 +13,8 @@ use glam::{IVec3, Vec3};
 use winit::window::Window;
 
 use crate::player::{Frustum, Player};
+use crate::prototype::BlockRegistry;
+use crate::ui::{HudVertex, UiFrame};
 use crate::vulkan::buffer::{host_coherent, GpuBuffer};
 use crate::vulkan::context::VkContext;
 use crate::vulkan::pipeline::{LineVertex, Pipelines, VoxelPushConstants};
@@ -25,6 +27,7 @@ use crate::world::CubicWorld;
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const INITIAL_LINE_CAPACITY: usize = 8192;
+const INITIAL_HUD_CAPACITY: usize = 4096;
 
 /// Vertex buffer, index buffer, index count.
 type MeshBuffers = (GpuBuffer, GpuBuffer, u32);
@@ -40,6 +43,8 @@ struct FrameSync {
     in_flight: vk::Fence,
     line_buf: GpuBuffer,
     line_cap: usize,
+    hud_buf: GpuBuffer,
+    hud_cap: usize,
     /// Buffers the GPU may still read until this slot's fence signals.
     deferred_free: Vec<GpuBuffer>,
 }
@@ -100,7 +105,7 @@ fn upload_pair(
 }
 
 impl VulkanRenderer {
-    pub fn new(window: &Window) -> Result<Self> {
+    pub fn new(window: &Window, registry: &BlockRegistry) -> Result<Self> {
         let ctx = VkContext::new(window)?;
         let formats = SurfaceFormats::choose(&ctx)?;
         let render_pass = create_render_pass(&ctx, &formats)?;
@@ -115,7 +120,7 @@ impl VulkanRenderer {
             None => Vec::new(),
         };
 
-        let textures = TextureArray::create_procedural(&ctx)?;
+        let textures = TextureArray::create_procedural(&ctx, registry)?;
 
         let bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -184,12 +189,20 @@ impl VulkanRenderer {
                 vk::BufferUsageFlags::VERTEX_BUFFER,
                 &[host_coherent()],
             )?;
+            let hud_buf = GpuBuffer::new(
+                &ctx,
+                (INITIAL_HUD_CAPACITY * size_of::<HudVertex>()) as vk::DeviceSize,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                &[host_coherent()],
+            )?;
             frames.push(FrameSync {
                 cmd,
                 image_available,
                 in_flight,
                 line_buf,
                 line_cap: INITIAL_LINE_CAPACITY,
+                hud_buf,
+                hud_cap: INITIAL_HUD_CAPACITY,
                 deferred_free: Vec::new(),
             });
         }
@@ -294,6 +307,24 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    fn ensure_hud_capacity(&mut self, frame: usize, needed: usize) -> Result<()> {
+        if needed <= self.frames[frame].hud_cap {
+            return Ok(());
+        }
+        let capacity = needed.next_power_of_two();
+        let buffer = GpuBuffer::new(
+            &self.ctx,
+            (capacity * size_of::<HudVertex>()) as vk::DeviceSize,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            &[host_coherent()],
+        )?;
+        // The frame-slot fence was waited on before this method is called.
+        let old = std::mem::replace(&mut self.frames[frame].hud_buf, buffer);
+        old.destroy(&self.ctx);
+        self.frames[frame].hud_cap = capacity;
+        Ok(())
+    }
+
     pub fn render(
         &mut self,
         window: &Window,
@@ -301,6 +332,7 @@ impl VulkanRenderer {
         player: &Player,
         hit: Option<RaycastHit>,
         show_chunk_grid: bool,
+        hud: &UiFrame,
     ) -> Result<()> {
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -363,6 +395,12 @@ impl VulkanRenderer {
                 .line_buf
                 .write_host(&self.ctx, bytemuck::cast_slice(&lines))?;
         }
+        self.ensure_hud_capacity(frame, hud.vertices.len())?;
+        if !hud.vertices.is_empty() {
+            self.frames[frame]
+                .hud_buf
+                .write_host(&self.ctx, bytemuck::cast_slice(&hud.vertices))?;
+        }
 
         // 3D frustum-culled cubic chunks, nearest first (front-to-back helps early-Z).
         let mut visible: Vec<(IVec3, f32)> = self
@@ -380,6 +418,7 @@ impl VulkanRenderer {
 
         let cmd = self.frames[frame].cmd;
         let line_buffer = self.frames[frame].line_buf.buffer;
+        let hud_buffer = self.frames[frame].hud_buf.buffer;
         let render_finished = self.render_finished[image_index as usize];
         let framebuffer = self
             .swapchain
@@ -476,7 +515,7 @@ impl VulkanRenderer {
                 }
             }
 
-            // Pass 3: selection box, 16³ chunk grid and crosshair.
+            // Pass 3: selection box and the 16x16x16 chunk grid.
             if !lines.is_empty() {
                 device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.line);
                 let matrix = view_proj.to_cols_array_2d();
@@ -489,6 +528,21 @@ impl VulkanRenderer {
                 );
                 device.cmd_bind_vertex_buffers(cmd, 0, &[line_buffer], &[0]);
                 device.cmd_draw(cmd, lines.len() as u32, 1, 0, 0);
+            }
+
+            // Pass 4: one depth-free draw for the entire HUD (panels, glyphs, hotbar).
+            if !hud.vertices.is_empty() {
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.hud);
+                let resolution = [extent.width as f32, extent.height as f32];
+                device.cmd_push_constants(
+                    cmd,
+                    pipes.hud_layout,
+                    vk::ShaderStageFlags::VERTEX,
+                    0,
+                    bytemuck::bytes_of(&resolution),
+                );
+                device.cmd_bind_vertex_buffers(cmd, 0, &[hud_buffer], &[0]);
+                device.cmd_draw(cmd, hud.vertices.len() as u32, 1, 0, 0);
             }
 
             device.cmd_end_render_pass(cmd);
@@ -546,6 +600,7 @@ impl Drop for VulkanRenderer {
                 buf.destroy(&self.ctx);
             }
             frame.line_buf.destroy(&self.ctx);
+            frame.hud_buf.destroy(&self.ctx);
             unsafe {
                 self.ctx
                     .device
@@ -671,27 +726,6 @@ fn build_overlay_lines(
                 );
             }
         }
-    }
-
-    // Minimal crosshair just beyond the near plane.
-    let fwd = player.look_dir();
-    let right = fwd.cross(Vec3::Y).normalize_or_zero();
-    let up = right.cross(fwd).normalize_or_zero();
-    let center = player.eye_pos() + fwd * 0.16;
-    let arm = 0.0042;
-    let color = [1.0, 1.0, 1.0, 0.92];
-    for (a, b) in [
-        (center - right * arm, center + right * arm),
-        (center - up * arm, center + up * arm),
-    ] {
-        lines.push(LineVertex {
-            pos: a.to_array(),
-            color,
-        });
-        lines.push(LineVertex {
-            pos: b.to_array(),
-            color,
-        });
     }
 
     lines

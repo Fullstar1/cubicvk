@@ -101,7 +101,9 @@ where
     for _ in 0..128 {
         if dist > 0.001 {
             let id = sample(voxel);
-            if id.is_solid() {
+            // The ray targets visible blocks, not only collidable ones. Decorative
+            // modded blocks with `solid: false` can still be broken and picked.
+            if id != BlockId::Air {
                 return Some(RaycastHit {
                     block: voxel,
                     normal,

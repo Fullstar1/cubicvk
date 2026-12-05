@@ -42,13 +42,13 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt --all -- --check || echo "::warning::Minor rustfmt formatting diff"
+        run: cargo fmt --all -- --check
 
       - name: Run Clippy lints
-        run: cargo clippy --all-targets
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run cubic-chunk & raycast unit tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
   # 2. Cross-platform release builds (Linux, Windows, macOS)
   build:
@@ -134,7 +134,7 @@ jobs:
           echo "::notice::No GLSL compiler on PATH; build.rs will embed the prebuilt SPIR-V from shaders/prebuilt/"
 
       - name: Build release binary (SPIR-V shaders embedded)
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
@@ -142,6 +142,8 @@ jobs:
           mkdir -p dist
           cp "target/release/${{ matrix.bin }}" dist/
           cp README.md dist/
+          cp MODDING.md dist/
+          cp -R mods dist/mods
           if [ "${{ runner.os }}" = "macOS" ]; then
             MOLTEN_LIB="$(brew --prefix molten-vk)/lib/libMoltenVK.dylib"
             if [ -f "$MOLTEN_LIB" ]; then
@@ -157,6 +159,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target\release\${{ matrix.bin }}" dist\
           Copy-Item README.md dist\
+          Copy-Item MODDING.md dist\
+          Copy-Item mods dist\mods -Recurse
           Compress-Archive -Path dist\* -DestinationPath "${{ matrix.archive }}" -Force
 
       - name: Upload downloadable build artifact

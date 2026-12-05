@@ -6,6 +6,7 @@
 
 use glam::IVec3;
 
+use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 
 pub const CHUNK_SIZE: usize = 16;
@@ -57,7 +58,8 @@ pub const fn flat_terrain_block(wy: i32) -> BlockId {
 pub struct CubicChunk {
     pub coord: IVec3,
     pub blocks: Box<[BlockId; CHUNK_VOLUME]>,
-    pub solid_count: u16,
+    /// Non-air voxels, independent of collision. Decorative non-solid blocks still mesh.
+    pub occupied_count: u16,
     pub opaque_count: u16,
     pub dirty: bool,
     pub modified: bool,
@@ -69,7 +71,7 @@ impl CubicChunk {
     pub fn new_flat(coord: IVec3) -> Self {
         let mut blocks = Box::new([BlockId::Air; CHUNK_VOLUME]);
         let base_y = coord.y * CHUNK_SIZE_I32;
-        let mut solid_count: u16 = 0;
+        let mut occupied_count: u16 = 0;
         let mut opaque_count: u16 = 0;
 
         if base_y > 0 {
@@ -77,7 +79,7 @@ impl CubicChunk {
         } else if base_y + CHUNK_SIZE_I32 - 1 <= -4 {
             // Pure deep underground stone cube
             blocks.fill(BlockId::Stone);
-            solid_count = CHUNK_VOLUME as u16;
+            occupied_count = CHUNK_VOLUME as u16;
             opaque_count = CHUNK_VOLUME as u16;
         } else {
             for ly in 0..CHUNK_SIZE {
@@ -87,17 +89,16 @@ impl CubicChunk {
                 }
                 let start = ly << 8;
                 blocks[start..start + 256].fill(id);
-                solid_count += 256;
-                if id.is_opaque() {
-                    opaque_count += 256;
-                }
+                occupied_count += 256;
+                // All three built-in terrain layers are opaque.
+                opaque_count += 256;
             }
         }
 
         Self {
             coord,
             blocks,
-            solid_count,
+            occupied_count,
             opaque_count,
             dirty: true,
             modified: false,
@@ -105,21 +106,25 @@ impl CubicChunk {
         }
     }
 
-    pub fn from_saved(coord: IVec3, saved: Box<[BlockId; CHUNK_VOLUME]>) -> Self {
-        let mut solid_count = 0u16;
+    pub fn from_saved(
+        coord: IVec3,
+        saved: Box<[BlockId; CHUNK_VOLUME]>,
+        registry: &BlockRegistry,
+    ) -> Self {
+        let mut occupied_count = 0u16;
         let mut opaque_count = 0u16;
         for &b in saved.iter() {
-            if b.is_solid() {
-                solid_count += 1;
+            if b != BlockId::Air {
+                occupied_count += 1;
             }
-            if b.is_opaque() {
+            if registry.is_opaque(b) {
                 opaque_count += 1;
             }
         }
         Self {
             coord,
             blocks: saved,
-            solid_count,
+            occupied_count,
             opaque_count,
             dirty: true,
             modified: true,
@@ -132,22 +137,29 @@ impl CubicChunk {
         self.blocks[local_index(lx, ly, lz)]
     }
 
-    pub fn set(&mut self, lx: usize, ly: usize, lz: usize, id: BlockId) -> bool {
+    pub fn set(
+        &mut self,
+        lx: usize,
+        ly: usize,
+        lz: usize,
+        id: BlockId,
+        registry: &BlockRegistry,
+    ) -> bool {
         let idx = local_index(lx, ly, lz);
         let prev = self.blocks[idx];
         if prev == id {
             return false;
         }
-        if prev.is_solid() {
-            self.solid_count -= 1;
+        if prev != BlockId::Air {
+            self.occupied_count -= 1;
         }
-        if prev.is_opaque() {
+        if registry.is_opaque(prev) {
             self.opaque_count -= 1;
         }
-        if id.is_solid() {
-            self.solid_count += 1;
+        if id != BlockId::Air {
+            self.occupied_count += 1;
         }
-        if id.is_opaque() {
+        if registry.is_opaque(id) {
             self.opaque_count += 1;
         }
         self.blocks[idx] = id;
@@ -158,7 +170,7 @@ impl CubicChunk {
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.solid_count == 0
+        self.occupied_count == 0
     }
 
     #[inline]
@@ -191,7 +203,7 @@ mod tests {
         assert!(sky.is_empty());
 
         let surface = CubicChunk::new_flat(IVec3::new(0, 0, 0));
-        assert_eq!(surface.solid_count, 256); // Only y = 0 grass layer
+        assert_eq!(surface.occupied_count, 256); // Only y = 0 grass layer
         assert_eq!(surface.get(4, 0, 9), BlockId::Grass);
         assert_eq!(surface.get(4, 1, 9), BlockId::Air);
 

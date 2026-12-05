@@ -14,26 +14,28 @@ A clean, modular Minecraft-inspired voxel game built from scratch in **Rust** us
 
 ## Features
 - **Flat layered terrain**: Grass (`y = 0`), Dirt (`y = -1..-3`), and infinite downward Stone (`y <= -4`), plus a starter cutaway pit and watchtower crossing the `y = 15 → 16` (`cy = 0 → 1`) vertical chunk seam.
-- **9 basic blocks** with procedurally generated 16×16 pixel textures uploaded to a Vulkan `VK_IMAGE_VIEW_TYPE_2D_ARRAY` (zero atlas bleeding, zero external asset files!). **Glass is connectable**: each pane's edge frame is generated per-face from the actual in-plane voxel neighbors (16 edge-frame variants, layers 19–34), so a large glass wall reads as one continuous pane with a frame only on its outer perimeter instead of colliding frames on every pane.
+- **9 core blocks** with procedurally generated 16×16 pixel textures uploaded to a Vulkan `VK_IMAGE_VIEW_TYPE_2D_ARRAY` (zero atlas bleeding, zero external asset files). **Glass is connectable**: each pane's edge frame is generated per-face from neighboring blocks (16 edge-frame variants). The included Copperworks mod adds two more blocks.
 - **Face-culled + baked 4-corner Ambient Occlusion mesher** with cross-chunk border sampling across all 26 neighbors and AO-aware diagonal flipping.
 - **Amanatides–Woo fast 3D DDA raycaster** for accurate block breaking & building.
-### High-refresh smoothness
-- Camera position is interpolated between the last completed 60 Hz physics tick and the current one, fixing judder on 120/144/165 Hz displays.
-- Remeshing is never done in bulk: at most 1 chunk synchronously per edit and 2 per frame in the main loop, with pure-sky cubes skipped entirely.
+- **Native in-window UI**: a minimal Vulkan HUD with a nine-slot, paginated hotbar, selected block and symbolic ID, FPS, coordinates, chunk information, crosshair, and a clickable pause/help/mods overlay. It uses one HUD draw call and a tiny public-domain `font8x8` bitmap font: no GUI toolkit or font atlas.
+- **Data-driven mods**: built-ins and JSON mod blocks share one immutable prototype registry; mod dependencies are sorted before registration. Block physics, AO, texture layers, connected glass, names and hotbar placement use the registry. See [MODDING.md](MODDING.md) for the format, example, limits and scripting roadmap.
+- **High-refresh smoothness**: camera position interpolates between 60 Hz simulation ticks. Chunk uploads write to host-visible buffers without per-edit queue stalls; background remeshing uses a 3 ms frame budget.
 
-- **Vulkan renderer (`ash` 0.38)**: dynamic library loading (no C++ SDK link step required), swapchain recreation on resize, `D32_SFLOAT` depth buffering, staging buffer transfers, per-cubic-chunk vertex/index buffers, embedded SPIR-V shaders, and a dedicated wireframe pipeline for targeted block outlines and the toggleable `[G]` 16³ cubic chunk grid.
+- **Vulkan renderer (`ash` 0.38)**: dynamic library loading (no C++ SDK link step required), swapchain recreation on resize, depth buffering, per-cubic-chunk vertex/index buffers, embedded SPIR-V shaders, and a dedicated wireframe pipeline for targeted block outlines and the toggleable `[G]` 16³ cubic chunk grid.
 
 ## Controls
 - `W A S D` — Move
-- `Mouse` — Look (click window to lock cursor, `Esc` to release)
+- `Mouse` — Look (click window to lock cursor)
 - `Space` — Jump (double-tap `Space` or press `F` to toggle Fly Mode)
 - `Shift` — Sprint (when walking) / Descend (when flying)
 - `Left Click` — Break targeted block
 - `Right Click` or `E` — Place selected block
 - `Middle Click` or `Q` — Pick targeted block
-- `1`–`9` or `Scroll` — Select hotbar block
+- `1`–`9` or `Scroll` — Select hotbar block (scroll beyond the core nine to reach mod blocks on page 2; number keys select within the current page)
 - `G` — Toggle `16×16×16` cubic chunk boundary wireframe visualizer (remeshed cubes flash orange!)
-- `R` — Reset world to pure flat terrain
+- `Esc` — Pause/resume (releases/locks cursor). The pause menu has clickable Resume, Reset Flat, Controls, Mods and Quit buttons.
+- `F1` — Controls; `F2` — Loaded mods (restart to reload)
+- `R` — Reset world to pure flat terrain while playing
 
 ## Building Exclusively in GitHub Actions (Zero Local Setup!)
 
@@ -52,7 +54,7 @@ You do **not** need Rust or Vulkan installed locally:
 
 ## Shaders: compiler optional
 
-`build.rs` compiles `shaders/*.vert|frag` to SPIR-V 1.0 with the first tool it finds: `glslc`, `glslangValidator` or `glslang` (in `$VULKAN_SDK/bin`, then `PATH`). If none is installed, it embeds the committed **prebuilt SPIR-V** from `shaders/prebuilt/*.spv.hex` (byte-identical to glslang output) and prints a warning, so `cargo build` works on any machine and CI never depends on a compiler download. If a shader changes without a compiler available, the build warns that the fallback is stale. After editing shaders, refresh it with:
+`build.rs` compiles all six shaders (voxel, line and HUD) to SPIR-V 1.0 with the first tool it finds: `glslc`, `glslangValidator` or `glslang` (in `$VULKAN_SDK/bin`, then `PATH`). If none is installed, it embeds the committed **prebuilt SPIR-V** from `shaders/prebuilt/*.spv.hex` and prints a warning, so `cargo build` works without a compiler download. If a shader changes without a compiler available, the build warns that the fallback is stale. After editing shaders, refresh it with:
 
 ```sh
 CUBICVK_UPDATE_PREBUILT_SPIRV=1 cargo build

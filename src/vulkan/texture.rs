@@ -1,12 +1,13 @@
 //! Procedural 16x16 pixel-art `VK_IMAGE_VIEW_TYPE_2D_ARRAY` texture generator & Vulkan uploader.
 //! Zero external PNG assets required and zero texture-atlas edge bleeding.
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use ash::vk;
 
+use crate::prototype::{BlockPrototype, BlockRegistry, Pattern};
 use crate::vulkan::buffer::{host_coherent, GpuBuffer};
 use crate::vulkan::context::VkContext;
-use crate::world::block::{GLASS_VARIANT_BASE, GLASS_VARIANT_COUNT, TEX_LAYER_COUNT};
+use crate::world::block::{GLASS_VARIANT_BASE, GLASS_VARIANT_COUNT};
 
 const TEX_SIZE: u32 = 16;
 
@@ -18,8 +19,18 @@ pub struct TextureArray {
 }
 
 impl TextureArray {
-    pub fn create_procedural(ctx: &VkContext) -> Result<Self> {
-        let pixels = generate_pixels();
+    pub fn create_procedural(ctx: &VkContext, registry: &BlockRegistry) -> Result<Self> {
+        let layers = registry.texture_layer_count();
+        let max_layers = unsafe {
+            ctx.instance
+                .get_physical_device_properties(ctx.physical_device)
+                .limits
+                .max_image_array_layers
+        };
+        if layers > max_layers {
+            bail!("{layers} block texture layers requested, GPU supports {max_layers}");
+        }
+        let pixels = generate_pixels(registry);
         let staging = GpuBuffer::new(
             ctx,
             pixels.len() as vk::DeviceSize,
@@ -37,7 +48,7 @@ impl TextureArray {
                 depth: 1,
             })
             .mip_levels(1)
-            .array_layers(TEX_LAYER_COUNT)
+            .array_layers(layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
@@ -58,7 +69,7 @@ impl TextureArray {
             let sub = vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .level_count(1)
-                .layer_count(TEX_LAYER_COUNT);
+                .layer_count(layers);
 
             let to_dst = [vk::ImageMemoryBarrier::default()
                 .old_layout(vk::ImageLayout::UNDEFINED)
@@ -85,7 +96,7 @@ impl TextureArray {
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(TEX_LAYER_COUNT),
+                        .layer_count(layers),
                 )
                 .image_extent(vk::Extent3D {
                     width: TEX_SIZE,
@@ -134,7 +145,7 @@ impl TextureArray {
                 vk::ImageSubresourceRange::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .level_count(1)
-                    .layer_count(TEX_LAYER_COUNT),
+                    .layer_count(layers),
             );
         let view = unsafe { ctx.device.create_image_view(&view_info, None)? };
 
@@ -184,8 +195,8 @@ fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, r: f32, g: f32, b: f32, a: f3
     buf[i + 3] = a.clamp(0.0, 255.0) as u8;
 }
 
-fn generate_pixels() -> Vec<u8> {
-    let mut buf = vec![0u8; (TEX_SIZE * TEX_SIZE * TEX_LAYER_COUNT * 4) as usize];
+fn generate_pixels(registry: &BlockRegistry) -> Vec<u8> {
+    let mut buf = vec![0u8; (TEX_SIZE * TEX_SIZE * registry.texture_layer_count() * 4) as usize];
 
     // Layer 2: Dirt
     for y in 0..16 {
@@ -480,5 +491,107 @@ fn generate_pixels() -> Vec<u8> {
         }
     }
 
+    for proto in registry.mod_prototypes() {
+        paint_mod_texture(&mut buf, proto, proto.layers[0], 0b1111);
+        if let Some(start) = proto.connected_start {
+            for mask in 0..16 {
+                paint_mod_texture(&mut buf, proto, start + mask, mask as u8);
+            }
+        }
+    }
+
     buf
+}
+
+/// A mod's color/pattern becomes a real, indexed 16x16 Vulkan texture layer.
+/// Connected transparent blocks reserve another 16 layers for the edge masks.
+fn paint_mod_texture(buf: &mut [u8], proto: &BlockPrototype, layer: u32, mask: u8) {
+    for y in 0..TEX_SIZE {
+        for x in 0..TEX_SIZE {
+            let noise = hash2(x, y, u32::from(proto.id.0) + 311);
+            let mut factor = 0.85 + noise * 0.3;
+            let mut alpha = if proto.transparent { 65.0 } else { 255.0 };
+            let mut frame = false;
+
+            if proto.transparent || proto.pattern == Pattern::Glass {
+                frame = ((mask & 1 != 0) && x < 2)
+                    || ((mask & 2 != 0) && x >= 14)
+                    || ((mask & 4 != 0) && y >= 14)
+                    || ((mask & 8 != 0) && y < 2);
+                if frame {
+                    factor = 0.88;
+                    alpha = 255.0;
+                }
+            } else if proto.pattern == Pattern::Bricks {
+                let row = y / 4;
+                if y % 4 == 3 || (x + row % 2 * 4) % 8 == 7 {
+                    factor = 0.52;
+                } else if y % 4 == 0 {
+                    factor += 0.1;
+                }
+            } else if proto.pattern == Pattern::Planks {
+                if y % 4 == 3 || x == (y / 4 * 7 + 4) % 16 {
+                    factor = 0.62;
+                } else if y % 4 == 0 {
+                    factor += 0.1;
+                }
+            }
+
+            let [r, g, b] = proto.color;
+            let brighten = if frame { 22.0 } else { 0.0 };
+            put(
+                buf,
+                layer,
+                x,
+                y,
+                f32::from(r) * factor + brighten,
+                f32::from(g) * factor + brighten,
+                f32::from(b) * factor + brighten,
+                alpha,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::block::BUILTIN_TEX_LAYER_COUNT;
+
+    #[test]
+    fn texture_size_matches_registry_layers() {
+        let registry = BlockRegistry::builtin();
+        let pixels = generate_pixels(&registry);
+        assert_eq!(
+            pixels.len(),
+            (16 * 16 * BUILTIN_TEX_LAYER_COUNT * 4) as usize
+        );
+        assert_eq!(pixels[(9 * 256 * 4) + 3], 255); // framed glass edge
+    }
+
+    #[test]
+    fn included_mod_gets_real_texture_layers_and_connected_glass_variants() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("mods");
+        let registry = BlockRegistry::load_from_dir(&root).unwrap();
+        let pixels = generate_pixels(&registry);
+        assert_eq!(
+            pixels.len(),
+            (16 * 16 * registry.texture_layer_count() * 4) as usize
+        );
+
+        let bricks = registry.id("copperworks:copper_bricks").unwrap();
+        let glass = registry.id("copperworks:smoked_glass").unwrap();
+        assert_eq!(registry.get(bricks).layers[0], 35);
+        assert_eq!(registry.get(glass).layers[0], 36);
+        let start = registry.get(glass).connected_start.unwrap();
+        assert_eq!(registry.texture_layer_count(), start + 16);
+
+        let alpha = |layer: u32, x: u32, y: u32| -> u8 {
+            pixels[((layer * 256 + y * 16 + x) * 4 + 3) as usize]
+        };
+        assert_eq!(alpha(start, 0, 0), 65); // connected: no frame anywhere
+        assert_eq!(alpha(start + 15, 0, 0), 255); // outer corner: framed
+        assert_eq!(alpha(start + 15, 8, 8), 65); // transparent center
+        assert_eq!(alpha(registry.get(bricks).layers[0], 8, 8), 255);
+    }
 }

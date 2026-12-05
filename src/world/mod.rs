@@ -4,9 +4,11 @@ pub mod mesher;
 pub mod raycast;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use glam::{IVec3, Vec3};
 
+use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::chunk::{
     flat_terrain_block, world_to_chunk, world_to_local_coord, CubicChunk, CHUNK_SIZE,
@@ -17,6 +19,7 @@ pub const HORIZ_RADIUS: i32 = 5;
 pub const VERT_RADIUS: i32 = 3;
 
 pub struct CubicWorld {
+    pub registry: Arc<BlockRegistry>,
     pub chunks: HashMap<IVec3, CubicChunk>,
     pub dirty: HashSet<IVec3>,
     saved_edits: HashMap<IVec3, Box<[BlockId; CHUNK_VOLUME]>>,
@@ -24,8 +27,9 @@ pub struct CubicWorld {
 }
 
 impl CubicWorld {
-    pub fn new(with_showcase: bool) -> Self {
+    pub fn new(with_showcase: bool, registry: Arc<BlockRegistry>) -> Self {
         let mut world = Self {
+            registry,
             chunks: HashMap::new(),
             dirty: HashSet::new(),
             saved_edits: HashMap::new(),
@@ -54,7 +58,7 @@ impl CubicWorld {
     pub fn get_or_create(&mut self, coord: IVec3) -> &mut CubicChunk {
         if !self.chunks.contains_key(&coord) {
             let chunk = if let Some(saved) = self.saved_edits.remove(&coord) {
-                CubicChunk::from_saved(coord, saved)
+                CubicChunk::from_saved(coord, saved, &self.registry)
             } else {
                 CubicChunk::new_flat(coord)
             };
@@ -94,7 +98,8 @@ impl CubicWorld {
         let ly = world_to_local_coord(pos.y);
         let lz = world_to_local_coord(pos.z);
 
-        if !self.get_or_create(ccoord).set(lx, ly, lz, id) {
+        let registry = Arc::clone(&self.registry);
+        if !self.get_or_create(ccoord).set(lx, ly, lz, id, &registry) {
             return Vec::new();
         }
 
@@ -301,9 +306,13 @@ impl CubicWorld {
 mod tests {
     use super::*;
 
+    fn world() -> CubicWorld {
+        CubicWorld::new(false, Arc::new(BlockRegistry::builtin()))
+    }
+
     #[test]
     fn editing_interior_block_only_dirties_one_cubic_chunk() {
-        let mut world = CubicWorld::new(false);
+        let mut world = world();
         world.dirty.clear();
 
         // Interior block (5, 5, 5) of cube (0, 0, 0)
@@ -320,7 +329,7 @@ mod tests {
 
     #[test]
     fn editing_border_block_touches_face_neighbour_primary_first() {
-        let mut world = CubicWorld::new(false);
+        let mut world = world();
         world.dirty.clear();
 
         // x = 0 is the -X border of cube (0, 0, 0): cube (-1, 0, 0) must be remeshed too.
@@ -332,7 +341,7 @@ mod tests {
 
     #[test]
     fn building_high_in_sky_allocates_vertical_cubic_chunk_dynamically() {
-        let mut world = CubicWorld::new(false);
+        let mut world = world();
         assert!(!world
             .set_block(IVec3::new(2, 512, 2), BlockId::Lamp, false)
             .is_empty());
