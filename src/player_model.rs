@@ -1,0 +1,277 @@
+//! Blocky humanoid (head, torso, two arms, two legs) for remote LAN players. The rig is
+//! rebuilt from the latest pose every frame into plain world-space cube quads, so it
+//! renders through the existing voxel pipeline and is lit and fogged exactly like terrain.
+//! Skins are 16x16 procedural texture layers appended after the block layers.
+
+use glam::Vec3;
+
+use crate::player::PLAYER_HEIGHT;
+use crate::world::mesher::{FaceDef, VoxelVertex, FACES};
+
+/// Texture layers per skin: face, hair, shirt, arm, leg.
+pub const SKIN_PARTS: u32 = 5;
+/// Colour variants (skin tone x shirt colour), cycled through by player id.
+pub const SKIN_VARIANTS: u32 = 6;
+/// Texture-array layers reserved for player skins after the block layers.
+pub const PLAYER_LAYER_COUNT: u32 = SKIN_PARTS * SKIN_VARIANTS;
+
+/// One model pixel: the 32 px tall rig is scaled to the collision height.
+const PX: f32 = PLAYER_HEIGHT / 32.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkinLayers {
+    pub face: u32,
+    pub hair: u32,
+    pub shirt: u32,
+    pub arm: u32,
+    pub leg: u32,
+}
+
+/// Layers of `player_id`'s skin variant, placed right after the `block_layers` block
+/// textures of the shared texture array.
+pub fn skin_layers(block_layers: u32, player_id: u8) -> SkinLayers {
+    let base = block_layers + (u32::from(player_id) % SKIN_VARIANTS) * SKIN_PARTS;
+    SkinLayers {
+        face: base,
+        hair: base + 1,
+        shirt: base + 2,
+        arm: base + 3,
+        leg: base + 4,
+    }
+}
+
+/// Orientation and walk cycle of one remote player.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pose {
+    /// Same convention as `Player::yaw`: 0 looks towards -Z, growing towards +X.
+    pub yaw: f32,
+    /// Head tilt; positive looks up, like `Player::pitch`.
+    pub pitch: f32,
+    /// Leg swing angle in radians; the arms swing by the same amount the other way.
+    pub swing: f32,
+}
+
+/// A rigid box of the rig in model pixels, rotated around `pivot`.
+struct Part {
+    min: [f32; 3],
+    size: [f32; 3],
+    pivot: [f32; 3],
+    rot_x: f32,
+    rot_y: f32,
+    /// Texture layer per face in mesher order: +Y, -Y, +X, -X, +Z, -Z.
+    layers: [u32; 6],
+}
+
+impl Part {
+    /// World-space (rig-pixel) positions of the face's four corners after the part's
+    /// swing (about X) and head turn (about Y) around its pivot.
+    fn corners(&self, face: &FaceDef) -> [[f32; 3]; 4] {
+        let (sin_x, cos_x) = self.rot_x.sin_cos();
+        let (sin_y, cos_y) = self.rot_y.sin_cos();
+        let mut out = [[0.0; 3]; 4];
+        for (corner, unit) in out.iter_mut().zip(face.corners) {
+            let x = self.min[0] + f32::from(unit[0]) * self.size[0] - self.pivot[0];
+            let y = self.min[1] + f32::from(unit[1]) * self.size[1] - self.pivot[1];
+            let z = self.min[2] + f32::from(unit[2]) * self.size[2] - self.pivot[2];
+            let swung_y = y * cos_x - z * sin_x;
+            let swung_z = y * sin_x + z * cos_x;
+            let turned_x = x * cos_y + swung_z * sin_y;
+            let turned_z = -x * sin_y + swung_z * cos_y;
+            *corner = [
+                self.pivot[0] + turned_x,
+                self.pivot[1] + swung_y,
+                self.pivot[2] + turned_z,
+            ];
+        }
+        out
+    }
+}
+
+/// Appends the six boxes of a player standing with their feet at `feet`, facing `pose`.
+pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut Vec<VoxelVertex>) {
+    let head = Part {
+        min: [-4.0, 24.0, -4.0],
+        size: [8.0, 8.0, 8.0],
+        pivot: [0.0, 24.0, 0.0],
+        rot_x: pose.pitch,
+        // Turning by -yaw maps the rig's -Z front onto `Player::look_dir`.
+        rot_y: -pose.yaw,
+        layers: [skin.hair, skin.hair, skin.hair, skin.hair, skin.hair, skin.face],
+    };
+    let torso = Part {
+        min: [-4.0, 12.0, -2.0],
+        size: [8.0, 12.0, 4.0],
+        pivot: [0.0, 12.0, 0.0],
+        rot_x: 0.0,
+        rot_y: 0.0,
+        layers: [skin.shirt; 6],
+    };
+    let arm = |x: f32, rot_x: f32| Part {
+        min: [x, 12.0, -2.0],
+        size: [4.0, 12.0, 4.0],
+        pivot: [x + 2.0, 22.0, 0.0],
+        rot_x,
+        rot_y: 0.0,
+        layers: [skin.arm; 6],
+    };
+    let leg = |x: f32, rot_x: f32| Part {
+        min: [x, 0.0, -2.0],
+        size: [4.0, 12.0, 4.0],
+        pivot: [x + 2.0, 12.0, 0.0],
+        rot_x,
+        rot_y: 0.0,
+        layers: [skin.leg; 6],
+    };
+    for part in [
+        head,
+        torso,
+        arm(-8.0, pose.swing),
+        arm(4.0, -pose.swing),
+        leg(-4.0, -pose.swing),
+        leg(0.0, pose.swing),
+    ] {
+        for (face_index, face) in FACES.iter().enumerate() {
+            let corners = part.corners(face);
+            for index in [0, 1, 2, 0, 2, 3] {
+                let corner = corners[index];
+                out.push(VoxelVertex {
+                    pos: [
+                        feet.x + corner[0] * PX,
+                        feet.y + corner[1] * PX,
+                        feet.z + corner[2] * PX,
+                    ],
+                    uv: face.uvs[index],
+                    layer: part.layers[face_index] as f32,
+                    packed_face: face_index as f32,
+                    ao: 1.0,
+                });
+            }
+        }
+    }
+}
+
+type Rgb = [f32; 3];
+
+const SKIN_TONES: [Rgb; 2] = [[236.0, 196.0, 160.0], [152.0, 106.0, 72.0]];
+const HAIR_TONES: [Rgb; 2] = [[56.0, 40.0, 30.0], [222.0, 200.0, 130.0]];
+const SHIRTS: [Rgb; 3] = [
+    [44.0, 128.0, 196.0],
+    [196.0, 76.0, 64.0],
+    [72.0, 164.0, 96.0],
+];
+const PANTS: Rgb = [54.0, 62.0, 96.0];
+const SHOES: Rgb = [42.0, 34.0, 32.0];
+const EYE_WHITE: Rgb = [245.0, 245.0, 240.0];
+const EYE_DARK: Rgb = [36.0, 40.0, 56.0];
+
+fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, rgb: Rgb) {
+    let index = ((layer * 256 + y * 16 + x) * 4) as usize;
+    buf[index..index + 4].copy_from_slice(&[rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, 255]);
+}
+
+/// Deterministic +-6% brightness jitter so flat areas still read as fabric or skin.
+fn jitter(rgb: Rgb, x: u32, y: u32, salt: u32) -> Rgb {
+    let factor = 0.94 + 0.02 * ((x * 7 + y * 13 + salt * 5) % 7) as f32;
+    [rgb[0] * factor, rgb[1] * factor, rgb[2] * factor]
+}
+
+fn scaled(rgb: Rgb, factor: f32) -> Rgb {
+    [rgb[0] * factor, rgb[1] * factor, rgb[2] * factor]
+}
+
+/// Paints every skin variant into `buf`, starting at texture layer `first_layer`.
+pub fn paint_skin_layers(buf: &mut [u8], first_layer: u32) {
+    for variant in 0..SKIN_VARIANTS {
+        let tone = (variant % 2) as usize;
+        let skin = SKIN_TONES[tone];
+        let hair = HAIR_TONES[tone];
+        let shirt = SHIRTS[(variant / 2) as usize];
+        let base = first_layer + variant * SKIN_PARTS;
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                // Face: hair line on top, two eyes looking forward, a mouth.
+                let mut face = jitter(skin, x, y, 1);
+                if y < 2 || (y == 2 && (x < 2 || x > 13)) {
+                    face = jitter(hair, x, y, 2);
+                } else if (y == 4 || y == 5) && ((4..=5).contains(&x) || (10..=11).contains(&x))
+                {
+                    let pupil = y == 5 && (x == 5 || x == 10);
+                    face = if pupil { EYE_DARK } else { EYE_WHITE };
+                } else if y == 10 && (6..=9).contains(&x) {
+                    face = scaled(skin, 0.72);
+                }
+                put(buf, base, x, y, face);
+
+                // Hair: dense thatch with a lighter highlight band.
+                let highlight = y == 3 && (3..=12).contains(&x);
+                let top = if highlight { scaled(hair, 1.25) } else { hair };
+                put(buf, base + 1, x, y, jitter(top, x, y, 3));
+
+                // Shirt: collar at the top, hem at the bottom.
+                let body = if y < 2 || y == 15 { scaled(shirt, 0.72) } else { shirt };
+                put(buf, base + 2, x, y, jitter(body, x, y, 4));
+
+                // Arm: short sleeve, bare skin below.
+                let limb = if y < 4 { jitter(shirt, x, y, 5) } else { jitter(skin, x, y, 6) };
+                put(buf, base + 3, x, y, limb);
+
+                // Leg: trousers with a shoe.
+                let leg = if y >= 12 { jitter(SHOES, x, y, 7) } else { jitter(PANTS, x, y, 8) };
+                put(buf, base + 4, x, y, leg);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rig_spans_the_collision_height_and_is_centred_above_the_feet() {
+        let skin = skin_layers(35, 3);
+        let pose = Pose {
+            yaw: 0.0,
+            pitch: 0.0,
+            swing: 0.0,
+        };
+        let mut mesh = Vec::new();
+        build_player_mesh(Vec3::new(10.0, 2.0, -3.0), &pose, &skin, &mut mesh);
+        // 6 boxes x 6 faces x 6 vertices.
+        assert_eq!(mesh.len(), 6 * 6 * 6);
+        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+        for vertex in &mesh {
+            min_y = min_y.min(vertex.pos[1]);
+            max_y = max_y.max(vertex.pos[1]);
+        }
+        assert!((min_y - 2.0).abs() < 1e-4, "feet at y=2, got {min_y}");
+        assert!((max_y - 2.0 - PLAYER_HEIGHT).abs() < 1e-4, "head at 2 + height");
+        // Every vertex references a skin layer of the variant.
+        for vertex in &mesh {
+            assert!((skin.face..skin.leg + 1).contains(&(vertex.layer as u32)));
+        }
+    }
+
+    #[test]
+    fn yaw_turns_the_face_towards_the_look_direction() {
+        let skin = skin_layers(0, 0);
+        let mut facing = Pose::default();
+        facing.yaw = std::f32::consts::FRAC_PI_2; // look_dir = +X
+        let mut mesh = Vec::new();
+        build_player_mesh(Vec3::ZERO, &facing, &skin, &mut mesh);
+        // Front (-Z) face of the head is the 6th face of the 1st box.
+        let face_front = &mesh[5 * 6..6 * 6];
+        let mean_x: f32 = face_front.iter().map(|v| v.pos[0]).sum::<f32>() / 6.0;
+        assert!(mean_x > 0.2, "face should point towards +X, mean x = {mean_x}");
+    }
+
+    #[test]
+    fn skins_are_opaque_and_differ_between_variants() {
+        let mut buf = vec![0u8; 16 * 16 * PLAYER_LAYER_COUNT as usize * 4];
+        paint_skin_layers(&mut buf, 0);
+        assert!(buf.chunks_exact(4).all(|rgba| rgba[3] == 255));
+        let layer = |index: usize| &buf[index * 16 * 16 * 4..(index + 1) * 16 * 16 * 4];
+        // Variant 0 and 1 share no shirt colour (shirts differ per variant / 2).
+        assert_ne!(layer(2), layer(2 + SKIN_PARTS as usize * 2));
+    }
+}

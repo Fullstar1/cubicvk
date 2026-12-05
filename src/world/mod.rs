@@ -68,6 +68,31 @@ impl CubicWorld {
         self.chunks.get_mut(&coord).expect("chunk inserted above")
     }
 
+    /// Applies a chunk snapshot received from the LAN host: the chunk becomes a modified
+    /// chunk holding exactly these blocks and is queued for remeshing.
+    pub fn apply_chunk_snapshot(&mut self, coord: IVec3, blocks: Box<[BlockId; CHUNK_VOLUME]>) {
+        let chunk = CubicChunk::from_saved(coord, blocks, &self.registry);
+        self.chunks.insert(coord, chunk);
+        self.dirty.insert(coord);
+    }
+
+    /// Every chunk that differs from freshly generated terrain, loaded or saved for later:
+    /// exactly what a joining client needs to match this world.
+    pub fn modified_chunk_snapshots(&self) -> Vec<(IVec3, Vec<BlockId>)> {
+        let mut out: Vec<(IVec3, Vec<BlockId>)> = self
+            .chunks
+            .values()
+            .filter(|chunk| chunk.modified)
+            .map(|chunk| (chunk.coord, chunk.blocks.to_vec()))
+            .collect();
+        out.extend(
+            self.saved_edits
+                .iter()
+                .map(|(coord, blocks)| (*coord, blocks.to_vec())),
+        );
+        out
+    }
+
     pub fn get_block(&self, pos: IVec3) -> BlockId {
         let ccoord = world_to_chunk(pos);
         match self.chunks.get(&ccoord) {

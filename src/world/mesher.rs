@@ -18,6 +18,16 @@ pub struct VoxelVertex {
     pub ao: f32,
 }
 
+/// One cube face: outward normal, unit-cube corners in winding order, the uv each corner
+/// carries and the two axes the texture runs along. Shared with the player model so its
+/// boxes are wound and textured exactly like world cubes.
+pub(crate) struct FaceDef {
+    pub(crate) normal: [i32; 3],
+    pub(crate) corners: [[i32; 3]; 4],
+    pub(crate) uvs: [[f32; 2]; 4],
+    pub(crate) t_axes: [usize; 2],
+}
+
 #[derive(Default)]
 pub struct ChunkMeshData {
     pub opaque_vertices: Vec<VoxelVertex>,
@@ -32,14 +42,8 @@ impl ChunkMeshData {
     }
 }
 
-struct FaceDef {
-    normal: [i32; 3],
-    corners: [[i32; 3]; 4],
-    uvs: [[f32; 2]; 4],
-    t_axes: [usize; 2],
-}
-
-const FACES: [FaceDef; 6] = [
+/// Faces in the order the voxel shader lights them: +Y top, -Y bottom, +X, -X, +Z, -Z.
+pub(crate) const FACES: [FaceDef; 6] = [
     // 0: +Y (top)
     FaceDef {
         normal: [0, 1, 0],

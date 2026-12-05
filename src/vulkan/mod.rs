@@ -65,6 +65,11 @@ pub struct VulkanRenderer {
     frames: Vec<FrameSync>,
     frame_idx: usize,
     chunk_meshes: HashMap<IVec3, ChunkGpuMesh>,
+    /// One growable host-coherent vertex buffer holding every remote player's rig this
+    /// frame; `remote_ranges` is the per-player `[first, count)` slice into it.
+    remote_buf: Option<GpuBuffer>,
+    remote_cap: usize,
+    remote_ranges: Vec<(u32, u32)>,
     needs_resize: bool,
     sun_dir: Vec3,
 }
@@ -221,9 +226,40 @@ impl VulkanRenderer {
             frames,
             frame_idx: 0,
             chunk_meshes: HashMap::new(),
+            remote_buf: None,
+            remote_cap: 0,
+            remote_ranges: Vec::new(),
             needs_resize,
             sun_dir: Vec3::new(0.56, 0.72, 0.41).normalize(),
         })
+    }
+
+    /// Upload this frame's remote-player rigs (world-space quads, no index buffer) into a
+    /// growable host-coherent buffer. Called by the game each fixed tick.
+    pub fn update_remote_players(
+        &mut self,
+        vertices: &[VoxelVertex],
+        ranges: &[(u32, u32)],
+    ) -> Result<()> {
+        let needed = vertices.len();
+        if needed > self.remote_cap {
+            let capacity = needed.next_power_of_two().max(256);
+            let buffer = GpuBuffer::new(
+                &self.ctx,
+                (capacity * size_of::<VoxelVertex>()) as vk::DeviceSize,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                &[host_coherent()],
+            )?;
+            if let Some(old) = self.remote_buf.replace(buffer) {
+                old.destroy(&self.ctx);
+            }
+            self.remote_cap = capacity;
+        }
+        if let Some(buf) = &self.remote_buf {
+            buf.write_host(&self.ctx, bytemuck::cast_slice(vertices))?;
+        }
+        self.remote_ranges = ranges.to_vec();
+        Ok(())
     }
 
     pub fn mark_resized(&mut self) {
@@ -503,6 +539,15 @@ impl VulkanRenderer {
                 }
             }
 
+            // Remote players: world-space rig quads through the same opaque voxel
+            // pipeline (their vertices already carry the world position).
+            if let Some(buf) = &self.remote_buf {
+                device.cmd_bind_vertex_buffers(cmd, 0, &[buf.buffer], &[0]);
+                for (first, count) in &self.remote_ranges {
+                    device.cmd_draw(cmd, *count, 1, *first, 0);
+                }
+            }
+
             // Pass 2: glass, back-to-front.
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.voxel_trans);
             pc.params[0] = 0.02;
@@ -603,6 +648,9 @@ impl Drop for VulkanRenderer {
                 vb.destroy(&self.ctx);
                 ib.destroy(&self.ctx);
             }
+        }
+        if let Some(buf) = self.remote_buf.take() {
+            buf.destroy(&self.ctx);
         }
         for frame in self.frames.drain(..) {
             for buf in frame.deferred_free {

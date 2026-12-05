@@ -5,6 +5,7 @@
 use bytemuck::{Pod, Zeroable};
 use font8x8::{UnicodeFonts, BASIC_FONTS};
 
+use crate::net::{LanSession, LanState};
 use crate::player::Player;
 use crate::prototype::BlockRegistry;
 use crate::world::chunk::world_to_chunk;
@@ -38,6 +39,13 @@ pub enum UiAction {
     Back,
     ToggleGrid,
     SelectSlot(usize),
+    /// LAN multiplayer.
+    Host,
+    Join,
+    StopHost,
+    Connect,
+    Scan,
+    SelectServer(usize),
 }
 
 #[repr(C)]
@@ -101,6 +109,7 @@ pub struct UiModel<'a> {
     pub chunk_count: usize,
     pub gpu_chunks: usize,
     pub show_grid: bool,
+    pub lan: &LanSession,
 }
 
 struct Painter {
@@ -489,17 +498,25 @@ pub fn build_ui(
     }
 
     if model.screen != UiScreen::Playing {
-        let body_h = match model.screen {
-            UiScreen::Paused => 318.0,
-            UiScreen::Help => 404.0,
-            UiScreen::Mods => 350.0,
-            UiScreen::Playing => 0.0,
+        let body_h = match (&model.screen, &model.lan.state) {
+            (UiScreen::Paused, LanState::None) => 356.0,
+            (UiScreen::Paused, LanState::Hosting { .. }) => 252.0,
+            (UiScreen::Paused, LanState::Joining { .. }) => 380.0,
+            (UiScreen::Help, _) => 404.0,
+            (UiScreen::Mods, _) => 350.0,
+            _ => 0.0,
         };
-        let subtitle = match model.screen {
-            UiScreen::Paused => "PAUSED / WORLD SIMULATION STOPPED",
-            UiScreen::Help => "CONTROLS / PLAY GUIDE",
-            UiScreen::Mods => "DATA-STAGE PROTOTYPES / RESTART TO RELOAD",
-            UiScreen::Playing => "",
+        let subtitle = match (&model.screen, &model.lan.state) {
+            (UiScreen::Paused, LanState::Hosting { .. }) => {
+                "LAN SERVER • OTHER PLAYERS CAN JOIN"
+            }
+            (UiScreen::Paused, LanState::Joining { .. }) => {
+                "BROWSE LAN OR ENTER AN IP ADDRESS"
+            }
+            (UiScreen::Paused, _) => "PAUSED / WORLD SIMULATION STOPPED",
+            (UiScreen::Help, _) => "CONTROLS / PLAY GUIDE",
+            (UiScreen::Mods, _) => "DATA-STAGE PROTOTYPES / RESTART TO RELOAD",
+            _ => "",
         };
         let (x, y, w) = painter.modal_base("CUBICVK", subtitle, body_h);
         let pad = 27.0;
@@ -511,8 +528,8 @@ pub fn build_ui(
             h: 40.0,
         };
 
-        match model.screen {
-            UiScreen::Paused => {
+        match (&model.screen, &model.lan.state) {
+            (UiScreen::Paused, LanState::None) => {
                 painter.text(
                     x + pad,
                     y + 89.0,
@@ -532,18 +549,20 @@ pub fn build_ui(
                     MUTED,
                 );
                 painter.button(button_rect(0, y + 150.0), "RESUME", UiAction::Resume, true);
+                painter.button(button_rect(1, y + 150.0), "HOST", UiAction::Host, false);
+                painter.button(button_rect(0, y + 198.0), "JOIN", UiAction::Join, false);
                 painter.button(
-                    button_rect(1, y + 150.0),
+                    button_rect(1, y + 198.0),
                     "RESET FLAT",
                     UiAction::Reset,
                     false,
                 );
-                painter.button(button_rect(0, y + 198.0), "CONTROLS", UiAction::Help, false);
-                painter.button(button_rect(1, y + 198.0), "MODS", UiAction::Mods, false);
+                painter.button(button_rect(0, y + 246.0), "CONTROLS", UiAction::Help, false);
+                painter.button(button_rect(1, y + 246.0), "MODS", UiAction::Mods, false);
                 painter.button(
                     Rect {
                         x: x + pad,
-                        y: y + 246.0,
+                        y: y + 294.0,
                         w: w - pad * 2.0,
                         h: 40.0,
                     },
@@ -551,9 +570,101 @@ pub fn build_ui(
                     UiAction::Quit,
                     false,
                 );
-                painter.center_text(x + w * 0.5, y + 294.0, "ESC TO RESUME", 1.1, MUTED);
+                painter.center_text(x + w * 0.5, y + 344.0, "ESC TO RESUME", 1.1, MUTED);
             }
-            UiScreen::Help => {
+            (UiScreen::Paused, LanState::Hosting { address, .. }) => {
+                painter.text(
+                    x + pad,
+                    y + 88.0,
+                    &format!("Listening on {}", address),
+                    1.5,
+                    MUTED,
+                );
+                let names = model.lan.player_names();
+                painter.center_text(
+                    x + w * 0.5,
+                    y + 112.0,
+                    &format!(
+                        "Players ({}): {}",
+                        names.len(),
+                        names.join(", ")
+                    ),
+                    1.4,
+                    INK,
+                );
+                painter.button(button_rect(0, y + 158.0), "STOP HOSTING", UiAction::StopHost, false);
+                painter.button(button_rect(1, y + 158.0), "RESUME GAME", UiAction::Resume, true);
+            }
+            (UiScreen::Paused, LanState::Joining { servers, selected, manual_ip, error, .. }) => {
+                if let Some(err) = error {
+                    painter.center_text(x + w * 0.5, y + 88.0, err, 1.3, ORANGE);
+                } else {
+                    painter.center_text(x + w * 0.5, y + 88.0, &model.lan.status, 1.3, MUTED);
+                }
+                painter.text(x + pad, y + 112.0, "DISCOVERED SERVERS", 1.2, MUTED);
+                for (index, server) in servers.iter().enumerate().take(6) {
+                    let ly = y + 134.0 + index as f32 * 18.0;
+                    let row = Rect {
+                        x: x + pad,
+                        y: ly - 2.0,
+                        w: w - pad * 2.0,
+                        h: 16.0,
+                    };
+                    let hovered = painter
+                        .hover
+                        .is_some_and(|(hx, hy)| row.contains(hx, hy));
+                    if hovered {
+                        painter.rect(row.x, row.y, row.w, row.h, [0.19, 0.29, 0.40, 0.98]);
+                    } else if Some(index) == *selected {
+                        painter.rect(row.x, row.y, row.w, row.h, [0.12, 0.18, 0.25, 0.96]);
+                    }
+                    painter.text(
+                        x + pad,
+                        ly,
+                        &format!("{}  @  {}", server.name, server.addr),
+                        1.2,
+                        INK,
+                    );
+                    painter.frame.buttons.push(Button {
+                        rect: row,
+                        action: UiAction::SelectServer(index),
+                    });
+                }
+                if servers.is_empty() {
+                    painter.text(x + pad, y + 134.0, "none found — press SCAN", 1.2, MUTED);
+                }
+                painter.text(x + pad, y + 246.0, "MANUAL IP", 1.2, MUTED);
+                let field = Rect {
+                    x: x + pad,
+                    y: y + 262.0,
+                    w: (w - pad * 2.0).min(260.0),
+                    h: 22.0,
+                };
+                painter.rect(field.x, field.y, field.w, field.h, [0.09, 0.14, 0.20, 0.96]);
+                painter.outline(field, 1.0, [0.19, 0.30, 0.40, 0.93]);
+                painter.text(field.x + 6.0, field.y + 3.0, manual_ip, 1.4, INK);
+                painter.text(
+                    field.x + 6.0 + manual_ip.len() as f32 * 11.2,
+                    field.y + 3.0,
+                    "_",
+                    1.4,
+                    INK,
+                );
+                painter.button(button_rect(0, y + 296.0), "SCAN", UiAction::Scan, false);
+                painter.button(button_rect(1, y + 296.0), "CONNECT", UiAction::Connect, true);
+                painter.button(
+                    Rect {
+                        x: x + pad,
+                        y: y + 340.0,
+                        w: w - pad * 2.0,
+                        h: 36.0,
+                    },
+                    "BACK",
+                    UiAction::Back,
+                    false,
+                );
+            }
+            (UiScreen::Help, _) => {
                 let rows = [
                     ("MOVE", "W A S D"),
                     ("LOOK", "MOUSE"),
@@ -574,7 +685,7 @@ pub fn build_ui(
                 painter.button(button_rect(0, y + 341.0), "BACK", UiAction::Back, false);
                 painter.button(button_rect(1, y + 341.0), "RESUME", UiAction::Resume, true);
             }
-            UiScreen::Mods => {
+            (UiScreen::Mods, _) => {
                 if model.registry.mods.is_empty() {
                     painter.text(x + pad, y + 94.0, "NO MODS LOADED", 1.6, INK);
                     painter.text(
@@ -620,7 +731,7 @@ pub fn build_ui(
                     MUTED,
                 );
             }
-            UiScreen::Playing => {}
+            (UiScreen::Playing, _) => {}
         }
     }
 
@@ -649,6 +760,7 @@ mod tests {
                 chunk_count: 300,
                 gpu_chunks: 96,
                 show_grid: false,
+                lan: &LanSession::none(),
             },
         )
     }
@@ -688,6 +800,7 @@ mod tests {
                 chunk_count: 400,
                 gpu_chunks: 78,
                 show_grid: false,
+                lan: &LanSession::none(),
             },
         );
         let slots: Vec<_> = frame
@@ -721,6 +834,7 @@ mod tests {
                 chunk_count: 0,
                 gpu_chunks: 0,
                 show_grid: false,
+                lan: &LanSession::none(),
             },
         );
         // Hotbar icons are the only textured HUD quads: three faces of six vertices each,
