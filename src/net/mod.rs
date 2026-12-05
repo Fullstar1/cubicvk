@@ -17,7 +17,7 @@ use anyhow::{bail, ensure, Result};
 
 use self::protocol::FrameBuffer;
 use client::LanClient;
-use discovery::{Discovery, ServerInfo};
+use discovery::{local_ipv4s, Discovery, ServerInfo};
 use glam::{IVec3, Vec3};
 use host::LanHost;
 
@@ -127,7 +127,19 @@ impl LanSession {
             host,
             address,
         };
-        self.status = format!("Hosting on {}", address);
+        // The listener sits on 0.0.0.0, so show the concrete addresses friends can
+        // dial (Radmin VPN / Tailscale adapters included) instead of 0.0.0.0.
+        let ips = local_ipv4s();
+        self.status = if ips.is_empty() {
+            format!("Port {}", address.port())
+        } else {
+            let list = ips
+                .iter()
+                .map(|ip| ip.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Port {} - {list}", address.port())
+        };
         Ok(address)
     }
 
@@ -178,7 +190,7 @@ impl LanSession {
         }
     }
 
-    /// Type one character into the manual IP field (digits, dot, backspace, enter).
+    /// Type one character into the manual IP field (digits, dot, colon, backspace, enter).
     pub fn type_ip_char(&mut self, ch: char) -> bool {
         let LanState::Joining {
             manual_ip, error, ..
@@ -197,7 +209,7 @@ impl LanSession {
                 true
             }
             '\n' | '\r' => false, // handled by connect_manual
-            ch if ch.is_ascii_digit() || ch == '.' => {
+            ch if ch.is_ascii_digit() || ch == '.' || ch == ':' => {
                 if manual_ip.len() < 64 {
                     manual_ip.push(ch);
                 }
@@ -219,14 +231,7 @@ impl LanSession {
     pub fn manual_addr(&self) -> Result<SocketAddr> {
         let ip = self.manual_ip();
         ensure!(!ip.is_empty(), "enter an IP address");
-        if ip.contains(':') {
-            return ip
-                .parse::<SocketAddr>()
-                .map_err(|_| anyhow::anyhow!("invalid address"));
-        }
-        format!("{ip}:{}", crate::net::protocol::DEFAULT_PORT)
-            .parse::<SocketAddr>()
-            .map_err(|_| anyhow::anyhow!("invalid address"))
+        resolve_manual_addr(ip)
     }
 
     /// Connect to `addr` as a client, loading the join snapshot into `world`.
@@ -383,5 +388,59 @@ impl Default for LanSession {
     }
 }
 
+/// Parse a typed address: bare IPv4 gets the default game port, `ip:port` keeps its port.
+fn resolve_manual_addr(ip: &str) -> Result<SocketAddr> {
+    if ip.contains(':') {
+        return ip
+            .parse::<SocketAddr>()
+            .map_err(|_| anyhow::anyhow!("invalid address"));
+    }
+    format!("{ip}:{}", crate::net::protocol::DEFAULT_PORT)
+        .parse::<SocketAddr>()
+        .map_err(|_| anyhow::anyhow!("invalid address"))
+}
+
 // Re-exported for `main.rs` and `ui.rs`.
 pub use client::ClientEvents;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_addr_defaults_to_the_game_port_and_honours_explicit_ports() {
+        assert_eq!(
+            resolve_manual_addr("192.168.1.5").unwrap(),
+            "192.168.1.5:7777".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_manual_addr("10.0.0.2:8000").unwrap(),
+            "10.0.0.2:8000".parse::<SocketAddr>().unwrap()
+        );
+        assert!(resolve_manual_addr("").is_err());
+        assert!(resolve_manual_addr("999.1.1.1").is_err());
+        assert!(resolve_manual_addr("1.2.3.4:").is_err());
+    }
+
+    #[test]
+    fn typing_accepts_dots_and_colons_for_ports() {
+        let mut session = LanSession {
+            state: LanState::Joining {
+                discovery: Discovery::bind(0).expect("ephemeral discovery socket"),
+                servers: Vec::new(),
+                selected: None,
+                manual_ip: String::new(),
+                error: None,
+            },
+            status: String::new(),
+        };
+        for ch in "10.0.0.2:7777".chars() {
+            assert!(session.type_ip_char(ch), "expected {ch:?} to be typed");
+        }
+        assert_eq!(session.manual_ip(), "10.0.0.2:7777");
+        assert_eq!(
+            session.manual_addr().unwrap(),
+            "10.0.0.2:7777".parse::<SocketAddr>().unwrap()
+        );
+    }
+}
