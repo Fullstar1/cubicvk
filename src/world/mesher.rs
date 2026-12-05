@@ -4,9 +4,10 @@
 use bytemuck::{Pod, Zeroable};
 use glam::IVec3;
 
-use crate::prototype::BlockRegistry;
+use crate::prototype::{BlockPrototype, BlockRegistry, BlockShape};
 use crate::world::block::{connected_edge_mask, BlockId};
 use crate::world::chunk::{local_index, CubicChunk, CHUNK_SIZE_I32};
+use crate::world::shape::{face_layer_for, neighbor_covers, shape_boxes, Aabb};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -130,6 +131,17 @@ where
             sample_world(base + IVec3::new(lx, ly, lz))
         }
     };
+    // Data bytes of in-chunk neighbours; `None` outside (conservative: never cull there).
+    let get_data = |lx: i32, ly: i32, lz: i32| -> Option<u8> {
+        if (0..CHUNK_SIZE_I32).contains(&lx)
+            && (0..CHUNK_SIZE_I32).contains(&ly)
+            && (0..CHUNK_SIZE_I32).contains(&lz)
+        {
+            Some(chunk.data[local_index(lx as usize, ly as usize, lz as usize)])
+        } else {
+            None
+        }
+    };
 
     for ly in 0..CHUNK_SIZE_I32 {
         for lz in 0..CHUNK_SIZE_I32 {
@@ -151,6 +163,25 @@ where
                 let wx = (base.x + lx) as f32;
                 let wy = (base.y + ly) as f32;
                 let wz = (base.z + lz) as f32;
+                let data = chunk.data[local_index(lx as usize, ly as usize, lz as usize)];
+
+                // Slabs and stairs mesh from their boxes; every face on the cell border
+                // runs the neighbour test, interior faces (a slab's mid-plane top) always
+                // emit. They are opaque built-ins, so they stay in the opaque buffers.
+                if prototype.shape != BlockShape::Cube {
+                    emit_partial_cell(
+                        registry,
+                        prototype,
+                        data,
+                        [wx, wy, wz],
+                        (lx, ly, lz),
+                        &get,
+                        &get_data,
+                        verts,
+                        indices,
+                    );
+                    continue;
+                }
 
                 for (fi, face) in FACES.iter().enumerate() {
                     let [nx, ny, nz] = face.normal;
@@ -163,14 +194,23 @@ where
                         {
                             continue;
                         }
-                    } else if registry.is_opaque(neighbor) {
+                    } else if registry.is_opaque(neighbor)
+                        && face_hidden_by(
+                            registry,
+                            neighbor,
+                            fi,
+                            Aabb::FULL,
+                            get_data(lx + nx, ly + ny, lz + nz),
+                        )
+                    {
                         continue;
                     }
 
                     // Connectable glass: pick the edge-frame variant so adjacent glass panes
                     // render as one continuous pane with a frame only on the outer perimeter.
+                    // Horizontal logs swap the end-grain layer onto the faces along their axis.
                     let layer = prototype.connected_start.map_or_else(
-                        || prototype.face_layer(fi),
+                        || face_layer_for(prototype, data, fi),
                         |start| {
                             let mask = connected_edge_mask(
                                 fi,
@@ -267,6 +307,103 @@ where
     out
 }
 
+/// Whether an opaque neighbour hides our whole face `fi`. Full cubes always do; a
+/// partial neighbour (slab/stair) only where its boxes cover the face exactly.
+/// `neighbor_data = None` (cross-chunk) means "cannot prove coverage" -> draw.
+fn face_hidden_by(
+    registry: &BlockRegistry,
+    neighbor: BlockId,
+    fi: usize,
+    our: Aabb,
+    neighbor_data: Option<u8>,
+) -> bool {
+    if !registry.is_opaque(neighbor) {
+        return false;
+    }
+    let nproto = registry.get(neighbor);
+    if nproto.shape == BlockShape::Cube {
+        return true;
+    }
+    neighbor_data.is_some_and(|nd| {
+        shape_boxes(nproto.shape, nd)
+            .into_iter()
+            .flatten()
+            .any(|box_| neighbor_covers(box_, fi, our))
+    })
+}
+
+/// Mesh one slab/stair cell from its boxes: border faces run the neighbour test,
+/// interior faces always emit. No AO on partials (flat `ao = 1.0`).
+fn emit_partial_cell<F, O>(
+    registry: &BlockRegistry,
+    prototype: &BlockPrototype,
+    data: u8,
+    origin: [f32; 3],
+    local: (i32, i32, i32),
+    get: &F,
+    get_data: &O,
+    verts: &mut Vec<VoxelVertex>,
+    indices: &mut Vec<u32>,
+) where
+    F: Fn(i32, i32, i32) -> BlockId,
+    O: Fn(i32, i32, i32) -> Option<u8>,
+{
+    let (lx, ly, lz) = local;
+    let eps = 1e-4;
+    for box_ in shape_boxes(prototype.shape, data).into_iter().flatten() {
+        for (fi, face) in FACES.iter().enumerate() {
+            let axis = match fi {
+                2 | 3 => 0,
+                0 | 1 => 1,
+                _ => 2,
+            };
+            let on_high = fi == 0 || fi == 2 || fi == 4;
+            let on_boundary = if on_high {
+                box_.max[axis] >= 1.0 - eps
+            } else {
+                box_.min[axis] <= eps
+            };
+            if on_boundary {
+                let [nx, ny, nz] = face.normal;
+                let neighbor = get(lx + nx, ly + ny, lz + nz);
+                if face_hidden_by(
+                    registry,
+                    neighbor,
+                    fi,
+                    box_,
+                    get_data(lx + nx, ly + ny, lz + nz),
+                ) {
+                    continue;
+                }
+            }
+            let packed_face = (fi + if prototype.emissive { 8 } else { 0 }) as f32;
+            let layer = prototype.face_layer(fi) as f32;
+            let base_v = verts.len() as u32;
+            for c in 0..4 {
+                let corner = face.corners[c];
+                let px = if corner[0] == 1 { box_.max[0] } else { box_.min[0] };
+                let py = if corner[1] == 1 { box_.max[1] } else { box_.min[1] };
+                let pz = if corner[2] == 1 { box_.max[2] } else { box_.min[2] };
+                verts.push(VoxelVertex {
+                    pos: [origin[0] + px, origin[1] + py, origin[2] + pz],
+                    uv: face.uvs[c],
+                    layer,
+                    packed_face,
+                    ao: 1.0,
+                });
+            }
+            indices.extend_from_slice(&[
+                base_v,
+                base_v + 1,
+                base_v + 2,
+                base_v,
+                base_v + 2,
+                base_v + 3,
+            ]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,8 +425,8 @@ mod tests {
     fn stacked_glass_panes_connect_without_inner_frames() {
         let registry = BlockRegistry::builtin();
         let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
-        chunk.set(8, 7, 8, BlockId::Glass, &registry);
-        chunk.set(8, 8, 8, BlockId::Glass, &registry);
+        chunk.set(8, 7, 8, BlockId::Glass, 0, &registry);
+        chunk.set(8, 8, 8, BlockId::Glass, 0, &registry);
         let mesh = mesh_cubic_chunk(&registry, &chunk, |_| BlockId::Air, |_| false);
 
         // 2 panes x 4 sides + top + bottom = 10 quads; the shared glass face is culled.

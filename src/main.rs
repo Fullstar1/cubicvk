@@ -24,7 +24,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::net::protocol::{PlayerInfo, FLAG_MOVING};
 use crate::net::{LanSession, LanState};
 use crate::player::{Player, REACH_DISTANCE};
-use crate::player_model::{build_player_mesh, skin_layers, Pose};
+use crate::player_model::{build_hand_mesh, build_player_mesh, skin_layers, Pose};
 use crate::prototype::BlockRegistry;
 use crate::ui::{build_ui, UiAction, UiFrame, UiModel, UiScreen};
 use crate::vulkan::VulkanRenderer;
@@ -32,6 +32,7 @@ use crate::world::block::BlockId;
 use crate::world::chunk::world_to_chunk;
 use crate::world::mesher::{mesh_cubic_chunk, VoxelVertex};
 use crate::world::raycast::{raycast_voxel, RaycastHit};
+use crate::world::shape::{break_result, placement_for};
 use crate::world::CubicWorld;
 
 /// Fixed simulation tick. Rendering runs at the display rate and interpolates between ticks.
@@ -208,7 +209,8 @@ impl App {
             self.player.eye_pos(),
             self.player.look_dir(),
             REACH_DISTANCE,
-            |p| world.get_block(p),
+            &world.registry,
+            |p| (world.get_block(p), world.get_data(p)),
         );
     }
 
@@ -274,15 +276,21 @@ impl App {
         let Some(hit) = self.current_hit else {
             return;
         };
-        let touched = self.world.set_block(hit.block, BlockId::Air, true);
+        // A double slab loses one half; everything else vanishes whole.
+        let current = self.world.get_block(hit.block);
+        let current_data = self.world.get_data(hit.block);
+        let (id, data) = break_result(&self.registry, current, current_data, hit.point);
+        if (id, data) == (current, current_data) {
+            return;
+        }
+        let touched = self.world.set_block_data(hit.block, id, data, true);
         if !touched.is_empty() {
             self.remesh_edit(&touched);
             self.update_raycast();
             if self.lan.is_hosting() {
-                self.lan.broadcast_local_edit(hit.block, BlockId::Air, true);
+                self.lan.broadcast_local_edit(hit.block, id, data, true);
             } else if self.lan.is_connected() {
-                self.lan
-                    .request_edit(&mut self.world, hit.block, BlockId::Air);
+                self.lan.request_edit(&mut self.world, hit.block, id, data);
             }
         }
     }
@@ -292,28 +300,24 @@ impl App {
         let Some(hit) = self.current_hit else {
             return;
         };
-        let target = hit.block + hit.normal;
+        let selected = self.player.selected_block(&self.registry);
+        // Aim decides the shape: slab half vs double vs wall panel, stair direction,
+        // log axis (horizontal against a wall).
+        let Some((target, data)) = placement_for(&self.world, &hit, self.player.pos, selected)
+        else {
+            return;
+        };
         if self.player.overlaps_block(target) {
             return;
         }
-        let touched =
-            self.world
-                .set_block(target, self.player.selected_block(&self.registry), true);
+        let touched = self.world.set_block_data(target, selected, data, true);
         if !touched.is_empty() {
             self.remesh_edit(&touched);
             self.update_raycast();
             if self.lan.is_hosting() {
-                self.lan.broadcast_local_edit(
-                    target,
-                    self.player.selected_block(&self.registry),
-                    true,
-                );
+                self.lan.broadcast_local_edit(target, selected, data, true);
             } else if self.lan.is_connected() {
-                self.lan.request_edit(
-                    &mut self.world,
-                    target,
-                    self.player.selected_block(&self.registry),
-                );
+                self.lan.request_edit(&mut self.world, target, selected, data);
             }
         }
     }
@@ -430,12 +434,20 @@ impl App {
             self.accum -= FIXED_DT;
         }
 
+        // Draw the camera between the last two ticks: smooth motion on 120/144/240 Hz
+        // displays while the simulation stays at a fixed 60 Hz. Mouse look is not
+        // interpolated; it is applied as soon as the input arrives.
+        let alpha = (self.accum / FIXED_DT).clamp(0.0, 1.0);
+        let mut view = self.player.clone();
+        view.pos = self.prev_pos.lerp(self.player.pos, alpha);
+
         // Remote players are rigs built from VoxelVertex quads, rendered through the voxel
-        // pipeline straight from world space.
+        // pipeline straight from world space. Poses are interpolated between 20 Hz
+        // snapshots so avatars glide instead of stepping.
         let block_layers = self.registry.texture_layer_count();
         let mut remote_vertices: Vec<VoxelVertex> = Vec::new();
         let mut remote_ranges: Vec<(u32, u32)> = Vec::new();
-        for info in self.lan.remote_players() {
+        for info in self.lan.remote_players(Instant::now()) {
             let start = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
             let skin = skin_layers(block_layers, info.id);
             let swing = if info.moving() {
@@ -452,6 +464,15 @@ impl App {
             let end = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
             remote_ranges.push((start, end - start));
         }
+        // The selected block in the right hand (first-person viewmodel), drawn with the
+        // same rigs through the opaque voxel pipeline.
+        if self.screen == UiScreen::Playing {
+            let selected = self.player.selected_block(&self.registry);
+            let layer = self.registry.get(selected).face_layer(0);
+            let (start, len) =
+                build_hand_mesh(view.eye_pos(), view.look_dir(), layer, &mut remote_vertices);
+            remote_ranges.push((start, len));
+        }
         if let Some(renderer) = self.renderer.as_mut() {
             let _ = renderer.update_remote_players(&remote_vertices, &remote_ranges);
         }
@@ -462,13 +483,6 @@ impl App {
         } else {
             self.current_hit = None;
         }
-
-        // Draw the camera between the last two ticks: smooth motion on 120/144/240 Hz
-        // displays while the simulation stays at a fixed 60 Hz. Mouse look is not
-        // interpolated; it is applied as soon as the input arrives.
-        let alpha = (self.accum / FIXED_DT).clamp(0.0, 1.0);
-        let mut view = self.player.clone();
-        view.pos = self.prev_pos.lerp(self.player.pos, alpha);
 
         if let Some(window) = &self.window {
             let size = window.inner_size();

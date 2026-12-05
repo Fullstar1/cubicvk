@@ -31,6 +31,29 @@ pub struct ClientEvents {
     pub dirty_chunks: Vec<IVec3>,
 }
 
+/// Previous and latest pose of a remote player plus when the latest arrived.
+struct RemotePose {
+    prev: protocol::PlayerInfo,
+    cur: protocol::PlayerInfo,
+    at: Instant,
+}
+
+/// Frame a `ChunkData` payload into the fixed-size arrays the world stores.
+fn snapshot_arrays(
+    blocks: Vec<BlockId>,
+    data: Vec<u8>,
+) -> (Box<[BlockId; CHUNK_VOLUME]>, Box<[u8; CHUNK_VOLUME]>) {
+    let mut array = [BlockId(0); CHUNK_VOLUME];
+    let mut bytes = [0u8; CHUNK_VOLUME];
+    for (i, block) in blocks.into_iter().take(CHUNK_VOLUME).enumerate() {
+        array[i] = block;
+    }
+    for (i, byte) in data.into_iter().take(CHUNK_VOLUME).enumerate() {
+        bytes[i] = byte;
+    }
+    (Box::new(array), Box::new(bytes))
+}
+
 /// A connection to a LAN host.
 pub struct LanClient {
     stream: TcpStream,
@@ -40,8 +63,9 @@ pub struct LanClient {
     your_id: u8,
     /// id -> name of every player (including us).
     players: HashMap<u8, String>,
-    /// id -> latest pose from `Snapshot` / `PlayerState`. Excludes us.
-    remote: HashMap<u8, protocol::PlayerInfo>,
+    /// id -> previous/latest pose from `Snapshot` / `PlayerState`, with arrival time.
+    /// Excludes us. Rendered through interpolation so 20 Hz updates do not step.
+    remote: HashMap<u8, RemotePose>,
     synced: bool,
     dirty_chunks: Vec<IVec3>,
     last_state: Instant,
@@ -109,12 +133,13 @@ impl LanClient {
                             players.insert(id, name);
                         }
                     }
-                    Message::ChunkData { coord, blocks } => {
-                        let mut array = [BlockId(0); CHUNK_VOLUME];
-                        for (i, block) in blocks.into_iter().enumerate() {
-                            array[i] = block;
-                        }
-                        world.apply_chunk_snapshot(coord, Box::new(array));
+                    Message::ChunkData {
+                        coord,
+                        blocks,
+                        data,
+                    } => {
+                        let (array, bytes) = snapshot_arrays(blocks, data);
+                        world.apply_chunk_snapshot(coord, array, bytes);
                         dirty_chunks.push(coord);
                     }
                     Message::SyncDone => synced = true,
@@ -167,9 +192,19 @@ impl LanClient {
         &self.players
     }
 
-    /// Latest pose of every remote player, keyed by id. Excludes us.
-    pub fn remote_players(&self) -> &HashMap<u8, protocol::PlayerInfo> {
-        &self.remote
+    /// Poses of every remote player at render time `now`, interpolated between the
+    /// last two snapshots. Excludes us.
+    pub fn remote_players(&self, now: Instant) -> Vec<protocol::PlayerInfo> {
+        self.remote
+            .values()
+            .map(|pose| {
+                protocol::lerp_pose(
+                    pose.prev,
+                    pose.cur,
+                    protocol::snapshot_alpha(pose.at, now),
+                )
+            })
+            .collect()
     }
 
     /// Whether the join sync finished and we are in live play.
@@ -181,11 +216,11 @@ impl LanClient {
 
     /// Queue a block edit: we predict it locally and ask the host to confirm.
     /// Reached from the game loop via `LanSession::request_edit`.
-    pub fn request_edit(&mut self, world: &mut CubicWorld, pos: IVec3, id: BlockId) {
-        let touched = world.set_block(pos, id, true);
+    pub fn request_edit(&mut self, world: &mut CubicWorld, pos: IVec3, id: BlockId, data: u8) {
+        let touched = world.set_block_data(pos, id, data, true);
         self.dirty_chunks.extend(touched);
         self.outbox
-            .extend_from_slice(&Message::EditRequest { pos, id }.encode());
+            .extend_from_slice(&Message::EditRequest { pos, id, data }.encode());
     }
 
     /// Ask the host to reset the world (showcase or flat).
@@ -275,23 +310,44 @@ impl LanClient {
                 events.left.push(id);
             }
             Message::Snapshot { players } => {
+                let now = Instant::now();
                 for info in players {
                     if info.id == self.your_id {
                         continue; // our own state comes from the local player
                     }
-                    self.remote.insert(info.id, info);
+                    match self.remote.entry(info.id) {
+                        std::collections::hash_map::Entry::Occupied(mut slot) => {
+                            let pose = slot.get_mut();
+                            pose.prev = pose.cur;
+                            pose.cur = info;
+                            pose.at = now;
+                        }
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(RemotePose {
+                                prev: info,
+                                cur: info,
+                                at: now,
+                            });
+                        }
+                    }
                 }
             }
-            Message::ChunkData { coord, blocks } => {
-                let mut array = [BlockId(0); CHUNK_VOLUME];
-                for (i, block) in blocks.into_iter().enumerate() {
-                    array[i] = block;
-                }
-                world.apply_chunk_snapshot(coord, Box::new(array));
+            Message::ChunkData {
+                coord,
+                blocks,
+                data,
+            } => {
+                let (array, bytes) = snapshot_arrays(blocks, data);
+                world.apply_chunk_snapshot(coord, array, bytes);
                 self.dirty_chunks.push(coord);
             }
-            Message::BlockEdit { pos, id, flash } => {
-                let touched = world.set_block(pos, id, flash);
+            Message::BlockEdit {
+                pos,
+                id,
+                data,
+                flash,
+            } => {
+                let touched = world.set_block_data(pos, id, data, flash);
                 self.dirty_chunks.extend(touched);
             }
             Message::WorldReset { showcase } => {
@@ -377,7 +433,10 @@ mod tests {
         let events = client.tick(&mut world, &local);
         assert!(!events.disconnected);
         assert!(
-            client.remote_players().contains_key(&0),
+            client
+                .remote_players(Instant::now())
+                .iter()
+                .any(|pose| pose.id == 0),
             "post-sync snapshot is applied"
         );
     }

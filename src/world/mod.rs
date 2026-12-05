@@ -2,6 +2,7 @@ pub mod block;
 pub mod chunk;
 pub mod mesher;
 pub mod raycast;
+pub mod shape;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use glam::{IVec3, Vec3};
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::chunk::{
-    flat_terrain_block, world_to_chunk, world_to_local_coord, CubicChunk, CHUNK_SIZE,
+    flat_terrain_block, world_to_chunk, world_to_local_coord, CubicChunk, SavedChunk, CHUNK_SIZE,
     CHUNK_SIZE_I32, CHUNK_VOLUME,
 };
 
@@ -22,7 +23,7 @@ pub struct CubicWorld {
     pub registry: Arc<BlockRegistry>,
     pub chunks: HashMap<IVec3, CubicChunk>,
     pub dirty: HashSet<IVec3>,
-    saved_edits: HashMap<IVec3, Box<[BlockId; CHUNK_VOLUME]>>,
+    saved_edits: HashMap<IVec3, SavedChunk>,
     last_center: Option<IVec3>,
 }
 
@@ -70,25 +71,34 @@ impl CubicWorld {
 
     /// Applies a chunk snapshot received from the LAN host: the chunk becomes a modified
     /// chunk holding exactly these blocks and is queued for remeshing.
-    pub fn apply_chunk_snapshot(&mut self, coord: IVec3, blocks: Box<[BlockId; CHUNK_VOLUME]>) {
-        let chunk = CubicChunk::from_saved(coord, blocks, &self.registry);
+    pub fn apply_chunk_snapshot(
+        &mut self,
+        coord: IVec3,
+        blocks: Box<[BlockId; CHUNK_VOLUME]>,
+        data: Box<[u8; CHUNK_VOLUME]>,
+    ) {
+        let chunk = CubicChunk::from_saved(
+            coord,
+            SavedChunk { blocks, data },
+            &self.registry,
+        );
         self.chunks.insert(coord, chunk);
         self.dirty.insert(coord);
     }
 
     /// Every chunk that differs from freshly generated terrain, loaded or saved for later:
     /// exactly what a joining client needs to match this world.
-    pub fn modified_chunk_snapshots(&self) -> Vec<(IVec3, Vec<BlockId>)> {
-        let mut out: Vec<(IVec3, Vec<BlockId>)> = self
+    pub fn modified_chunk_snapshots(&self) -> Vec<(IVec3, Vec<BlockId>, Vec<u8>)> {
+        let mut out: Vec<(IVec3, Vec<BlockId>, Vec<u8>)> = self
             .chunks
             .values()
             .filter(|chunk| chunk.modified)
-            .map(|chunk| (chunk.coord, chunk.blocks.to_vec()))
+            .map(|chunk| (chunk.coord, chunk.blocks.to_vec(), chunk.data.to_vec()))
             .collect();
         out.extend(
             self.saved_edits
                 .iter()
-                .map(|(coord, blocks)| (*coord, blocks.to_vec())),
+                .map(|(coord, saved)| (*coord, saved.blocks.to_vec(), saved.data.to_vec())),
         );
         out
     }
@@ -105,6 +115,19 @@ impl CubicWorld {
         }
     }
 
+    /// The `data` byte of the cell at `pos` (0 for unloaded terrain).
+    pub fn get_data(&self, pos: IVec3) -> u8 {
+        let ccoord = world_to_chunk(pos);
+        match self.chunks.get(&ccoord) {
+            Some(c) => c.get_data(
+                world_to_local_coord(pos.x),
+                world_to_local_coord(pos.y),
+                world_to_local_coord(pos.z),
+            ),
+            None => 0,
+        }
+    }
+
     pub fn is_chunk_fully_opaque(&self, ccoord: IVec3) -> bool {
         match self.chunks.get(&ccoord) {
             Some(c) => c.is_fully_opaque(),
@@ -112,19 +135,35 @@ impl CubicWorld {
         }
     }
 
-    /// Sets a block at any 3D coordinate `(x, y, z)` with unbounded vertical `cy`.
+    /// Sets a block at any 3D coordinate `(x, y, z)` with unbounded vertical `cy`,
+    /// resetting its `data` byte to 0.
+    pub fn set_block(&mut self, pos: IVec3, id: BlockId, flash: bool) -> Vec<IVec3> {
+        self.set_block_data(pos, id, 0, flash)
+    }
+
+    /// Sets a block plus its per-cell `data` byte (slab/stair state, facing, log axis).
     ///
     /// Returns the chunks whose meshes became dirty, primary chunk first (empty when the
-    /// block already was `id`). Neighbouring cubes are only touched when the edit lies on
-    /// a chunk border (local coordinate `0` or `15`), keeping face culling & AO seamless.
-    pub fn set_block(&mut self, pos: IVec3, id: BlockId, flash: bool) -> Vec<IVec3> {
+    /// block already was `id` and `data`). Neighbouring cubes are only touched when the
+    /// edit lies on a chunk border (local coordinate `0` or `15`), keeping face culling
+    /// & AO seamless.
+    pub fn set_block_data(
+        &mut self,
+        pos: IVec3,
+        id: BlockId,
+        data: u8,
+        flash: bool,
+    ) -> Vec<IVec3> {
         let ccoord = world_to_chunk(pos);
         let lx = world_to_local_coord(pos.x);
         let ly = world_to_local_coord(pos.y);
         let lz = world_to_local_coord(pos.z);
 
         let registry = Arc::clone(&self.registry);
-        if !self.get_or_create(ccoord).set(lx, ly, lz, id, &registry) {
+        if !self
+            .get_or_create(ccoord)
+            .set(lx, ly, lz, id, data, &registry)
+        {
             return Vec::new();
         }
 
@@ -209,7 +248,7 @@ impl CubicWorld {
         for coord in &to_remove {
             if let Some(c) = self.chunks.remove(coord) {
                 if c.modified {
-                    self.saved_edits.insert(*coord, c.blocks);
+                    self.saved_edits.insert(*coord, c.saved());
                 }
             }
             self.dirty.remove(coord);

@@ -58,6 +58,9 @@ pub const fn flat_terrain_block(wy: i32) -> BlockId {
 pub struct CubicChunk {
     pub coord: IVec3,
     pub blocks: Box<[BlockId; CHUNK_VOLUME]>,
+    /// Per-cell `data` byte: slab/stair half selection, facing, log axis. Meaning is
+    /// defined by the cell prototype's shape.
+    pub data: Box<[u8; CHUNK_VOLUME]>,
     /// Non-air voxels, independent of collision. Decorative non-solid blocks still mesh.
     pub occupied_count: u16,
     pub opaque_count: u16,
@@ -65,6 +68,13 @@ pub struct CubicChunk {
     pub modified: bool,
     /// Visual highlight countdown (seconds) when displaying cubic chunk borders.
     pub remesh_flash: f32,
+}
+
+/// A chunk stashed while unloaded: block ids plus the per-cell `data` bytes.
+#[derive(Clone)]
+pub struct SavedChunk {
+    pub blocks: Box<[BlockId; CHUNK_VOLUME]>,
+    pub data: Box<[u8; CHUNK_VOLUME]>,
 }
 
 impl CubicChunk {
@@ -98,6 +108,7 @@ impl CubicChunk {
         Self {
             coord,
             blocks,
+            data: Box::new([0u8; CHUNK_VOLUME]),
             occupied_count,
             opaque_count,
             dirty: true,
@@ -106,14 +117,10 @@ impl CubicChunk {
         }
     }
 
-    pub fn from_saved(
-        coord: IVec3,
-        saved: Box<[BlockId; CHUNK_VOLUME]>,
-        registry: &BlockRegistry,
-    ) -> Self {
+    pub fn from_saved(coord: IVec3, saved: SavedChunk, registry: &BlockRegistry) -> Self {
         let mut occupied_count = 0u16;
         let mut opaque_count = 0u16;
-        for &b in saved.iter() {
+        for &b in saved.blocks.iter() {
             if b != BlockId::Air {
                 occupied_count += 1;
             }
@@ -123,7 +130,8 @@ impl CubicChunk {
         }
         Self {
             coord,
-            blocks: saved,
+            blocks: saved.blocks,
+            data: saved.data,
             occupied_count,
             opaque_count,
             dirty: true,
@@ -132,37 +140,57 @@ impl CubicChunk {
         }
     }
 
+    /// The chunk's contents as a `SavedChunk` for stashing across an unload.
+    pub fn saved(&self) -> SavedChunk {
+        SavedChunk {
+            blocks: Box::new(*self.blocks),
+            data: Box::new(*self.data),
+        }
+    }
+
     #[inline]
     pub fn get(&self, lx: usize, ly: usize, lz: usize) -> BlockId {
         self.blocks[local_index(lx, ly, lz)]
     }
 
+    #[inline]
+    pub fn get_data(&self, lx: usize, ly: usize, lz: usize) -> u8 {
+        self.data[local_index(lx, ly, lz)]
+    }
+
+    /// Write a cell: block id and its `data` byte. Returns whether anything changed.
+    /// Counts only track the id; a data-only rewrite still marks the chunk dirty.
     pub fn set(
         &mut self,
         lx: usize,
         ly: usize,
         lz: usize,
         id: BlockId,
+        data: u8,
         registry: &BlockRegistry,
     ) -> bool {
         let idx = local_index(lx, ly, lz);
         let prev = self.blocks[idx];
-        if prev == id {
+        let prev_data = self.data[idx];
+        if prev == id && prev_data == data {
             return false;
         }
-        if prev != BlockId::Air {
-            self.occupied_count -= 1;
+        if prev != id {
+            if prev != BlockId::Air {
+                self.occupied_count -= 1;
+            }
+            if registry.is_opaque(prev) {
+                self.opaque_count -= 1;
+            }
+            if id != BlockId::Air {
+                self.occupied_count += 1;
+            }
+            if registry.is_opaque(id) {
+                self.opaque_count += 1;
+            }
+            self.blocks[idx] = id;
         }
-        if registry.is_opaque(prev) {
-            self.opaque_count -= 1;
-        }
-        if id != BlockId::Air {
-            self.occupied_count += 1;
-        }
-        if registry.is_opaque(id) {
-            self.opaque_count += 1;
-        }
-        self.blocks[idx] = id;
+        self.data[idx] = data;
         self.dirty = true;
         self.modified = true;
         true

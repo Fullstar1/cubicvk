@@ -6,8 +6,9 @@ use std::collections::HashSet;
 use glam::{IVec3, Mat4, Vec3, Vec4};
 use winit::keyboard::KeyCode;
 
-use crate::prototype::BlockRegistry;
+use crate::prototype::{BlockRegistry, BlockShape};
 use crate::world::block::BlockId;
+use crate::world::shape::{shape_boxes, Aabb};
 use crate::world::CubicWorld;
 
 pub const PLAYER_RADIUS: f32 = 0.3;
@@ -125,26 +126,146 @@ impl Player {
     }
 
     fn collides_at(world: &CubicWorld, p: Vec3) -> bool {
-        let min_x = (p.x - PLAYER_RADIUS).floor() as i32;
-        let max_x = (p.x + PLAYER_RADIUS - 1e-4).floor() as i32;
-        let min_y = p.y.floor() as i32;
-        let max_y = (p.y + PLAYER_HEIGHT - 1e-4).floor() as i32;
-        let min_z = (p.z - PLAYER_RADIUS).floor() as i32;
-        let max_z = (p.z + PLAYER_RADIUS - 1e-4).floor() as i32;
+        let min = Vec3::new(p.x - PLAYER_RADIUS, p.y, p.z - PLAYER_RADIUS);
+        let max = Vec3::new(p.x + PLAYER_RADIUS, p.y + PLAYER_HEIGHT, p.z + PLAYER_RADIUS);
+        let min_x = min.x.floor() as i32;
+        let max_x = (max.x - 1e-4).floor() as i32;
+        let min_y = min.y.floor() as i32;
+        let max_y = (max.y - 1e-4).floor() as i32;
+        let min_z = min.z.floor() as i32;
+        let max_z = (max.z - 1e-4).floor() as i32;
 
         for by in min_y..=max_y {
             for bz in min_z..=max_z {
                 for bx in min_x..=max_x {
-                    if world
-                        .registry
-                        .is_solid(world.get_block(IVec3::new(bx, by, bz)))
-                    {
+                    let cell = IVec3::new(bx, by, bz);
+                    let id = world.get_block(cell);
+                    if !world.registry.is_solid(id) {
+                        continue;
+                    }
+                    let proto = world.registry.get(id);
+                    if proto.shape == BlockShape::Cube {
                         return true;
+                    }
+                    // Slab/stair: overlap the player box with the real geometry so you
+                    // can stand on a half slab and walk under a stair step.
+                    for box_ in shape_boxes(proto.shape, world.get_data(cell)).into_iter().flatten()
+                    {
+                        let b = box_.at(cell);
+                        if max.x > b.min[0]
+                            && min.x < b.max[0]
+                            && max.y > b.min[1]
+                            && min.y < b.max[1]
+                            && max.z > b.min[2]
+                            && min.z < b.max[2]
+                        {
+                            return true;
+                        }
                     }
                 }
             }
         }
         false
+    }
+
+    /// Highest solid top the feet can rest on between `feet.y` (new, penetrating) and
+    /// `prev_y` (old, above the surface), scanning the XZ footprint. Falls back to the
+    /// cell top under the feet, matching full-cube behaviour.
+    fn support_height(world: &CubicWorld, feet: Vec3, prev_y: f32) -> f32 {
+        let px_min = feet.x - PLAYER_RADIUS;
+        let px_max = feet.x + PLAYER_RADIUS;
+        let pz_min = feet.z - PLAYER_RADIUS;
+        let pz_max = feet.z + PLAYER_RADIUS;
+        let min_x = px_min.floor() as i32;
+        let max_x = (px_max - 1e-4).floor() as i32;
+        let min_z = pz_min.floor() as i32;
+        let max_z = (pz_max - 1e-4).floor() as i32;
+        let y_lo = feet.y.floor() as i32;
+        let y_hi = (prev_y.ceil() as i32).max(y_lo);
+
+        let mut best: Option<f32> = None;
+        for by in y_lo..=y_hi {
+            for bz in min_z..=max_z {
+                for bx in min_x..=max_x {
+                    let cell = IVec3::new(bx, by, bz);
+                    let id = world.get_block(cell);
+                    if !world.registry.is_solid(id) {
+                        continue;
+                    }
+                    let proto = world.registry.get(id);
+                    let boxes = if proto.shape == BlockShape::Cube {
+                        [Some(Aabb::FULL), None]
+                    } else {
+                        shape_boxes(proto.shape, world.get_data(cell))
+                    };
+                    for box_ in boxes.into_iter().flatten() {
+                        let b = box_.at(cell);
+                        if px_max <= b.min[0]
+                            || px_min >= b.max[0]
+                            || pz_max <= b.min[2]
+                            || pz_min >= b.max[2]
+                        {
+                            continue;
+                        }
+                        let top = b.max[1];
+                        if top <= prev_y + 1e-3 && top + 1e-3 >= feet.y {
+                            best = Some(best.map_or(top, |b: f32| b.max(top)));
+                        }
+                    }
+                }
+            }
+        }
+        best.unwrap_or_else(|| feet.y.floor() + 1.0)
+    }
+
+    /// Lowest solid bottom the head hits while moving up; falls back to the cell floor
+    /// under the head (the full-cube formula).
+    fn ceiling_bottom(world: &CubicWorld, feet: Vec3) -> f32 {
+        let head_top = feet.y + PLAYER_HEIGHT;
+        let px_min = feet.x - PLAYER_RADIUS;
+        let px_max = feet.x + PLAYER_RADIUS;
+        let pz_min = feet.z - PLAYER_RADIUS;
+        let pz_max = feet.z + PLAYER_RADIUS;
+        let min_x = px_min.floor() as i32;
+        let max_x = (px_max - 1e-4).floor() as i32;
+        let min_z = pz_min.floor() as i32;
+        let max_z = (pz_max - 1e-4).floor() as i32;
+        let y_lo = feet.y.floor() as i32;
+        let y_hi = head_top.ceil() as i32;
+
+        let mut best: Option<f32> = None;
+        for by in y_lo..=y_hi {
+            for bz in min_z..=max_z {
+                for bx in min_x..=max_x {
+                    let cell = IVec3::new(bx, by, bz);
+                    let id = world.get_block(cell);
+                    if !world.registry.is_solid(id) {
+                        continue;
+                    }
+                    let proto = world.registry.get(id);
+                    let boxes = if proto.shape == BlockShape::Cube {
+                        [Some(Aabb::FULL), None]
+                    } else {
+                        shape_boxes(proto.shape, world.get_data(cell))
+                    };
+                    for box_ in boxes.into_iter().flatten() {
+                        let b = box_.at(cell);
+                        if px_max <= b.min[0]
+                            || px_min >= b.max[0]
+                            || pz_max <= b.min[2]
+                            || pz_min >= b.max[2]
+                        {
+                            continue;
+                        }
+                        let bottom = b.min[1];
+                        if bottom <= head_top + 1e-3 && bottom >= feet.y - 1e-3 {
+                            best = Some(best.map_or(bottom, |b: f32| b.min(bottom)));
+                        }
+                    }
+                }
+            }
+        }
+        best.unwrap_or_else(|| head_top.floor() - PLAYER_HEIGHT)
     }
 
     pub fn step(&mut self, dt: f32, keys: &HashSet<KeyCode>, world: &CubicWorld) {
@@ -239,10 +360,11 @@ impl Player {
             self.grounded = false;
         } else {
             if self.vel.y < 0.0 {
-                self.pos.y = try_y.y.floor() + 1.0002;
+                // Land on the real surface top (slab top, stair tread, cell top).
+                self.pos.y = Self::support_height(world, try_y, self.pos.y) + 0.0002;
                 self.grounded = true;
             } else if self.vel.y > 0.0 {
-                self.pos.y = (try_y.y + PLAYER_HEIGHT).floor() - PLAYER_HEIGHT - 0.0002;
+                self.pos.y = Self::ceiling_bottom(world, try_y) - 0.0002 - PLAYER_HEIGHT;
             }
             self.vel.y = 0.0;
         }

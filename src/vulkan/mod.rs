@@ -550,7 +550,9 @@ impl VulkanRenderer {
 
             // Pass 2: glass, back-to-front.
             device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.voxel_trans);
-            pc.params[0] = 0.02;
+            // Alpha-test cutoff: glass centres (alpha ~0.19) discard and stay see-
+            // through, frames/bevels (>=0.9) draw with correct depth ordering.
+            pc.params[0] = 0.5;
             device.cmd_push_constants(cmd, pipes.voxel_layout, stages, 0, bytemuck::bytes_of(&pc));
             for (coord, _) in visible.iter().rev() {
                 if let Some((vb, ib, count)) = &self.chunk_meshes[coord].trans {

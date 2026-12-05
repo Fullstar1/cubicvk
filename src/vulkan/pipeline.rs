@@ -216,7 +216,9 @@ fn build_voxel_pipeline(
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
-        .depth_write_enable(!transparent)
+        // Glass is alpha-tested (cutout): frames write depth so a far pane can never
+        // blend over a nearer one; the translucent centre discards below the cutoff.
+        .depth_write_enable(true)
         .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
 
     let blend_attach = [vk::PipelineColorBlendAttachmentState::default()

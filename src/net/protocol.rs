@@ -4,6 +4,8 @@
 //! little-endian and strings are `[u16 byte length][utf-8 bytes]`. No dependencies, so a
 //! future headless dedicated server can reuse this module as-is.
 
+use std::time::Instant;
+
 use anyhow::{bail, ensure, Context, Result};
 use glam::{IVec3, Vec3};
 
@@ -11,7 +13,8 @@ use crate::world::block::BlockId;
 use crate::world::chunk::CHUNK_VOLUME;
 
 /// Bumped whenever the wire format changes; mismatched peers are rejected on hello.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// v2 adds the per-block `data` byte (slab/stair/log state) to edits and chunk data.
+pub const PROTOCOL_VERSION: u16 = 2;
 /// TCP port a host listens on when the player does not choose one.
 pub const DEFAULT_PORT: u16 = 7777;
 /// UDP port a host answers LAN discovery probes on.
@@ -20,7 +23,8 @@ pub const MAX_NAME_LEN: usize = 16;
 pub const MAX_PLAYERS: usize = 8;
 /// Position snapshots are sent 20 times per second.
 pub const SNAPSHOT_INTERVAL: f32 = 1.0 / 20.0;
-/// Largest accepted frame; a `ChunkData` is ~8 KiB, so this leaves ample headroom.
+/// Largest accepted frame; a `ChunkData` is ~12 KiB (blocks + data), so this leaves ample
+/// headroom.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
 /// `PlayerInfo::flags`: the player is moving, which drives the walk animation remotely.
 pub const FLAG_MOVING: u8 = 1;
@@ -115,17 +119,20 @@ pub enum Message {
     EditRequest {
         pos: IVec3,
         id: BlockId,
+        data: u8,
     },
     /// Host -> everyone: authoritative edit.
     BlockEdit {
         pos: IVec3,
         id: BlockId,
+        data: u8,
         flash: bool,
     },
     /// Host -> one client, part of the join sync.
     ChunkData {
         coord: IVec3,
         blocks: Vec<BlockId>,
+        data: Vec<u8>,
     },
     /// Host -> one client: the join sync is complete.
     SyncDone,
@@ -196,20 +203,34 @@ impl Message {
                     encode_player_info(&mut w, info);
                 }
             }
-            Self::EditRequest { pos, id } => {
+            Self::EditRequest { pos, id, data } => {
                 w.ivec3(*pos);
                 w.u16(id.0);
+                w.u8(*data);
             }
-            Self::BlockEdit { pos, id, flash } => {
+            Self::BlockEdit {
+                pos,
+                id,
+                data,
+                flash,
+            } => {
                 w.ivec3(*pos);
                 w.u16(id.0);
+                w.u8(*data);
                 w.bool(*flash);
             }
-            Self::ChunkData { coord, blocks } => {
+            Self::ChunkData {
+                coord,
+                blocks,
+                data,
+            } => {
                 w.ivec3(*coord);
                 w.u16(u16::try_from(CHUNK_VOLUME).expect("chunk volume fits in u16"));
                 for block in blocks {
                     w.u16(block.0);
+                }
+                for byte in data {
+                    w.u8(*byte);
                 }
             }
             Self::SyncDone => {}
@@ -271,10 +292,12 @@ impl Message {
             MessageKind::EditRequest => Self::EditRequest {
                 pos: r.ivec3()?,
                 id: BlockId(r.u16()?),
+                data: r.u8()?,
             },
             MessageKind::BlockEdit => Self::BlockEdit {
                 pos: r.ivec3()?,
                 id: BlockId(r.u16()?),
+                data: r.u8()?,
                 flash: r.bool()?,
             },
             MessageKind::ChunkData => {
@@ -288,7 +311,15 @@ impl Message {
                 for _ in 0..count {
                     blocks.push(BlockId(r.u16()?));
                 }
-                Self::ChunkData { coord, blocks }
+                let mut data = Vec::with_capacity(CHUNK_VOLUME);
+                for _ in 0..count {
+                    data.push(r.u8()?);
+                }
+                Self::ChunkData {
+                    coord,
+                    blocks,
+                    data,
+                }
             }
             MessageKind::SyncDone => Self::SyncDone,
             MessageKind::WorldReset => {
@@ -303,6 +334,32 @@ impl Message {
             payload.len() - r.pos
         );
         Ok(message)
+    }
+}
+
+/// Interpolation weight for a pose that arrived at `at`: how far past one snapshot
+/// interval we are, clamped to `[0, 1]`. Beyond the interval the pose is simply the
+/// newest one (the sender stalled).
+pub fn snapshot_alpha(at: Instant, now: Instant) -> f32 {
+    (now.saturating_duration_since(at).as_secs_f32() / SNAPSHOT_INTERVAL).clamp(0.0, 1.0)
+}
+
+/// Smallest signed rotation taking `delta` onto the equivalent angle in `(-π, π]`.
+pub fn shortest_angle(delta: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    (delta + pi).rem_euclid(std::f32::consts::TAU) - pi
+}
+
+/// Blend two snapshots for smooth rendering: positions lerp linearly, yaw/pitch take
+/// the shortest arc, flags and id come from the newer pose.
+pub fn lerp_pose(from: PlayerInfo, to: PlayerInfo, t: f32) -> PlayerInfo {
+    let t = t.clamp(0.0, 1.0);
+    PlayerInfo {
+        id: to.id,
+        pos: from.pos.lerp(to.pos, t),
+        yaw: from.yaw + shortest_angle(to.yaw - from.yaw) * t,
+        pitch: from.pitch + (to.pitch - from.pitch) * t,
+        flags: to.flags,
     }
 }
 
@@ -549,15 +606,18 @@ mod tests {
         round_trip(Message::EditRequest {
             pos: IVec3::new(-1, 2, 3),
             id: BlockId(7),
+            data: 5,
         });
         round_trip(Message::BlockEdit {
             pos: IVec3::new(5, -6, 7),
             id: BlockId(0),
+            data: 0b1011,
             flash: true,
         });
         round_trip(Message::ChunkData {
             coord: IVec3::new(1, -2, 3),
             blocks: (0..CHUNK_VOLUME as u16).map(BlockId).collect(),
+            data: (0..CHUNK_VOLUME as u8).collect(),
         });
         round_trip(Message::SyncDone);
         round_trip(Message::WorldReset { showcase: false });
