@@ -25,6 +25,8 @@ pub struct LanHost {
     /// player id -> open connection
     peers: HashMap<u8, Peer>,
     next_player_id: u8,
+    /// Peers to drop once this tick's flush has delivered their `Reject`.
+    rejected: Vec<u8>,
     /// Local player (always id 0), refreshed by the game each tick.
     self_info: protocol::PlayerInfo,
     last_snapshot: Instant,
@@ -50,6 +52,7 @@ impl LanHost {
             world: CubicWorld::new(false, registry),
             peers: HashMap::new(),
             next_player_id: 1,
+            rejected: Vec::new(),
             self_info: protocol::PlayerInfo {
                 id: 0,
                 pos: Vec3::ZERO,
@@ -112,6 +115,7 @@ impl LanHost {
             match self.listener.accept() {
                 Ok((stream, _addr)) => {
                     let _ = stream.set_nonblocking(true);
+                    let _ = stream.set_nodelay(true);
                     if self.peers.len() >= MAX_PLAYERS {
                         // Too full to even shake hands; drop the socket.
                         drop(stream);
@@ -167,6 +171,12 @@ impl LanHost {
                 continue;
             }
             for message in messages {
+                // Only Hello is legitimate before the handshake completes; a peer we
+                // just rejected (name still None) must not sneak in other messages.
+                let welcomed = self.peers.get(&id).is_some_and(|peer| peer.name.is_some());
+                if !welcomed && !matches!(message, Message::Hello { .. }) {
+                    continue;
+                }
                 if self.handle_message(id, message).is_err() {
                     departed.push(id);
                     break;
@@ -204,6 +214,12 @@ impl LanHost {
             self.drop_peer(id);
         }
 
+        // 5. Drop rejected peers only now, so step 4 flushed their `Reject` first.
+        let rejected = std::mem::take(&mut self.rejected);
+        for id in rejected {
+            self.drop_peer(id);
+        }
+
         departed
     }
 
@@ -214,15 +230,30 @@ impl LanHost {
                 name,
                 registry_hash,
             } => {
-                ensure!(
-                    version == protocol::PROTOCOL_VERSION,
-                    "protocol version {version} != {}",
-                    protocol::PROTOCOL_VERSION
-                );
-                ensure!(
-                    registry_hash == self.world.registry.content_hash(),
-                    "block/mod registry mismatch",
-                );
+                // Validate before welcoming; failures answer with an explicit `Reject`
+                // (dropped silently before, which the client could only report as a
+                // closed connection) and the peer goes away after this tick's flush.
+                let reason = if version != protocol::PROTOCOL_VERSION {
+                    Some(format!(
+                        "protocol version {version} != {}",
+                        protocol::PROTOCOL_VERSION
+                    ))
+                } else if registry_hash != self.world.registry.content_hash() {
+                    let hint = "block/mod registry mismatch - both sides need identical mods";
+                    Some(hint.to_owned())
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    let frame = Message::Reject { reason }.encode();
+                    if let Some(peer) = self.peers.get_mut(&id) {
+                        peer.outbox.extend_from_slice(&frame);
+                    }
+                    if !self.rejected.contains(&id) {
+                        self.rejected.push(id);
+                    }
+                    return Ok(());
+                }
                 let name = protocol::sanitize_name(&name);
                 let players: Vec<(u8, String)> = self
                     .peers
@@ -446,7 +477,40 @@ mod tests {
             )
             .expect("client sends hello");
         host.tick();
+        // The peer is told why before being dropped.
+        let frame = read_frame(&mut client).expect("rejection arrives");
+        match frame {
+            protocol::Message::Reject { reason } => {
+                assert!(reason.contains("registry"), "got reason: {reason}");
+            }
+            other => panic!("expected Reject, got {other:?}"),
+        }
         // The peer was dropped on rejection.
+        assert!(host.peers.is_empty());
+    }
+
+    #[test]
+    fn wrong_protocol_version_is_rejected_with_a_reason() {
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut host = LanHost::bind("127.0.0.1:0", Arc::clone(&registry)).expect("host binds");
+        let addr = host.local_addr();
+        let mut client = connect_client(addr);
+        client
+            .write_all(
+                &protocol::Message::Hello {
+                    version: protocol::PROTOCOL_VERSION + 1,
+                    name: "old-build".to_owned(),
+                    registry_hash: registry.content_hash(),
+                }
+                .encode(),
+            )
+            .expect("client sends hello");
+        host.tick();
+        let frame = read_frame(&mut client).expect("rejection arrives");
+        assert!(
+            matches!(frame, protocol::Message::Reject { .. }),
+            "expected Reject, got {frame:?}"
+        );
         assert!(host.peers.is_empty());
     }
 
