@@ -290,7 +290,10 @@ impl LanClient {
             Message::Reject { reason } => bail!("host rejected us: {reason}"),
             // Client-directed messages a host has no business sending back to us as
             // unsolicited commands; ignore rather than disconnect.
-            Message::Hello { .. } | Message::EditRequest { .. } | Message::ResetRequest => {}
+            Message::Hello { .. }
+            | Message::EditRequest { .. }
+            | Message::PlayerState(_)
+            | Message::ResetRequest => {}
         }
         Ok(())
     }

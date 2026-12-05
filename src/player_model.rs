@@ -144,8 +144,8 @@ pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut V
                         feet.z + corner[2] * PX,
                     ],
                     uv: face.uvs[index],
-                    layer: f32::from(part.layers[face_index]),
-                    packed_face: f32::from(face_index as u32),
+                    layer: part.layers[face_index] as f32,
+                    packed_face: face_index as f32,
                     ao: 1.0,
                 });
             }
@@ -266,7 +266,7 @@ mod tests {
         );
         // Every vertex references a skin layer of the variant.
         for vertex in &mesh {
-            let layer = u32::try_from(vertex.layer).expect("layer is a whole number");
+            let layer = vertex.layer as u32;
             assert!((skin.face..skin.leg + 1).contains(&layer));
         }
     }

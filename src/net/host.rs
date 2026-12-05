@@ -3,10 +3,10 @@
 //! Builds on `protocol` only — a headless dedicated binary can reuse it unchanged.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Result};
 use glam::{IVec3, Vec3};
@@ -346,7 +346,8 @@ mod tests {
         let mut out = Vec::with_capacity(need);
         while out.len() < need {
             let mut chunk = [0u8; 4096];
-            match stream.read(&mut chunk[..need.min(chunk.len())]) {
+            let take = need.min(chunk.len());
+            match stream.read(&mut chunk[..take]) {
                 Ok(0) => break,
                 Ok(count) => out.extend_from_slice(&chunk[..count]),
                 Err(_) => break,

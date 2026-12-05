@@ -22,7 +22,7 @@ const TYPE_BEACON: u8 = 0x01;
 
 fn ensure_name_len(bytes: &[u8]) -> Result<()> {
     if bytes.len() > u8::MAX as usize {
-        bail!("server name is {bytes} bytes, max {}", u8::MAX);
+        bail!("server name is {} bytes, max {}", bytes.len(), u8::MAX);
     }
     Ok(())
 }
