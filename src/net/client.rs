@@ -119,7 +119,21 @@ impl LanClient {
                     }
                     Message::SyncDone => synced = true,
                     Message::Reject { reason } => bail!("host rejected us: {reason}"),
+                    // Broadcasts the host may interleave around the handshake: a
+                    // 20 Hz snapshot or an edit racing Welcome would otherwise abort
+                    // the join with a Debug dump of the frame. They carry no
+                    // handshake state - skip them and let `tick` apply the rest.
+                    Message::Snapshot { .. }
+                    | Message::PlayerJoin { .. }
+                    | Message::PlayerLeave { .. }
+                    | Message::BlockEdit { .. }
+                    | Message::WorldReset { .. } => {}
                     other => bail!("unexpected handshake message {other:?}"),
+                }
+                // Frames queued behind SyncDone (same-flush snapshots, edits) wait
+                // in `inbox` for the first `tick`, which knows how to apply them.
+                if synced {
+                    break;
                 }
             }
             if synced {
@@ -279,8 +293,8 @@ impl LanClient {
                 world.apply_chunk_snapshot(coord, Box::new(array));
                 self.dirty_chunks.push(coord);
             }
-            Message::BlockEdit { pos, id, flash: _ } => {
-                let touched = world.set_block(pos, id, false);
+            Message::BlockEdit { pos, id, flash } => {
+                let touched = world.set_block(pos, id, flash);
                 self.dirty_chunks.extend(touched);
             }
             Message::WorldReset { showcase } => {
@@ -315,6 +329,60 @@ mod tests {
     fn handshake_assigns_our_id_and_records_the_roster() {
         // Covered indirectly by the host test connecting a real client.
         let _ = SNAPSHOT_INTERVAL;
+    }
+
+    #[test]
+    fn handshake_skips_broadcasts_around_sync_done() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test listener");
+        let addr = listener.local_addr().expect("listener address");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 512];
+            // Drain the Hello.
+            let _ = stream.read(&mut buf);
+            let noise = Message::Snapshot {
+                players: vec![protocol::PlayerInfo {
+                    id: 0,
+                    pos: glam::Vec3::ZERO,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    flags: 0,
+                }],
+            };
+            let welcome = Message::Welcome {
+                your_id: 1,
+                showcase: false,
+                players: Vec::new(),
+            };
+            let mut batch = Vec::new();
+            batch.extend(&noise.encode());
+            batch.extend(&welcome.encode());
+            batch.extend(&Message::SyncDone.encode());
+            batch.extend(&noise.encode());
+            let _ = stream.write_all(&batch);
+            // Hold the connection open until the client drops.
+            let _ = stream.read(&mut buf);
+        });
+
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut world = CubicWorld::new(false, Arc::clone(&registry));
+        let mut client = LanClient::connect(addr, "PLAYER", &registry, &mut world)
+            .expect("interleaved broadcasts must not abort the handshake");
+        assert_eq!(client.your_id(), 1);
+        // The snapshot queued behind SyncDone is applied by the first tick.
+        let local = protocol::PlayerInfo {
+            id: 1,
+            pos: glam::Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+        };
+        let events = client.tick(&mut world, &local);
+        assert!(!events.disconnected);
+        assert!(
+            client.remote_players().contains_key(&0),
+            "post-sync snapshot is applied"
+        );
     }
 
     #[test]
