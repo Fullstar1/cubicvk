@@ -412,7 +412,8 @@ impl App {
 
         // Remote players are rigs built from VoxelVertex quads, rendered through the voxel
         // pipeline straight from world space.
-        let block_layers = u32::try_from(self.registry.texture_layer_count()).expect("texture layer count fits in u32");
+        let block_layers = u32::try_from(self.registry.texture_layer_count())
+            .expect("texture layer count fits in u32");
         let mut remote_vertices: Vec<VoxelVertex> = Vec::new();
         let mut remote_ranges: Vec<(u32, u32)> = Vec::new();
         for info in self.lan.remote_players() {
@@ -429,7 +430,8 @@ impl App {
                 swing,
             };
             build_player_mesh(info.pos, &pose, &skin, &mut remote_vertices);
-            remote_ranges.push((start, u32::try_from(remote_vertices.len()).expect("vertex count fits in u32") - start));
+            let end = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
+            remote_ranges.push((start, end - start));
         }
         if let Some(renderer) = self.renderer.as_mut() {
             let _ = renderer.update_remote_players(&remote_vertices, &remote_ranges);

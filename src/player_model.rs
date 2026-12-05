@@ -266,7 +266,8 @@ mod tests {
         );
         // Every vertex references a skin layer of the variant.
         for vertex in &mesh {
-            assert!((skin.face..skin.leg + 1).contains(&u32::try_from(vertex.layer).expect("layer is a whole number")));
+            let layer = u32::try_from(vertex.layer).expect("layer is a whole number");
+            assert!((skin.face..skin.leg + 1).contains(&layer));
         }
     }
 
