@@ -529,7 +529,12 @@ mod tests {
         );
         // A lone half disappears entirely.
         assert_eq!(
-            break_result(&registry, BlockId::Slab, SLAB_BOTTOM, Vec3::new(0.5, 1.2, 0.5)),
+            break_result(
+                &registry,
+                BlockId::Slab,
+                SLAB_BOTTOM,
+                Vec3::new(0.5, 1.2, 0.5)
+            ),
             (BlockId::Air, 0)
         );
         // Stairs and full cubes break whole.
