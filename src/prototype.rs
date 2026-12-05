@@ -353,7 +353,11 @@ impl BlockRegistry {
             }
         };
         feed(&self.texture_layers.to_le_bytes());
-        feed(&u16::try_from(self.hotbar.len()).unwrap_or(u16::MAX).to_le_bytes());
+        feed(
+            &u16::try_from(self.hotbar.len())
+                .unwrap_or(u16::MAX)
+                .to_le_bytes(),
+        );
         for id in &self.hotbar {
             feed(&id.0.to_le_bytes());
         }

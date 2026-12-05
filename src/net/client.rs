@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Result};
 use glam::IVec3;
 
+use super::flush_outbox;
 use crate::net::protocol::{self, FrameBuffer, Message, SNAPSHOT_INTERVAL};
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::chunk::CHUNK_VOLUME;
 use crate::world::CubicWorld;
-use super::flush_outbox;
 
 /// Result of one client tick: what the UI/game should react to.
 pub struct ClientEvents {
@@ -157,21 +157,19 @@ impl LanClient {
     pub fn request_edit(&mut self, world: &mut CubicWorld, pos: IVec3, id: BlockId) {
         let touched = world.set_block(pos, id, true);
         self.dirty_chunks.extend(touched);
-        self.outbox.extend_from_slice(&Message::EditRequest { pos, id }.encode());
+        self.outbox
+            .extend_from_slice(&Message::EditRequest { pos, id }.encode());
     }
 
     /// Ask the host to reset the world (showcase or flat).
     pub fn request_reset(&mut self) {
-        self.outbox.extend_from_slice(&Message::ResetRequest.encode());
+        self.outbox
+            .extend_from_slice(&Message::ResetRequest.encode());
     }
 
     /// One client tick. Call at the game's fixed tick rate with our current state so we can
     /// send 20 Hz snapshots. Returns events for the game to react to.
-    pub fn tick(
-        &mut self,
-        world: &mut CubicWorld,
-        local: &protocol::PlayerInfo,
-    ) -> ClientEvents {
+    pub fn tick(&mut self, world: &mut CubicWorld, local: &protocol::PlayerInfo) -> ClientEvents {
         let mut events = ClientEvents {
             joined: Vec::new(),
             left: Vec::new(),
@@ -242,13 +240,19 @@ impl LanClient {
         events: &mut ClientEvents,
     ) -> Result<()> {
         match message {
-            Message::Welcome { your_id, players, .. } => {
+            Message::Welcome {
+                your_id: _,
+                players,
+                ..
+            } => {
                 // The host may repeat Welcome; treat it as the source of truth for the roster.
                 self.players = players
                     .into_iter()
                     .filter(|(id, _)| *id != self.your_id)
                     .collect();
-                events.joined.extend(self.players.iter().map(|(id, name)| (*id, name.clone())));
+                events
+                    .joined
+                    .extend(self.players.iter().map(|(id, name)| (*id, name.clone())));
             }
             Message::PlayerJoin { id, name } => {
                 self.players.insert(id, name.clone());
@@ -290,6 +294,7 @@ impl LanClient {
             // unsolicited commands; ignore rather than disconnect.
             Message::Hello { .. }
             | Message::EditRequest { .. }
+            | Message::PlayerState(_)
             | Message::ResetRequest => {}
         }
         Ok(())

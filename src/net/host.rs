@@ -6,16 +6,16 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{bail, ensure, Result};
 use glam::{IVec3, Vec3};
 
-use crate::net::protocol::{self, FrameBuffer, MAX_PLAYERS, Message};
+use super::flush_outbox;
+use crate::net::protocol::{self, FrameBuffer, Message, MAX_PLAYERS};
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::CubicWorld;
-use super::flush_outbox;
 
 /// Everything the LAN server owns: its listening socket, connected peers, and the
 /// authoritative world it drives forward.
@@ -87,7 +87,10 @@ impl LanHost {
 
     /// Names of every connected peer (newest insertion order is unspecified).
     pub fn player_names(&self) -> Vec<String> {
-        self.peers.values().filter_map(|peer| peer.name.clone()).collect()
+        self.peers
+            .values()
+            .filter_map(|peer| peer.name.clone())
+            .collect()
     }
 
     /// Apply an edit the host player made locally, then broadcast it to every peer.
@@ -139,7 +142,9 @@ impl LanHost {
         for id in ids {
             let mut dead_peer = false;
             let messages: Vec<Message> = {
-                let Some(peer) = self.peers.get_mut(&id) else { continue };
+                let Some(peer) = self.peers.get_mut(&id) else {
+                    continue;
+                };
                 if pump_reads(peer).is_err() {
                     dead_peer = true;
                     Vec::new()
@@ -225,6 +230,8 @@ impl LanHost {
                     .filter_map(|(other, other_peer)| {
                         if *other != id {
                             other_peer.name.as_ref().map(|name| (*other, name.clone()))
+                        } else {
+                            None
                         }
                     })
                     .collect();
@@ -237,11 +244,13 @@ impl LanHost {
                     let joining = self.peers.get_mut(&id).expect("the connecting peer");
                     joining.outbox.extend_from_slice(&welcome.encode());
                     for (coord, blocks) in self.world.modified_chunk_snapshots() {
-                        joining.outbox.extend_from_slice(
-                            &Message::ChunkData { coord, blocks }.encode(),
-                        );
+                        joining
+                            .outbox
+                            .extend_from_slice(&Message::ChunkData { coord, blocks }.encode());
                     }
-                    joining.outbox.extend_from_slice(&Message::SyncDone.encode());
+                    joining
+                        .outbox
+                        .extend_from_slice(&Message::SyncDone.encode());
                     joining.name = Some(name.clone());
                 }
                 // Tell everyone else about the newcomer; the joiner learns of the rest
@@ -296,7 +305,7 @@ impl LanHost {
         let announced = self
             .peers
             .remove(&id)
-            .and_then(|peer| peer.name.is_some());
+            .map_or(false, |peer| peer.name.is_some());
         if announced {
             let frame = Message::PlayerLeave { id }.encode();
             for peer in self.peers.values_mut() {
@@ -312,16 +321,6 @@ impl Drop for LanHost {
         for peer in self.peers.values_mut() {
             let _ = peer.stream.shutdown(std::net::Shutdown::Both);
         }
-    }
-}
-
-impl Default for LanHost {
-    fn default() -> Self {
-        Self::bind(
-            "0.0.0.0:7777",
-            Arc::new(BlockRegistry::builtin()),
-        )
-        .expect("LAN listen server binds 0.0.0.0:7777")
     }
 }
 
@@ -341,13 +340,16 @@ fn pump_reads(peer: &mut Peer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::time::Duration;
 
     /// Reads exactly `need` bytes from `stream`, honouring its read timeout.
     fn read_exact(stream: &mut TcpStream, need: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(need);
         while out.len() < need {
             let mut chunk = [0u8; 4096];
-            match stream.read(&mut chunk[..need.min(chunk.len())]) {
+            let take = need.min(chunk.len());
+            match stream.read(&mut chunk[..take]) {
                 Ok(0) => break,
                 Ok(count) => out.extend_from_slice(&chunk[..count]),
                 Err(_) => break,
@@ -387,18 +389,14 @@ mod tests {
             flags: protocol::FLAG_MOVING,
         };
         assert!(info.moving());
-        let standing = protocol::PlayerInfo {
-            flags: 0,
-            ..info
-        };
+        let standing = protocol::PlayerInfo { flags: 0, ..info };
         assert!(!standing.moving());
     }
 
     #[test]
     fn valid_hello_gets_welcome_and_sync_done() {
         let registry = Arc::new(BlockRegistry::builtin());
-        let mut host =
-            LanHost::bind("127.0.0.1:0", Arc::clone(&registry)).expect("host binds");
+        let mut host = LanHost::bind("127.0.0.1:0", Arc::clone(&registry)).expect("host binds");
         let addr = host.local_addr();
         let mut client = connect_client(addr);
         client
@@ -415,7 +413,9 @@ mod tests {
         host.tick();
         let welcome = read_frame(&mut client).expect("welcome arrives");
         match welcome {
-            protocol::Message::Welcome { your_id, players, .. } => {
+            protocol::Message::Welcome {
+                your_id, players, ..
+            } => {
                 assert_eq!(your_id, 1);
                 assert!(players.is_empty());
             }
@@ -432,8 +432,7 @@ mod tests {
     #[test]
     fn mismatched_registry_hash_rejects_and_drops_the_peer() {
         let registry = Arc::new(BlockRegistry::builtin());
-        let mut host =
-            LanHost::bind("127.0.0.1:0", registry).expect("host binds");
+        let mut host = LanHost::bind("127.0.0.1:0", registry).expect("host binds");
         let addr = host.local_addr();
         let mut client = connect_client(addr);
         client
@@ -454,8 +453,7 @@ mod tests {
     #[test]
     fn edit_request_is_authoritative() {
         let registry = Arc::new(BlockRegistry::builtin());
-        let mut host =
-            LanHost::bind("127.0.0.1:0", Arc::clone(&registry)).expect("host binds");
+        let mut host = LanHost::bind("127.0.0.1:0", Arc::clone(&registry)).expect("host binds");
         let addr = host.local_addr();
         let mut client = connect_client(addr);
         client
@@ -482,9 +480,6 @@ mod tests {
             )
             .expect("client sends edit");
         host.tick();
-        assert_eq!(
-            host.world.get_block(IVec3::new(5, 4, -3)),
-            BlockId(9)
-        );
+        assert_eq!(host.world.get_block(IVec3::new(5, 4, -3)), BlockId(9));
     }
 }
