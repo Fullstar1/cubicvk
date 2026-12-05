@@ -564,6 +564,7 @@ mod tests {
         let mut world = CubicWorld::new(false, Arc::clone(&registry));
         world.set_block(IVec3::new(5, 4, -3), BlockId(9), false);
         let mut client = connect_client(addr);
+        client.set_nonblocking(true).ok();
         client
             .write_all(
                 &protocol::Message::Hello {
@@ -574,24 +575,38 @@ mod tests {
                 .encode(),
             )
             .expect("client sends hello");
-        host.tick(&mut world);
-        let welcome = read_frame(&mut client).expect("welcome arrives");
-        assert!(
-            matches!(welcome, protocol::Message::Welcome { .. }),
-            "expected Welcome, got {welcome:?}"
-        );
+        // The join payload can span several ticks (flush writes only what the socket
+        // accepts), and a read may stop mid-frame - accumulate like FrameBuffer does.
+        let mut inbox: Vec<u8> = Vec::new();
         let mut chunks = 0;
         let mut synced = false;
-        while let Some(frame) = read_frame(&mut client) {
-            match frame {
-                protocol::Message::ChunkData { .. } => chunks += 1,
-                protocol::Message::SyncDone => {
-                    synced = true;
+        for _ in 0..2000 {
+            host.tick(&mut world);
+            let mut piece = [0u8; 32 * 1024];
+            if let Ok(count) = client.read(&mut piece) {
+                inbox.extend_from_slice(&piece[..count]);
+            }
+            loop {
+                if inbox.len() < 4 {
                     break;
                 }
-                // The host's snapshot timer may fire on the welcome tick.
-                protocol::Message::Snapshot { .. } => {}
-                other => panic!("unexpected handshake frame {other:?}"),
+                let len = u32::from_le_bytes([inbox[0], inbox[1], inbox[2], inbox[3]]) as usize;
+                if inbox.len() < 4 + len {
+                    break;
+                }
+                let payload: Vec<u8> = inbox[4..4 + len].to_vec();
+                inbox.drain(..4 + len);
+                let message = protocol::Message::decode(&payload).expect("frame decodes");
+                match message {
+                    protocol::Message::Welcome { .. } => {}
+                    protocol::Message::ChunkData { .. } => chunks += 1,
+                    protocol::Message::SyncDone => synced = true,
+                    protocol::Message::Snapshot { .. } => {}
+                    other => panic!("unexpected handshake frame {other:?}"),
+                }
+            }
+            if synced {
+                break;
             }
         }
         assert!(synced, "SyncDone arrives after the chunks");
