@@ -339,9 +339,9 @@ fn pump_reads(peer: &mut Peer) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::io::Write;
     use std::time::Duration;
-    use super::*;
 
     /// Reads exactly `need` bytes from `stream`, honouring its read timeout.
     fn read_exact(stream: &mut TcpStream, need: usize) -> Vec<u8> {
