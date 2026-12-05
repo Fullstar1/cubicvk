@@ -4,6 +4,7 @@
 use anyhow::{bail, Result};
 use ash::vk;
 
+use crate::player_model::{paint_skin_layers, PLAYER_LAYER_COUNT};
 use crate::prototype::{BlockPrototype, BlockRegistry, Pattern};
 use crate::vulkan::buffer::{host_coherent, GpuBuffer};
 use crate::vulkan::context::VkContext;
@@ -20,7 +21,8 @@ pub struct TextureArray {
 
 impl TextureArray {
     pub fn create_procedural(ctx: &VkContext, registry: &BlockRegistry) -> Result<Self> {
-        let layers = registry.texture_layer_count();
+        // Block layers first, then the procedural player skins for LAN multiplayer.
+        let layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT;
         let max_layers = unsafe {
             ctx.instance
                 .get_physical_device_properties(ctx.physical_device)
@@ -196,7 +198,8 @@ fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, r: f32, g: f32, b: f32, a: f3
 }
 
 fn generate_pixels(registry: &BlockRegistry) -> Vec<u8> {
-    let mut buf = vec![0u8; (TEX_SIZE * TEX_SIZE * registry.texture_layer_count() * 4) as usize];
+    let total_layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT;
+    let mut buf = vec![0u8; (TEX_SIZE * TEX_SIZE * total_layers * 4) as usize];
 
     // Layer 2: Dirt
     for y in 0..16 {
@@ -500,6 +503,8 @@ fn generate_pixels(registry: &BlockRegistry) -> Vec<u8> {
         }
     }
 
+    paint_skin_layers(&mut buf, registry.texture_layer_count());
+
     buf
 }
 
@@ -564,7 +569,7 @@ mod tests {
         let pixels = generate_pixels(&registry);
         assert_eq!(
             pixels.len(),
-            (16 * 16 * BUILTIN_TEX_LAYER_COUNT * 4) as usize
+            (16 * 16 * (BUILTIN_TEX_LAYER_COUNT + PLAYER_LAYER_COUNT) * 4) as usize
         );
         assert_eq!(pixels[(9 * 256 * 4) + 3], 255); // framed glass edge
     }
@@ -576,7 +581,7 @@ mod tests {
         let pixels = generate_pixels(&registry);
         assert_eq!(
             pixels.len(),
-            (16 * 16 * registry.texture_layer_count() * 4) as usize
+            (16 * 16 * (registry.texture_layer_count() + PLAYER_LAYER_COUNT) * 4) as usize
         );
 
         let bricks = registry.id("copperworks:copper_bricks").unwrap();

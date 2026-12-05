@@ -342,6 +342,45 @@ impl BlockRegistry {
         Ok(())
     }
 
+    /// Stable digest of everything LAN peers must agree on: block ids and keys, behaviour
+    /// flags, texture layers, hotbar order and the loaded mod versions.
+    pub fn content_hash(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |bytes: &[u8]| {
+            for &byte in bytes {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        feed(&self.texture_layers.to_le_bytes());
+        feed(&u16::try_from(self.hotbar.len()).unwrap_or(u16::MAX).to_le_bytes());
+        for id in &self.hotbar {
+            feed(&id.0.to_le_bytes());
+        }
+        for proto in &self.prototypes {
+            feed(proto.key.as_bytes());
+            feed(&[0]);
+            feed(&[
+                u8::from(proto.solid),
+                u8::from(proto.transparent),
+                u8::from(proto.emissive),
+                proto.pattern as u8,
+            ]);
+            for layer in proto.layers {
+                feed(&layer.to_le_bytes());
+            }
+            feed(proto.connect_group.as_deref().unwrap_or("").as_bytes());
+            feed(&[0]);
+        }
+        for manifest in &self.mods {
+            feed(manifest.id.as_bytes());
+            feed(&[0]);
+            feed(manifest.version.as_bytes());
+            feed(&[0]);
+        }
+        hash
+    }
+
     #[inline]
     pub fn get(&self, id: BlockId) -> &BlockPrototype {
         &self.prototypes[usize::from(id.0)]

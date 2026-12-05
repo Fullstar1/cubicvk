@@ -93,9 +93,13 @@ impl Pipelines {
             .stage_flags(vk::ShaderStageFlags::VERTEX)
             .offset(0)
             .size(size_of::<[f32; 2]>() as u32)];
+        // The HUD shares the world's texture descriptor set: hotbar icons sample the
+        // block texture array, everything else is flat colour or packed glyphs.
         let hud_layout = unsafe {
             ctx.device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&h_push),
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&set_layouts)
+                    .push_constant_ranges(&h_push),
                 None,
             )?
         };
@@ -385,6 +389,11 @@ fn build_hud_pipeline(
             .binding(0)
             .format(vk::Format::R32G32_UINT)
             .offset(offset_of!(HudVertex, glyph) as u32),
+        vk::VertexInputAttributeDescription::default()
+            .location(4)
+            .binding(0)
+            .format(vk::Format::R32_SFLOAT)
+            .offset(offset_of!(HudVertex, layer) as u32),
     ];
     let input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)

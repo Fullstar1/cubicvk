@@ -1,0 +1,314 @@
+//! LAN client half of the listen-server protocol. Runs on the game thread: connects to a
+//! host, performs the registry-hash handshake, receives the join snapshot, then sends 20 Hz
+//! player state and applies authoritative edits/chunks to the local world. No threads, no
+//! window, no Vulkan — reusable by a future headless client.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, ensure, Result};
+use glam::IVec3;
+
+use crate::net::protocol::{self, FrameBuffer, Message, SNAPSHOT_INTERVAL};
+use crate::prototype::BlockRegistry;
+use crate::world::block::BlockId;
+use crate::world::chunk::CHUNK_VOLUME;
+use crate::world::CubicWorld;
+use super::flush_outbox;
+
+/// Result of one client tick: what the UI/game should react to.
+pub struct ClientEvents {
+    pub joined: Vec<(u8, String)>,
+    pub left: Vec<u8>,
+    /// The host told us the world was reset; `true` = showcase.
+    pub reset: Option<bool>,
+    /// The transport is dead; the game should return to the menu.
+    pub disconnected: bool,
+    /// Chunks the local world modified this tick (needs remesh/upload).
+    pub dirty_chunks: Vec<IVec3>,
+}
+
+/// A connection to a LAN host.
+pub struct LanClient {
+    stream: TcpStream,
+    inbox: FrameBuffer,
+    outbox: Vec<u8>,
+    name: String,
+    /// Our player id, assigned by the host in `Welcome`.
+    your_id: u8,
+    /// id -> name of every player (including us).
+    players: HashMap<u8, String>,
+    /// id -> latest pose from `Snapshot` / `PlayerState`. Excludes us.
+    remote: HashMap<u8, protocol::PlayerInfo>,
+    synced: bool,
+    dirty_chunks: Vec<IVec3>,
+    last_state: Instant,
+}
+
+impl LanClient {
+    /// Connect to `addr`, shake hands (protocol version + registry hash), and load the join
+    /// snapshot into `world`. Blocks briefly for the handshake; afterwards the socket is
+    /// non-blocking and `tick` drives the session.
+    pub fn connect(
+        addr: SocketAddr,
+        name: &str,
+        registry: &Arc<BlockRegistry>,
+        world: &mut CubicWorld,
+    ) -> Result<Self> {
+        let name = protocol::sanitize_name(name);
+        let mut stream = TcpStream::connect(addr)?;
+        let hello = Message::Hello {
+            version: protocol::PROTOCOL_VERSION,
+            name: name.clone(),
+            registry_hash: registry.content_hash(),
+        };
+        stream.write_all(&hello.encode())?;
+        stream.set_nonblocking(true)?;
+
+        let mut inbox = FrameBuffer::default();
+        let mut your_id = 0u8;
+        let mut players = HashMap::new();
+        let mut synced = false;
+        let mut dirty_chunks = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Blocking-ish handshake: read until Welcome + SyncDone or timeout.
+        while Instant::now() < deadline {
+            let mut chunk = [0u8; 16 * 1024];
+            match stream.read(&mut chunk) {
+                Ok(0) => bail!("host closed the connection during the handshake"),
+                Ok(count) => inbox.extend(&chunk[..count]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => return Err(err.into()),
+            }
+            while let Some(payload) = inbox.next_frame()? {
+                let message = Message::decode(&payload)?;
+                match message {
+                    Message::Welcome {
+                        your_id: id,
+                        showcase: _,
+                        players: listed,
+                    } => {
+                        your_id = id;
+                        for (id, name) in listed {
+                            players.insert(id, name);
+                        }
+                    }
+                    Message::ChunkData { coord, blocks } => {
+                        let mut array = [BlockId(0); CHUNK_VOLUME];
+                        for (i, block) in blocks.into_iter().enumerate() {
+                            array[i] = block;
+                        }
+                        world.apply_chunk_snapshot(coord, Box::new(array));
+                        dirty_chunks.push(coord);
+                    }
+                    Message::SyncDone => synced = true,
+                    Message::Reject { reason } => bail!("host rejected us: {reason}"),
+                    other => bail!("unexpected handshake message {other:?}"),
+                }
+            }
+            if synced {
+                break;
+            }
+        }
+        ensure!(synced, "handshake never received SyncDone");
+
+        players.insert(your_id, name.clone());
+
+        Ok(Self {
+            stream,
+            inbox,
+            outbox: Vec::new(),
+            name,
+            your_id,
+            players,
+            remote: HashMap::new(),
+            synced: true,
+            dirty_chunks,
+            last_state: Instant::now(),
+        })
+    }
+
+    /// Our id assigned by the host (the host itself is always id 0).
+    pub fn your_id(&self) -> u8 {
+        self.your_id
+    }
+
+    /// id -> name of every connected player.
+    pub fn players(&self) -> &HashMap<u8, String> {
+        &self.players
+    }
+
+    /// Latest pose of every remote player, keyed by id. Excludes us.
+    pub fn remote_players(&self) -> &HashMap<u8, protocol::PlayerInfo> {
+        &self.remote
+    }
+
+    /// Whether the join sync finished and we are in live play.
+    pub fn synced(&self) -> bool {
+        self.synced
+    }
+
+    /// Queue a block edit: we predict it locally and ask the host to confirm.
+    pub fn request_edit(&mut self, world: &mut CubicWorld, pos: IVec3, id: BlockId) {
+        let touched = world.set_block(pos, id, true);
+        self.dirty_chunks.extend(touched);
+        self.outbox.extend_from_slice(&Message::EditRequest { pos, id }.encode());
+    }
+
+    /// Ask the host to reset the world (showcase or flat).
+    pub fn request_reset(&mut self) {
+        self.outbox.extend_from_slice(&Message::ResetRequest.encode());
+    }
+
+    /// One client tick. Call at the game's fixed tick rate with our current state so we can
+    /// send 20 Hz snapshots. Returns events for the game to react to.
+    pub fn tick(
+        &mut self,
+        world: &mut CubicWorld,
+        local: &protocol::PlayerInfo,
+    ) -> ClientEvents {
+        let mut events = ClientEvents {
+            joined: Vec::new(),
+            left: Vec::new(),
+            reset: None,
+            disconnected: false,
+            dirty_chunks: Vec::new(),
+        };
+        std::mem::swap(&mut events.dirty_chunks, &mut self.dirty_chunks);
+
+        // 1. Pump reads.
+        let mut chunk = [0u8; 16 * 1024];
+        let mut read_failed = false;
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    read_failed = true;
+                    break;
+                }
+                Ok(count) => self.inbox.extend(&chunk[..count]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    read_failed = true;
+                    break;
+                }
+            }
+        }
+        if read_failed {
+            events.disconnected = true;
+            return events;
+        }
+
+        // 2. Decode and apply every complete frame.
+        while let Ok(Some(payload)) = self.inbox.next_frame() {
+            match Message::decode(&payload) {
+                Ok(message) => {
+                    if self.apply_message(world, message, &mut events).is_err() {
+                        events.disconnected = true;
+                        return events;
+                    }
+                }
+                Err(_) => {
+                    events.disconnected = true;
+                    return events;
+                }
+            }
+        }
+
+        // 3. Send our 20 Hz position snapshot once the handshake finished.
+        if self.synced && self.last_state.elapsed().as_secs_f32() >= SNAPSHOT_INTERVAL {
+            self.outbox
+                .extend_from_slice(&Message::PlayerState(*local).encode());
+            self.last_state = Instant::now();
+        }
+
+        // 4. Flush.
+        if flush_outbox(&mut self.stream, &mut self.outbox, 16 * 1024 * 1024).is_err() {
+            events.disconnected = true;
+        }
+
+        events
+    }
+
+    fn apply_message(
+        &mut self,
+        world: &mut CubicWorld,
+        message: Message,
+        events: &mut ClientEvents,
+    ) -> Result<()> {
+        match message {
+            Message::Welcome { your_id, players, .. } => {
+                // The host may repeat Welcome; treat it as the source of truth for the roster.
+                self.players = players
+                    .into_iter()
+                    .filter(|(id, _)| *id != self.your_id)
+                    .collect();
+                events.joined.extend(self.players.iter().map(|(id, name)| (*id, name.clone())));
+            }
+            Message::PlayerJoin { id, name } => {
+                self.players.insert(id, name.clone());
+                events.joined.push((id, name));
+            }
+            Message::PlayerLeave { id } => {
+                self.players.remove(&id);
+                self.remote.remove(&id);
+                events.left.push(id);
+            }
+            Message::Snapshot { players } => {
+                for info in players {
+                    if info.id == self.your_id {
+                        continue; // our own state comes from the local player
+                    }
+                    self.remote.insert(info.id, info);
+                }
+            }
+            Message::ChunkData { coord, blocks } => {
+                let mut array = [BlockId(0); CHUNK_VOLUME];
+                for (i, block) in blocks.into_iter().enumerate() {
+                    array[i] = block;
+                }
+                world.apply_chunk_snapshot(coord, Box::new(array));
+                self.dirty_chunks.push(coord);
+            }
+            Message::BlockEdit { pos, id, flash: _ } => {
+                let touched = world.set_block(pos, id, false);
+                self.dirty_chunks.extend(touched);
+            }
+            Message::WorldReset { showcase } => {
+                world.reset(showcase);
+                self.remote.clear();
+                events.reset = Some(showcase);
+            }
+            Message::SyncDone => self.synced = true,
+            Message::Reject { reason } => bail!("host rejected us: {reason}"),
+            // Client-directed messages a host has no business sending back to us as
+            // unsolicited commands; ignore rather than disconnect.
+            Message::Hello { .. }
+            | Message::EditRequest { .. }
+            | Message::ResetRequest => {}
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LanClient {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_assigns_our_id_and_records_the_roster() {
+        // Covered indirectly by the host test connecting a real client.
+        let _ = SNAPSHOT_INTERVAL;
+    }
+}

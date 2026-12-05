@@ -1,9 +1,11 @@
-//! Small immediate-mode HUD drawn by one Vulkan draw call. No GUI framework, font atlas,
-//! texture uploads or platform UI dependency: glyphs are packed 8x8 public-domain bitmaps.
+//! Small immediate-mode HUD drawn by one Vulkan draw call. No GUI framework, font atlas
+//! or platform UI dependency: glyphs are packed 8x8 public-domain bitmaps. Block icons
+//! in the hotbar sample the world's 16x16 texture array through the same descriptor set.
 
 use bytemuck::{Pod, Zeroable};
 use font8x8::{UnicodeFonts, BASIC_FONTS};
 
+use crate::net::{LanSession, LanState};
 use crate::player::Player;
 use crate::prototype::BlockRegistry;
 use crate::world::chunk::world_to_chunk;
@@ -15,6 +17,9 @@ const ORANGE: [f32; 4] = [1.0, 0.55, 0.22, 1.0];
 const GREEN: [f32; 4] = [0.44, 0.88, 0.68, 1.0];
 const PANEL: [f32; 4] = [0.035, 0.064, 0.11, 0.86];
 const SOLID: [u32; 2] = [u32::MAX; 2];
+/// `HudVertex::layer` value for flat colours and bitmap glyphs (anything not sampling
+/// the block texture array).
+pub const NO_TEXTURE: f32 = -1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiScreen {
@@ -34,6 +39,13 @@ pub enum UiAction {
     Back,
     ToggleGrid,
     SelectSlot(usize),
+    /// LAN multiplayer.
+    Host,
+    Join,
+    StopHost,
+    Connect,
+    Scan,
+    SelectServer(usize),
 }
 
 #[repr(C)]
@@ -43,6 +55,9 @@ pub struct HudVertex {
     pub uv: [f32; 2],
     pub color: [f32; 4],
     pub glyph: [u32; 2],
+    /// Layer of the block texture array to sample across `uv`, or `NO_TEXTURE` to treat
+    /// `uv` as glyph coordinates and `color` as a flat colour.
+    pub layer: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +109,7 @@ pub struct UiModel<'a> {
     pub chunk_count: usize,
     pub gpu_chunks: usize,
     pub show_grid: bool,
+    pub lan: &LanSession,
 }
 
 struct Painter {
@@ -120,18 +136,18 @@ impl Painter {
 
     fn vertex(
         &self,
-        x: f32,
-        y: f32,
-        u: f32,
-        v: f32,
+        pos: [f32; 2],
+        uv: [f32; 2],
         color: [f32; 4],
         glyph: [u32; 2],
+        layer: f32,
     ) -> HudVertex {
         HudVertex {
-            pos: [x * self.frame.scale, y * self.frame.scale],
-            uv: [u, v],
+            pos: [pos[0] * self.frame.scale, pos[1] * self.frame.scale],
+            uv,
             color,
             glyph,
+            layer,
         }
     }
 
@@ -140,10 +156,10 @@ impl Painter {
         let y = rect.y;
         let r = x + rect.w;
         let b = y + rect.h;
-        let a = self.vertex(x, y, 0.0, 0.0, color, glyph);
-        let c = self.vertex(r, y, 1.0, 0.0, color, glyph);
-        let d = self.vertex(r, b, 1.0, 1.0, color, glyph);
-        let e = self.vertex(x, b, 0.0, 1.0, color, glyph);
+        let a = self.vertex([x, y], [0.0, 0.0], color, glyph, NO_TEXTURE);
+        let c = self.vertex([r, y], [1.0, 0.0], color, glyph, NO_TEXTURE);
+        let d = self.vertex([r, b], [1.0, 1.0], color, glyph, NO_TEXTURE);
+        let e = self.vertex([x, b], [0.0, 1.0], color, glyph, NO_TEXTURE);
         self.frame.vertices.extend_from_slice(&[a, c, d, a, d, e]);
     }
 
@@ -230,39 +246,59 @@ impl Painter {
         self.frame.buttons.push(Button { rect, action });
     }
 
-    fn cube(&mut self, cx: f32, cy: f32, color: [u8; 3], transparent: bool) {
-        // Three flat-shaded faces form a readable block silhouette in each hotbar slot.
-        let [r, g, b] = color.map(|value| f32::from(value) / 255.0);
+    /// Isometric block icon for the hotbar: the top face shows the prototype's top
+    /// texture layer and both side faces its side layer, shaded 1.0 / 0.72 / 0.52 so the
+    /// silhouette stays readable at slot size.
+    fn cube(&mut self, cx: f32, cy: f32, layers: [u32; 3], transparent: bool) {
         let alpha = if transparent { 0.78 } else { 1.0 };
-        self.diamond(
+        let top = layers[0] as f32;
+        let side = layers[2] as f32;
+        // Top face: back, right, front, left corners.
+        self.parallelogram(
             [cx, cy - 11.0],
             [cx + 10.0, cy - 6.0],
             [cx, cy - 1.0],
             [cx - 10.0, cy - 6.0],
-            [r, g, b, alpha],
+            [1.0, 1.0, 1.0, alpha],
+            top,
         );
-        self.diamond(
+        // Left face: top-left, top-right, bottom-right, bottom-left corners.
+        self.parallelogram(
             [cx - 10.0, cy - 6.0],
             [cx, cy - 1.0],
             [cx, cy + 11.0],
             [cx - 10.0, cy + 5.0],
-            [r * 0.72, g * 0.72, b * 0.72, alpha],
+            [0.72, 0.72, 0.72, alpha],
+            side,
         );
-        self.diamond(
+        // Right face.
+        self.parallelogram(
             [cx, cy - 1.0],
             [cx + 10.0, cy - 6.0],
             [cx + 10.0, cy + 5.0],
             [cx, cy + 11.0],
-            [r * 0.52, g * 0.52, b * 0.52, alpha],
+            [0.52, 0.52, 0.52, alpha],
+            side,
         );
     }
 
-    fn diamond(&mut self, a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2], color: [f32; 4]) {
-        for p in [a, b, c, a, c, d] {
-            self.frame
-                .vertices
-                .push(self.vertex(p[0], p[1], 0.5, 0.5, color, SOLID));
-        }
+    /// Maps the unit square (uv 0..1) affinely onto the parallelogram `a b c d`, listed
+    /// clockwise from its top-left corner. With `NO_TEXTURE` it is a flat colour fill.
+    fn parallelogram(
+        &mut self,
+        a: [f32; 2],
+        b: [f32; 2],
+        c: [f32; 2],
+        d: [f32; 2],
+        color: [f32; 4],
+        layer: f32,
+    ) {
+        // Triangles a-b-c and a-c-d; each corner carries its unit-square uv.
+        let p = self.vertex(a, [0.0, 0.0], color, SOLID, layer);
+        let q = self.vertex(b, [1.0, 0.0], color, SOLID, layer);
+        let r = self.vertex(c, [1.0, 1.0], color, SOLID, layer);
+        let s = self.vertex(d, [0.0, 1.0], color, SOLID, layer);
+        self.frame.vertices.extend_from_slice(&[p, q, r, p, r, s]);
     }
 
     fn modal_base(&mut self, heading: &str, subtitle: &str, panel_h: f32) -> (f32, f32, f32) {
@@ -418,7 +454,7 @@ pub fn build_ui(
         painter.cube(
             rect.x + slot / 2.0,
             rect.y + slot / 2.0 + 3.0,
-            proto.color,
+            proto.layers,
             proto.transparent,
         );
         painter.text(
@@ -462,17 +498,25 @@ pub fn build_ui(
     }
 
     if model.screen != UiScreen::Playing {
-        let body_h = match model.screen {
-            UiScreen::Paused => 318.0,
-            UiScreen::Help => 404.0,
-            UiScreen::Mods => 350.0,
-            UiScreen::Playing => 0.0,
+        let body_h = match (&model.screen, &model.lan.state) {
+            (UiScreen::Paused, LanState::None) => 356.0,
+            (UiScreen::Paused, LanState::Hosting { .. }) => 252.0,
+            (UiScreen::Paused, LanState::Joining { .. }) => 380.0,
+            (UiScreen::Help, _) => 404.0,
+            (UiScreen::Mods, _) => 350.0,
+            _ => 0.0,
         };
-        let subtitle = match model.screen {
-            UiScreen::Paused => "PAUSED / WORLD SIMULATION STOPPED",
-            UiScreen::Help => "CONTROLS / PLAY GUIDE",
-            UiScreen::Mods => "DATA-STAGE PROTOTYPES / RESTART TO RELOAD",
-            UiScreen::Playing => "",
+        let subtitle = match (&model.screen, &model.lan.state) {
+            (UiScreen::Paused, LanState::Hosting { .. }) => {
+                "LAN SERVER • OTHER PLAYERS CAN JOIN"
+            }
+            (UiScreen::Paused, LanState::Joining { .. }) => {
+                "BROWSE LAN OR ENTER AN IP ADDRESS"
+            }
+            (UiScreen::Paused, _) => "PAUSED / WORLD SIMULATION STOPPED",
+            (UiScreen::Help, _) => "CONTROLS / PLAY GUIDE",
+            (UiScreen::Mods, _) => "DATA-STAGE PROTOTYPES / RESTART TO RELOAD",
+            _ => "",
         };
         let (x, y, w) = painter.modal_base("CUBICVK", subtitle, body_h);
         let pad = 27.0;
@@ -484,8 +528,8 @@ pub fn build_ui(
             h: 40.0,
         };
 
-        match model.screen {
-            UiScreen::Paused => {
+        match (&model.screen, &model.lan.state) {
+            (UiScreen::Paused, LanState::None) => {
                 painter.text(
                     x + pad,
                     y + 89.0,
@@ -505,18 +549,20 @@ pub fn build_ui(
                     MUTED,
                 );
                 painter.button(button_rect(0, y + 150.0), "RESUME", UiAction::Resume, true);
+                painter.button(button_rect(1, y + 150.0), "HOST", UiAction::Host, false);
+                painter.button(button_rect(0, y + 198.0), "JOIN", UiAction::Join, false);
                 painter.button(
-                    button_rect(1, y + 150.0),
+                    button_rect(1, y + 198.0),
                     "RESET FLAT",
                     UiAction::Reset,
                     false,
                 );
-                painter.button(button_rect(0, y + 198.0), "CONTROLS", UiAction::Help, false);
-                painter.button(button_rect(1, y + 198.0), "MODS", UiAction::Mods, false);
+                painter.button(button_rect(0, y + 246.0), "CONTROLS", UiAction::Help, false);
+                painter.button(button_rect(1, y + 246.0), "MODS", UiAction::Mods, false);
                 painter.button(
                     Rect {
                         x: x + pad,
-                        y: y + 246.0,
+                        y: y + 294.0,
                         w: w - pad * 2.0,
                         h: 40.0,
                     },
@@ -524,9 +570,96 @@ pub fn build_ui(
                     UiAction::Quit,
                     false,
                 );
-                painter.center_text(x + w * 0.5, y + 294.0, "ESC TO RESUME", 1.1, MUTED);
+                painter.center_text(x + w * 0.5, y + 344.0, "ESC TO RESUME", 1.1, MUTED);
             }
-            UiScreen::Help => {
+            (UiScreen::Paused, LanState::Hosting { address, .. }) => {
+                painter.text(
+                    x + pad,
+                    y + 88.0,
+                    &format!("Listening on {}", address),
+                    1.5,
+                    MUTED,
+                );
+                let names = model.lan.player_names();
+                painter.center_text(
+                    x + w * 0.5,
+                    y + 112.0,
+                    &format!(
+                        "Players ({}): {}",
+                        names.len(),
+                        names.join(", ")
+                    ),
+                    1.4,
+                    INK,
+                );
+                painter.button(
+                    button_rect(0, y + 158.0),
+                    "STOP HOSTING",
+                    UiAction::StopHost,
+                    false,
+                );
+                painter.button(button_rect(1, y + 158.0), "RESUME GAME", UiAction::Resume, true);
+            }
+            (UiScreen::Paused, LanState::Joining { servers, selected, manual_ip, error, .. }) => {
+                if let Some(err) = error {
+                    painter.center_text(x + w * 0.5, y + 88.0, err, 1.3, ORANGE);
+                } else {
+                    painter.center_text(x + w * 0.5, y + 88.0, &model.lan.status, 1.3, MUTED);
+                }
+                painter.text(x + pad, y + 112.0, "DISCOVERED SERVERS", 1.2, MUTED);
+                for (index, server) in servers.iter().enumerate().take(6) {
+                    let ly = y + 134.0 + index as f32 * 18.0;
+                    let row = Rect { x: x + pad, y: ly - 2.0, w: w - pad * 2.0, h: 16.0 };
+                    let hovered = painter
+                        .hover
+                        .is_some_and(|(hx, hy)| row.contains(hx, hy));
+                    if hovered {
+                        painter.rect(row.x, row.y, row.w, row.h, [0.19, 0.29, 0.40, 0.98]);
+                    } else if Some(index) == *selected {
+                        painter.rect(row.x, row.y, row.w, row.h, [0.12, 0.18, 0.25, 0.96]);
+                    }
+                    painter.text(
+                        x + pad,
+                        ly,
+                        &format!("{}  @  {}", server.name, server.addr),
+                        1.2,
+                        INK,
+                    );
+                    painter.frame.buttons.push(Button {
+                        rect: row,
+                        action: UiAction::SelectServer(index),
+                    });
+                }
+                if servers.is_empty() {
+                    painter.text(x + pad, y + 134.0, "none found — press SCAN", 1.2, MUTED);
+                }
+                painter.text(x + pad, y + 246.0, "MANUAL IP", 1.2, MUTED);
+                let field = Rect {
+                    x: x + pad,
+                    y: y + 262.0,
+                    w: (w - pad * 2.0).min(260.0),
+                    h: 22.0,
+                };
+                painter.rect(field.x, field.y, field.w, field.h, [0.09, 0.14, 0.20, 0.96]);
+                painter.outline(field, 1.0, [0.19, 0.30, 0.40, 0.93]);
+                painter.text(field.x + 6.0, field.y + 3.0, manual_ip, 1.4, INK);
+                painter.text(
+                    field.x + 6.0 + manual_ip.len() as f32 * 11.2,
+                    field.y + 3.0,
+                    "_",
+                    1.4,
+                    INK,
+                );
+                painter.button(button_rect(0, y + 296.0), "SCAN", UiAction::Scan, false);
+                painter.button(button_rect(1, y + 296.0), "CONNECT", UiAction::Connect, true);
+                painter.button(
+                    Rect { x: x + pad, y: y + 340.0, w: w - pad * 2.0, h: 36.0 },
+                    "BACK",
+                    UiAction::Back,
+                    false,
+                );
+            }
+            (UiScreen::Help, _) => {
                 let rows = [
                     ("MOVE", "W A S D"),
                     ("LOOK", "MOUSE"),
@@ -547,7 +680,7 @@ pub fn build_ui(
                 painter.button(button_rect(0, y + 341.0), "BACK", UiAction::Back, false);
                 painter.button(button_rect(1, y + 341.0), "RESUME", UiAction::Resume, true);
             }
-            UiScreen::Mods => {
+            (UiScreen::Mods, _) => {
                 if model.registry.mods.is_empty() {
                     painter.text(x + pad, y + 94.0, "NO MODS LOADED", 1.6, INK);
                     painter.text(
@@ -593,7 +726,7 @@ pub fn build_ui(
                     MUTED,
                 );
             }
-            UiScreen::Playing => {}
+            (UiScreen::Playing, _) => {}
         }
     }
 
@@ -622,6 +755,7 @@ mod tests {
                 chunk_count: 300,
                 gpu_chunks: 96,
                 show_grid: false,
+                lan: &LanSession::none(),
             },
         )
     }
@@ -661,6 +795,7 @@ mod tests {
                 chunk_count: 400,
                 gpu_chunks: 78,
                 show_grid: false,
+                lan: &LanSession::none(),
             },
         );
         let slots: Vec<_> = frame
@@ -674,5 +809,69 @@ mod tests {
             frame.action_at((last.rect.x + 8.0) * 2.0, (last.rect.y + 8.0) * 2.0),
             Some(UiAction::SelectSlot(8))
         );
+    }
+
+    #[test]
+    fn hotbar_icons_sample_each_blocks_top_and_side_texture_layers() {
+        let registry = BlockRegistry::builtin();
+        let player = Player::new();
+        let frame = build_ui(
+            1280,
+            720,
+            1.0,
+            None,
+            &UiModel {
+                screen: UiScreen::Playing,
+                player: &player,
+                registry: &registry,
+                target: None,
+                fps: 60,
+                chunk_count: 0,
+                gpu_chunks: 0,
+                show_grid: false,
+                lan: &LanSession::none(),
+            },
+        );
+        // Hotbar icons are the only textured HUD quads: three faces of six vertices each,
+        // emitted in slot order (top face, left face, right face).
+        let textured: Vec<HudVertex> = frame
+            .vertices
+            .iter()
+            .filter(|vertex| vertex.layer >= 0.0)
+            .copied()
+            .collect();
+        assert_eq!(textured.len(), 9 * 18);
+        for (slot, id) in registry.hotbar.iter().take(9).enumerate() {
+            let proto = registry.get(*id);
+            let icon = &textured[slot * 18..slot * 18 + 18];
+            assert!(
+                icon[..6].iter().all(|v| v.layer == proto.layers[0] as f32),
+                "slot {slot}: top face must sample layer {}",
+                proto.layers[0]
+            );
+            assert!(
+                icon[6..].iter().all(|v| v.layer == proto.layers[2] as f32),
+                "slot {slot}: side faces must sample layer {}",
+                proto.layers[2]
+            );
+            // Face shading is kept as a tint, and every face spans the whole unit square
+            // so the 16x16 texture is neither cropped nor stretched.
+            assert_eq!(icon[0].color[0], 1.0);
+            assert_eq!(icon[6].color[0], 0.72);
+            assert_eq!(icon[12].color[0], 0.52);
+            const FACE_UVS: [[f32; 2]; 6] = [
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+            ];
+            for face in icon.chunks(6) {
+                for (v, uv) in face.iter().zip(FACE_UVS) {
+                    assert_eq!(v.uv, uv, "slot {slot}: face corner uv");
+                }
+            }
+        }
     }
 }

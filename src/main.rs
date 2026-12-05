@@ -1,4 +1,6 @@
+mod net;
 mod player;
+mod player_model;
 mod prototype;
 mod ui;
 mod vulkan;
@@ -19,13 +21,16 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::net::{LanSession, LanState};
+use crate::net::protocol::{FLAG_MOVING, PlayerInfo};
 use crate::player::{Player, REACH_DISTANCE};
+use crate::player_model::{build_player_mesh, skin_layers, Pose};
 use crate::prototype::BlockRegistry;
 use crate::ui::{build_ui, UiAction, UiFrame, UiModel, UiScreen};
 use crate::vulkan::VulkanRenderer;
 use crate::world::block::BlockId;
 use crate::world::chunk::world_to_chunk;
-use crate::world::mesher::mesh_cubic_chunk;
+use crate::world::mesher::{mesh_cubic_chunk, VoxelVertex};
 use crate::world::raycast::{raycast_voxel, RaycastHit};
 use crate::world::CubicWorld;
 
@@ -50,6 +55,10 @@ struct App {
     hud: Option<UiFrame>,
     show_chunk_grid: bool,
     current_hit: Option<RaycastHit>,
+    /// LAN session: not connected, hosting a listen server, joining, or connected as a client.
+    lan: LanSession,
+    /// Seconds of simulated LAN time, drives the remote walk animation cycle.
+    lan_time: f32,
     last_frame: Instant,
     accum: f32,
     fps_frames: u32,
@@ -85,6 +94,8 @@ impl App {
             hud: None,
             show_chunk_grid: false,
             current_hit: None,
+            lan: LanSession::none(),
+            lan_time: 0.0,
             last_frame: Instant::now(),
             accum: 0.0,
             fps_frames: 0,
@@ -147,6 +158,36 @@ impl App {
                     self.player.selected_slot = slot;
                 }
             }
+            // LAN multiplayer.
+            UiAction::Host => {
+                if !self.lan.is_hosting() {
+                    if let Err(err) = self.lan.start_host(&self.registry) {
+                        self.lan.status = format!("Host failed: {err:#}");
+                    }
+                }
+            }
+            UiAction::Join => {
+                if !matches!(self.lan.state, LanState::Joining { .. }) {
+                    if let Err(err) = self.lan.start_join() {
+                        self.lan.status = format!("Join failed: {err:#}");
+                    }
+                }
+            }
+            UiAction::StopHost => self.lan.stop_host(),
+            UiAction::Scan => {
+                let _ = self.lan.scan();
+            }
+            UiAction::SelectServer(index) => self.lan.select_server(index),
+            UiAction::Connect => match self
+                .lan
+                .connect_selected("PLAYER", &self.registry, &mut self.world)
+            {
+                Ok(()) => {
+                    self.screen = UiScreen::Playing;
+                    self.resume_playing();
+                }
+                Err(err) => self.lan.status = format!("Connect failed: {err:#}"),
+            },
         }
     }
 
@@ -226,6 +267,9 @@ impl App {
         if !touched.is_empty() {
             self.remesh_edit(&touched);
             self.update_raycast();
+            if self.lan.is_hosting() {
+                self.lan.broadcast_local_edit(hit.block, BlockId::Air, true);
+            }
         }
     }
 
@@ -244,6 +288,10 @@ impl App {
         if !touched.is_empty() {
             self.remesh_edit(&touched);
             self.update_raycast();
+            if self.lan.is_hosting() {
+                self.lan
+                    .broadcast_local_edit(target, self.player.selected_block(&self.registry), true);
+            }
         }
     }
 
@@ -266,6 +314,9 @@ impl App {
         self.player = Player::new();
         self.prev_pos = self.player.pos;
         self.flush_dirty_chunks(usize::MAX, Duration::from_secs(2));
+        if self.lan.is_hosting() {
+            self.lan.broadcast_world_reset(false);
+        }
     }
 
     fn update_title(&self) {
@@ -311,8 +362,46 @@ impl App {
             // Remember where this tick started; rendering interpolates from here.
             self.prev_pos = self.player.pos;
             self.world.tick_flashes(FIXED_DT);
-            if self.screen == UiScreen::Playing && self.cursor_locked {
+            let playing_and_locked = self.screen == UiScreen::Playing && self.cursor_locked;
+            // Moving drives the remote walk animation; keys are only tracked while playing.
+            let moving = playing_and_locked
+                && self
+                    .keys
+                    .iter()
+                    .any(|c| {
+                        matches!(
+                            c,
+                            KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD
+                        )
+                    });
+            if playing_and_locked {
                 self.player.step(FIXED_DT, &self.keys, &self.world);
+            }
+            self.lan_time += FIXED_DT;
+            // LAN: the host keeps ticking even while its menu is open.
+            if self.lan.is_hosting() {
+                self.lan.set_host_pose(
+                    self.player.pos,
+                    self.player.yaw,
+                    self.player.pitch,
+                    moving,
+                );
+                let _departed = self.lan.tick_host();
+            } else if self.lan.is_connected() {
+                let local = PlayerInfo {
+                    id: self.lan.your_id(),
+                    pos: self.player.pos,
+                    yaw: self.player.yaw,
+                    pitch: self.player.pitch,
+                    flags: if moving { FLAG_MOVING } else { 0 },
+                };
+                let events = self.lan.tick_client(&mut self.world, &local);
+                if events.disconnected {
+                    self.lan.disconnect();
+                    self.screen = UiScreen::Paused;
+                    self.set_cursor_lock(false);
+                }
+                let _ = events;
             }
             let unloaded = self.world.stream_around(self.player.pos);
             if let Some(renderer) = &mut self.renderer {
@@ -321,6 +410,27 @@ impl App {
                 }
             }
             self.accum -= FIXED_DT;
+        }
+
+        // Remote players are rigs built from VoxelVertex quads, rendered through the voxel
+        // pipeline straight from world space.
+        let block_layers = self.registry.texture_layer_count() as u32;
+        let mut remote_vertices: Vec<VoxelVertex> = Vec::new();
+        let mut remote_ranges: Vec<(u32, u32)> = Vec::new();
+        for info in self.lan.remote_players() {
+            let start = remote_vertices.len() as u32;
+            let skin = skin_layers(block_layers, info.id);
+            let swing = if info.moving() {
+                (self.lan_time * 4.0).sin()
+            } else {
+                0.0
+            };
+            let pose = Pose { yaw: info.yaw, pitch: info.pitch, swing };
+            build_player_mesh(info.pos, &pose, &skin, &mut remote_vertices);
+            remote_ranges.push((start, remote_vertices.len() as u32 - start));
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            let _ = renderer.update_remote_players(&remote_vertices, &remote_ranges);
         }
 
         self.flush_dirty_chunks(64, MESH_BUDGET_PER_FRAME);
@@ -356,6 +466,7 @@ impl App {
                         .as_ref()
                         .map_or(0, VulkanRenderer::active_gpu_chunks),
                     show_grid: self.show_chunk_grid,
+                    lan: &self.lan,
                 },
             );
             if let Some(renderer) = &mut self.renderer {
@@ -388,7 +499,13 @@ impl App {
             KeyCode::Escape => {
                 match self.screen {
                     UiScreen::Playing => self.pause(),
-                    UiScreen::Paused => self.resume_playing(),
+                    UiScreen::Paused => {
+                        if matches!(self.lan.state, LanState::Joining { .. }) {
+                            self.lan.disconnect();
+                        } else {
+                            self.resume_playing();
+                        }
+                    }
                     UiScreen::Help | UiScreen::Mods => self.screen = UiScreen::Paused,
                 }
                 return;
@@ -412,6 +529,82 @@ impl App {
                 return;
             }
             _ => {}
+        }
+        // Manual-IP text entry while browsing for a server: there is no platform text
+        // input yet, so key events build the address one character at a time.
+        if matches!(self.lan.state, LanState::Joining { .. }) {
+            let mut consumed = false;
+            match code {
+                KeyCode::Backspace => {
+                    self.lan.type_ip_char('\u{8}');
+                    consumed = true;
+                }
+                KeyCode::Return | KeyCode::NumpadEnter => {
+                    let addr = match self.lan.manual_addr() {
+                        Ok(addr) => addr,
+                        Err(err) => {
+                            self.lan.status = format!("Bad address: {err:#}");
+                            return;
+                        }
+                    };
+                    match self.lan.connect("PLAYER", &self.registry, addr, &mut self.world) {
+                        Ok(()) => {
+                            self.screen = UiScreen::Playing;
+                            self.resume_playing();
+                        }
+                        Err(err) => self.lan.status = format!("Connect failed: {err:#}"),
+                    }
+                    consumed = true;
+                }
+                KeyCode::Period => {
+                    self.lan.type_ip_char('.');
+                    consumed = true;
+                }
+                KeyCode::Digit0 => {
+                    self.lan.type_ip_char('0');
+                    consumed = true;
+                }
+                KeyCode::Digit1 => {
+                    self.lan.type_ip_char('1');
+                    consumed = true;
+                }
+                KeyCode::Digit2 => {
+                    self.lan.type_ip_char('2');
+                    consumed = true;
+                }
+                KeyCode::Digit3 => {
+                    self.lan.type_ip_char('3');
+                    consumed = true;
+                }
+                KeyCode::Digit4 => {
+                    self.lan.type_ip_char('4');
+                    consumed = true;
+                }
+                KeyCode::Digit5 => {
+                    self.lan.type_ip_char('5');
+                    consumed = true;
+                }
+                KeyCode::Digit6 => {
+                    self.lan.type_ip_char('6');
+                    consumed = true;
+                }
+                KeyCode::Digit7 => {
+                    self.lan.type_ip_char('7');
+                    consumed = true;
+                }
+                KeyCode::Digit8 => {
+                    self.lan.type_ip_char('8');
+                    consumed = true;
+                }
+                KeyCode::Digit9 => {
+                    self.lan.type_ip_char('9');
+                    consumed = true;
+                }
+                _ => {}
+            }
+            if consumed {
+                return;
+            }
         }
         if self.screen != UiScreen::Playing {
             return;
