@@ -35,6 +35,12 @@ pub struct Player {
     last_space_age: f32,
 }
 
+impl Default for Player {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Player {
     pub fn new() -> Self {
         Self {
@@ -140,10 +146,24 @@ impl Player {
     pub fn step(&mut self, dt: f32, keys: &HashSet<KeyCode>, world: &CubicWorld) {
         self.last_space_age = (self.last_space_age + dt).min(10.0);
 
-        let fwd = (if keys.contains(&KeyCode::KeyW) { 1.0 } else { 0.0 })
-            - (if keys.contains(&KeyCode::KeyS) { 1.0 } else { 0.0 });
-        let right = (if keys.contains(&KeyCode::KeyD) { 1.0 } else { 0.0 })
-            - (if keys.contains(&KeyCode::KeyA) { 1.0 } else { 0.0 });
+        let fwd = (if keys.contains(&KeyCode::KeyW) {
+            1.0
+        } else {
+            0.0
+        }) - (if keys.contains(&KeyCode::KeyS) {
+            1.0
+        } else {
+            0.0
+        });
+        let right = (if keys.contains(&KeyCode::KeyD) {
+            1.0
+        } else {
+            0.0
+        }) - (if keys.contains(&KeyCode::KeyA) {
+            1.0
+        } else {
+            0.0
+        });
 
         let (sy, cy) = self.yaw.sin_cos();
         let mut wish = Vec3::new(sy * fwd + cy * right, 0.0, -cy * fwd + sy * right);
@@ -156,8 +176,11 @@ impl Player {
 
         if self.flying {
             let speed = if ctrl { FLY_FAST_SPEED } else { FLY_SPEED };
-            let vert = (if keys.contains(&KeyCode::Space) { 1.0 } else { 0.0 })
-                - (if shift { 1.0 } else { 0.0 });
+            let vert = (if keys.contains(&KeyCode::Space) {
+                1.0
+            } else {
+                0.0
+            }) - (if shift { 1.0 } else { 0.0 });
             let blend = (dt * 11.0).min(1.0);
             self.vel.x += (wish.x * speed - self.vel.x) * blend;
             self.vel.z += (wish.z * speed - self.vel.z) * blend;

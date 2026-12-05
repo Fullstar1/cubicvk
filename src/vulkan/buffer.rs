@@ -1,9 +1,14 @@
-//! Explicit Vulkan buffer allocation and staging-to-device upload helpers.
+//! Explicit Vulkan buffer allocation helpers.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use ash::vk;
 
 use crate::vulkan::context::VkContext;
+
+/// `HOST_VISIBLE | HOST_COHERENT`: CPU-writable memory that needs no explicit flushes.
+pub fn host_coherent() -> vk::MemoryPropertyFlags {
+    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+}
 
 pub struct GpuBuffer {
     pub buffer: vk::Buffer,
@@ -11,29 +16,53 @@ pub struct GpuBuffer {
 }
 
 impl GpuBuffer {
+    /// Creates a buffer bound to the first memory type that matches one of `preferences`
+    /// (tried in order). Partially created handles are released on failure.
     pub fn new(
         ctx: &VkContext,
         size: vk::DeviceSize,
         usage: vk::BufferUsageFlags,
-        mem_flags: vk::MemoryPropertyFlags,
+        preferences: &[vk::MemoryPropertyFlags],
     ) -> Result<Self> {
-        let alloc_size = size.max(16);
         let info = vk::BufferCreateInfo::default()
-            .size(alloc_size)
+            .size(size.max(16))
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let buffer = unsafe { ctx.device.create_buffer(&info, None)? };
         let req = unsafe { ctx.device.get_buffer_memory_requirements(buffer) };
-        let mem_type = ctx.find_memory_type(req.memory_type_bits, mem_flags)?;
+
+        let Some(mem_type) = preferences
+            .iter()
+            .find_map(|&flags| ctx.find_memory_type(req.memory_type_bits, flags).ok())
+        else {
+            unsafe { ctx.device.destroy_buffer(buffer, None) };
+            return Err(anyhow!(
+                "No compatible Vulkan memory type for {usage:?} buffer"
+            ));
+        };
+
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(req.size)
             .memory_type_index(mem_type);
-        let memory = unsafe { ctx.device.allocate_memory(&alloc, None)? };
-        unsafe { ctx.device.bind_buffer_memory(buffer, memory, 0)? };
+        let memory = match unsafe { ctx.device.allocate_memory(&alloc, None) } {
+            Ok(memory) => memory,
+            Err(err) => {
+                unsafe { ctx.device.destroy_buffer(buffer, None) };
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = unsafe { ctx.device.bind_buffer_memory(buffer, memory, 0) } {
+            unsafe {
+                ctx.device.destroy_buffer(buffer, None);
+                ctx.device.free_memory(memory, None);
+            }
+            return Err(err.into());
+        }
 
         Ok(Self { buffer, memory })
     }
 
+    /// Copies `data` into a host-visible, host-coherent buffer.
     pub fn write_host(&self, ctx: &VkContext, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
@@ -45,44 +74,31 @@ impl GpuBuffer {
                 data.len() as vk::DeviceSize,
                 vk::MemoryMapFlags::empty(),
             )?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
             ctx.device.unmap_memory(self.memory);
         }
         Ok(())
     }
 
-    /// Uploads raw bytes into fast `DEVICE_LOCAL` VRAM through a transient staging buffer.
-    pub fn new_device_local(
+    /// Creates a buffer in host-visible memory and writes `data` straight into it.
+    /// No staging copy, no queue submission and no `vkQueueWaitIdle`, so streaming chunk
+    /// meshes never stalls the frame. Prefers `DEVICE_LOCAL | HOST_VISIBLE` memory
+    /// (resizable BAR / unified memory) and falls back to plain host-visible memory.
+    pub fn new_mapped_with_data(
         ctx: &VkContext,
         usage: vk::BufferUsageFlags,
         data: &[u8],
     ) -> Result<Self> {
-        let size = data.len() as vk::DeviceSize;
-        let staging = Self::new(
-            ctx,
-            size,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
-        staging.write_host(ctx, data)?;
-
-        let dst = Self::new(
-            ctx,
-            size,
-            usage | vk::BufferUsageFlags::TRANSFER_DST,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )?;
-
-        ctx.immediate_submit(|cmd| {
-            let region = [vk::BufferCopy::default().size(size)];
-            unsafe {
-                ctx.device
-                    .cmd_copy_buffer(cmd, staging.buffer, dst.buffer, &region);
-            }
-        })?;
-
-        staging.destroy(ctx);
-        Ok(dst)
+        let preferences = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL | host_coherent(),
+            host_coherent(),
+        ];
+        let buffer = Self::new(ctx, data.len() as vk::DeviceSize, usage, &preferences)?;
+        if let Err(err) = buffer.write_host(ctx, data) {
+            buffer.destroy(ctx);
+            return Err(err);
+        }
+        Ok(buffer)
     }
 
     pub fn destroy(self, ctx: &VkContext) {

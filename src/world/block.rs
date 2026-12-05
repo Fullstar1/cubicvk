@@ -67,10 +67,18 @@ pub fn glass_edge_mask(
     let dirs = GLASS_EDGE_DIRS[face];
     let glass = |dx: i32, dy: i32, dz: i32| get_block(lx + dx, ly + dy, lz + dz) == BlockId::Glass;
     let mut mask = 0u8;
-    if !glass(dirs[0].0, dirs[0].1, dirs[0].2) { mask |= 0x1; }
-    if !glass(dirs[1].0, dirs[1].1, dirs[1].2) { mask |= 0x2; }
-    if !glass(dirs[2].0, dirs[2].1, dirs[2].2) { mask |= 0x4; }
-    if !glass(dirs[3].0, dirs[3].1, dirs[3].2) { mask |= 0x8; }
+    if !glass(dirs[0].0, dirs[0].1, dirs[0].2) {
+        mask |= 0x1;
+    }
+    if !glass(dirs[1].0, dirs[1].1, dirs[1].2) {
+        mask |= 0x2;
+    }
+    if !glass(dirs[2].0, dirs[2].1, dirs[2].2) {
+        mask |= 0x4;
+    }
+    if !glass(dirs[3].0, dirs[3].1, dirs[3].2) {
+        mask |= 0x8;
+    }
     mask
 }
 

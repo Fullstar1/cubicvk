@@ -179,10 +179,12 @@ where
                             d1[a1] = s1;
                             d2[a2] = s2;
 
-                            let o1 =
-                                usize::from(get(lx + nx + d1[0], ly + ny + d1[1], lz + nz + d1[2]).is_opaque());
-                            let o2 =
-                                usize::from(get(lx + nx + d2[0], ly + ny + d2[1], lz + nz + d2[2]).is_opaque());
+                            let o1 = usize::from(
+                                get(lx + nx + d1[0], ly + ny + d1[1], lz + nz + d1[2]).is_opaque(),
+                            );
+                            let o2 = usize::from(
+                                get(lx + nx + d2[0], ly + ny + d2[1], lz + nz + d2[2]).is_opaque(),
+                            );
                             let oc = if o1 == 1 && o2 == 1 {
                                 1
                             } else {
@@ -260,6 +262,29 @@ mod tests {
         let deep = CubicChunk::new_flat(IVec3::new(0, -3, 0));
         let deep_mesh = mesh_cubic_chunk(&deep, |p| flat_terrain_block(p.y), |_| true);
         assert!(deep_mesh.is_empty());
+    }
+
+    #[test]
+    fn stacked_glass_panes_connect_without_inner_frames() {
+        let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
+        chunk.set(8, 7, 8, BlockId::Glass);
+        chunk.set(8, 8, 8, BlockId::Glass);
+        let mesh = mesh_cubic_chunk(&chunk, |_| BlockId::Air, |_| false);
+
+        // 2 panes x 4 sides + top + bottom = 10 quads; the shared glass face is culled.
+        assert_eq!(mesh.trans_indices.len(), 10 * 6);
+
+        // +X faces: lower pane framed on all edges except its top (mask 0b0111), upper pane
+        // framed on all edges except its bottom (mask 0b1011): one continuous pane.
+        let east_layers: Vec<f32> = mesh
+            .trans_vertices
+            .iter()
+            .filter(|v| v.packed_face as usize == 2)
+            .map(|v| v.layer)
+            .collect();
+        assert!(east_layers.contains(&(glass_variant_layer(0b0111) as f32)));
+        assert!(east_layers.contains(&(glass_variant_layer(0b1011) as f32)));
+        assert!(!east_layers.contains(&(glass_variant_layer(0b1111) as f32)));
     }
 
     #[test]

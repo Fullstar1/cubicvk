@@ -84,71 +84,59 @@ impl CubicWorld {
     }
 
     /// Sets a block at any 3D coordinate `(x, y, z)` with unbounded vertical `cy`.
-    /// Only the single touched 16x16x16 cubic chunk is marked dirty (plus border neighbors
-    /// when the edit falls on local coordinate `0` or `15` so face culling & AO stay seamless).
-    pub fn set_block(&mut self, pos: IVec3, id: BlockId, flash: bool) -> bool {
+    ///
+    /// Returns the chunks whose meshes became dirty, primary chunk first (empty when the
+    /// block already was `id`). Neighbouring cubes are only touched when the edit lies on
+    /// a chunk border (local coordinate `0` or `15`), keeping face culling & AO seamless.
+    pub fn set_block(&mut self, pos: IVec3, id: BlockId, flash: bool) -> Vec<IVec3> {
         let ccoord = world_to_chunk(pos);
         let lx = world_to_local_coord(pos.x);
         let ly = world_to_local_coord(pos.y);
         let lz = world_to_local_coord(pos.z);
 
-        let changed = self.get_or_create(ccoord).set(lx, ly, lz, id);
-        if !changed {
-            return false;
+        if !self.get_or_create(ccoord).set(lx, ly, lz, id) {
+            return Vec::new();
         }
 
-        if let Some(c) = self.chunks.get_mut(&ccoord) {
-            c.dirty = true;
-            if flash {
-                c.remesh_flash = 0.65;
+        let mut touched = Vec::with_capacity(8);
+        self.mark_dirty(ccoord, flash, &mut touched);
+
+        let border = |local: usize| -> &'static [i32] {
+            if local == 0 {
+                &[-1, 0]
+            } else if local == CHUNK_SIZE - 1 {
+                &[0, 1]
+            } else {
+                &[0]
             }
-        }
-        self.dirty.insert(ccoord);
-
-        let dx_list: &[i32] = if lx == 0 {
-            &[-1, 0]
-        } else if lx == CHUNK_SIZE - 1 {
-            &[0, 1]
-        } else {
-            &[0]
         };
-        let dy_list: &[i32] = if ly == 0 {
-            &[-1, 0]
-        } else if ly == CHUNK_SIZE - 1 {
-            &[0, 1]
-        } else {
-            &[0]
-        };
-        let dz_list: &[i32] = if lz == 0 {
-            &[-1, 0]
-        } else if lz == CHUNK_SIZE - 1 {
-            &[0, 1]
-        } else {
-            &[0]
-        };
-
-        for &dx in dx_list {
-            for &dy in dy_list {
-                for &dz in dz_list {
+        for &dx in border(lx) {
+            for &dy in border(ly) {
+                for &dz in border(lz) {
                     if dx == 0 && dy == 0 && dz == 0 {
                         continue;
                     }
                     let ncoord = ccoord + IVec3::new(dx, dy, dz);
                     if dy != 0 && dx == 0 && dz == 0 {
+                        // Ensure the cube above/below exists so its newly exposed face is meshed.
                         self.get_or_create(ncoord);
                     }
-                    if let Some(nc) = self.chunks.get_mut(&ncoord) {
-                        nc.dirty = true;
-                        if flash {
-                            nc.remesh_flash = 0.65;
-                        }
-                        self.dirty.insert(ncoord);
-                    }
+                    self.mark_dirty(ncoord, flash, &mut touched);
                 }
             }
         }
+        touched
+    }
 
-        true
+    fn mark_dirty(&mut self, coord: IVec3, flash: bool, touched: &mut Vec<IVec3>) {
+        if let Some(chunk) = self.chunks.get_mut(&coord) {
+            chunk.dirty = true;
+            if flash {
+                chunk.remesh_flash = 0.65;
+            }
+            self.dirty.insert(coord);
+            touched.push(coord);
+        }
     }
 
     /// Streams 16x16x16 cubic chunks around the camera both horizontally and vertically.
@@ -265,7 +253,11 @@ impl CubicWorld {
                 let edge = x == ox - 1 || x == ox + 7 || z == oz - 1 || z == oz + 6;
                 self.set_block(
                     IVec3::new(x, 5, z),
-                    if edge { BlockId::Brick } else { BlockId::Planks },
+                    if edge {
+                        BlockId::Brick
+                    } else {
+                        BlockId::Planks
+                    },
                     false,
                 );
             }
@@ -315,15 +307,35 @@ mod tests {
         world.dirty.clear();
 
         // Interior block (5, 5, 5) of cube (0, 0, 0)
-        assert!(world.set_block(IVec3::new(5, 5, 5), BlockId::Brick, true));
+        let touched = world.set_block(IVec3::new(5, 5, 5), BlockId::Brick, true);
+        assert_eq!(touched, vec![IVec3::new(0, 0, 0)]);
         assert_eq!(world.dirty.len(), 1);
         assert!(world.dirty.contains(&IVec3::new(0, 0, 0)));
+
+        // Setting the same block again changes nothing.
+        assert!(world
+            .set_block(IVec3::new(5, 5, 5), BlockId::Brick, true)
+            .is_empty());
+    }
+
+    #[test]
+    fn editing_border_block_touches_face_neighbour_primary_first() {
+        let mut world = CubicWorld::new(false);
+        world.dirty.clear();
+
+        // x = 0 is the -X border of cube (0, 0, 0): cube (-1, 0, 0) must be remeshed too.
+        let touched = world.set_block(IVec3::new(0, 5, 5), BlockId::Glass, true);
+        assert_eq!(touched.first(), Some(&IVec3::new(0, 0, 0)));
+        assert!(touched.contains(&IVec3::new(-1, 0, 0)));
+        assert_eq!(touched.len(), 2);
     }
 
     #[test]
     fn building_high_in_sky_allocates_vertical_cubic_chunk_dynamically() {
         let mut world = CubicWorld::new(false);
-        assert!(world.set_block(IVec3::new(2, 512, 2), BlockId::Lamp, false));
+        assert!(!world
+            .set_block(IVec3::new(2, 512, 2), BlockId::Lamp, false)
+            .is_empty());
         assert_eq!(world.get_block(IVec3::new(2, 512, 2)), BlockId::Lamp);
         assert!(world.chunks.contains_key(&IVec3::new(0, 32, 0)));
     }

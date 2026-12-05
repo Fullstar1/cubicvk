@@ -3,12 +3,14 @@ mod vulkan;
 mod world;
 
 use std::collections::HashSet;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use glam::IVec3;
+use glam::{IVec3, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -21,7 +23,10 @@ use crate::world::mesher::mesh_cubic_chunk;
 use crate::world::raycast::{raycast_voxel, RaycastHit};
 use crate::world::CubicWorld;
 
+/// Fixed simulation tick. Rendering runs at the display rate and interpolates between ticks.
 const FIXED_DT: f32 = 1.0 / 60.0;
+/// Per-frame CPU budget for background chunk meshing, so streaming never causes hitches.
+const MESH_BUDGET_PER_FRAME: Duration = Duration::from_micros(3000);
 
 struct App {
     // Declared BEFORE `window` so Vulkan destroys the swapchain & surface while the window is alive.
@@ -29,6 +34,8 @@ struct App {
     window: Option<Window>,
     world: CubicWorld,
     player: Player,
+    /// Player position before the most recent fixed tick (start of the interpolation span).
+    prev_pos: Vec3,
     keys: HashSet<KeyCode>,
     cursor_locked: bool,
     show_chunk_grid: bool,
@@ -42,11 +49,13 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        let player = Player::new();
         Self {
-            window: None,
             renderer: None,
+            window: None,
             world: CubicWorld::new(true),
-            player: Player::new(),
+            prev_pos: player.pos,
+            player,
             keys: HashSet::new(),
             cursor_locked: false,
             show_chunk_grid: false,
@@ -62,6 +71,7 @@ impl App {
     fn set_cursor_lock(&mut self, locked: bool) {
         let Some(window) = &self.window else { return };
         if locked {
+            // Wayland/macOS support Locked; X11/Windows fall back to Confined.
             let ok = window
                 .set_cursor_grab(CursorGrabMode::Locked)
                 .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
@@ -86,61 +96,89 @@ impl App {
         );
     }
 
-    fn flush_dirty_chunks(&mut self, budget: usize) {
-        let Some(renderer) = &mut self.renderer else {
+    /// Meshes one dirty chunk and uploads it to the GPU.
+    fn mesh_and_upload(&mut self, coord: IVec3) {
+        self.world.dirty.remove(&coord);
+        let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        if self.world.dirty.is_empty() {
+        let Some(chunk) = self.world.chunks.get(&coord) else {
+            renderer.remove_chunk_mesh(coord);
+            return;
+        };
+        let world = &self.world;
+        let mesh = mesh_cubic_chunk(
+            chunk,
+            |p| world.get_block(p),
+            |n| world.is_chunk_fully_opaque(n),
+        );
+        if let Some(chunk) = self.world.chunks.get_mut(&coord) {
+            chunk.dirty = false;
+        }
+        if let Err(err) = renderer.upload_chunk_mesh(coord, &mesh) {
+            log::error!("Failed to upload chunk mesh {coord}: {err:#}");
+        }
+    }
+
+    /// Meshes dirty chunks nearest-first until `max_chunks` or the time `budget` runs out.
+    /// At least one chunk is processed per call so streaming always makes progress.
+    fn flush_dirty_chunks(&mut self, max_chunks: usize, budget: Duration) {
+        if self.renderer.is_none() || self.world.dirty.is_empty() {
             return;
         }
-
-        let pc = world_to_chunk(self.player.pos.floor().as_ivec3());
+        let start = Instant::now();
+        let center = world_to_chunk(self.player.pos.floor().as_ivec3());
         let mut coords: Vec<IVec3> = self.world.dirty.iter().copied().collect();
-        if coords.len() > budget {
-            coords.sort_by_key(|c| (*c - pc).length_squared());
-        }
-
-        for coord in coords.into_iter().take(budget) {
-            self.world.dirty.remove(&coord);
-            let Some(chunk) = self.world.chunks.get(&coord) else {
-                continue;
-            };
-            let mesh = mesh_cubic_chunk(
-                chunk,
-                |p| self.world.get_block(p),
-                |n| self.world.is_chunk_fully_opaque(n),
-            );
-            if let Some(c) = self.world.chunks.get_mut(&coord) {
-                c.dirty = false;
+        coords.sort_by_key(|c| (*c - center).length_squared());
+        for (done, coord) in coords.into_iter().enumerate() {
+            if done >= max_chunks || (done > 0 && start.elapsed() >= budget) {
+                break;
             }
-            if let Err(err) = renderer.upload_chunk_mesh(coord, &mesh) {
-                log::error!("Failed to upload chunk mesh {coord}: {err:#}");
+            self.mesh_and_upload(coord);
+        }
+    }
+
+    /// Remeshes the edited chunk and its face neighbours right away so the change is visible
+    /// on the very next frame. Diagonal neighbours (AO-only changes) follow in the background.
+    fn remesh_edit(&mut self, touched: &[IVec3]) {
+        let Some(&primary) = touched.first() else {
+            return;
+        };
+        for &coord in touched {
+            let d = (coord - primary).abs();
+            if d.x + d.y + d.z <= 1 && self.world.dirty.contains(&coord) {
+                self.mesh_and_upload(coord);
             }
         }
     }
 
     fn break_block(&mut self) {
         self.update_raycast();
-        if let Some(hit) = self.current_hit {
-            if self.world.set_block(hit.block, BlockId::Air, true) {
-                self.flush_dirty_chunks(1);
-                self.update_raycast();
-            }
+        let Some(hit) = self.current_hit else {
+            return;
+        };
+        let touched = self.world.set_block(hit.block, BlockId::Air, true);
+        if !touched.is_empty() {
+            self.remesh_edit(&touched);
+            self.update_raycast();
         }
     }
 
     fn place_block(&mut self) {
         self.update_raycast();
-        if let Some(hit) = self.current_hit {
-            let target = hit.block + hit.normal;
-            if self.player.overlaps_block(target) {
-                return;
-            }
-            let block = self.player.selected_block();
-            if self.world.set_block(target, block, true) {
-                self.flush_dirty_chunks(1);
-                self.update_raycast();
-            }
+        let Some(hit) = self.current_hit else {
+            return;
+        };
+        let target = hit.block + hit.normal;
+        if self.player.overlaps_block(target) {
+            return;
+        }
+        let touched = self
+            .world
+            .set_block(target, self.player.selected_block(), true);
+        if !touched.is_empty() {
+            self.remesh_edit(&touched);
+            self.update_raycast();
         }
     }
 
@@ -153,6 +191,18 @@ impl App {
         }
     }
 
+    fn reset_world(&mut self) {
+        let removed = self.world.reset(false);
+        if let Some(renderer) = &mut self.renderer {
+            for coord in removed {
+                renderer.remove_chunk_mesh(coord);
+            }
+        }
+        self.player = Player::new();
+        self.prev_pos = self.player.pos;
+        self.flush_dirty_chunks(usize::MAX, Duration::from_secs(2));
+    }
+
     fn update_title(&self) {
         let Some(window) = &self.window else { return };
         let gpu_chunks = self
@@ -162,7 +212,6 @@ impl App {
             .unwrap_or(0);
         let c = world_to_chunk(self.player.pos.floor().as_ivec3());
         let mode = if self.player.flying { "FLY" } else { "WALK" };
-        let block = self.player.selected_block().name();
         let grid = if self.show_chunk_grid { " | GRID" } else { "" };
         let lock_hint = if self.cursor_locked {
             ""
@@ -178,7 +227,7 @@ impl App {
             gpu_chunks,
             self.world.chunks.len(),
             self.player.selected_slot + 1,
-            block,
+            self.player.selected_block().name(),
             mode,
             grid,
             lock_hint,
@@ -190,12 +239,10 @@ impl App {
         let dt = (now - self.last_frame).as_secs_f32().min(0.05);
         self.last_frame = now;
 
-        // Capture positions before the fixed-step loop so the camera can be
-        // interpolated smoothly on high-refresh displays (120/144/165 Hz).
-        let interp_start = self.player.pos;
         self.accum += dt;
-
         while self.accum >= FIXED_DT {
+            // Remember where this tick started; rendering interpolates from here.
+            self.prev_pos = self.player.pos;
             self.world.tick_flashes(FIXED_DT);
             if self.cursor_locked {
                 self.player.step(FIXED_DT, &self.keys, &self.world);
@@ -209,20 +256,21 @@ impl App {
             self.accum -= FIXED_DT;
         }
 
-        self.flush_dirty_chunks(2);
+        self.flush_dirty_chunks(64, MESH_BUDGET_PER_FRAME);
         self.update_raycast();
 
-        // Interpolated render clone: fixes judder when physics ticks at 60 Hz
-        // but the display refreshes faster.
-        let mut render_player = self.player.clone();
+        // Draw the camera between the last two ticks: smooth motion on 120/144/240 Hz
+        // displays while the simulation stays at a fixed 60 Hz. Mouse look is not
+        // interpolated; it is applied as soon as the input arrives.
         let alpha = (self.accum / FIXED_DT).clamp(0.0, 1.0);
-        render_player.pos = interp_start.lerp(self.player.pos, alpha);
+        let mut view = self.player.clone();
+        view.pos = self.prev_pos.lerp(self.player.pos, alpha);
 
         if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
             if let Err(err) = renderer.render(
                 window,
                 &self.world,
-                &render_player,
+                &view,
                 self.current_hit,
                 self.show_chunk_grid,
             ) {
@@ -237,6 +285,31 @@ impl App {
             self.fps_frames = 0;
             self.fps_timer = 0.0;
             self.update_title();
+        }
+    }
+
+    fn on_key_pressed(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Escape => self.set_cursor_lock(!self.cursor_locked),
+            KeyCode::KeyG => self.show_chunk_grid = !self.show_chunk_grid,
+            KeyCode::KeyF => {
+                self.player.flying = !self.player.flying;
+                self.player.vel.y = 0.0;
+            }
+            KeyCode::KeyE => self.place_block(),
+            KeyCode::KeyQ => self.pick_block(),
+            KeyCode::KeyR => self.reset_world(),
+            KeyCode::Space => self.player.on_space_pressed(),
+            KeyCode::Digit1 => self.player.selected_slot = 0,
+            KeyCode::Digit2 => self.player.selected_slot = 1,
+            KeyCode::Digit3 => self.player.selected_slot = 2,
+            KeyCode::Digit4 => self.player.selected_slot = 3,
+            KeyCode::Digit5 => self.player.selected_slot = 4,
+            KeyCode::Digit6 => self.player.selected_slot = 5,
+            KeyCode::Digit7 => self.player.selected_slot = 6,
+            KeyCode::Digit8 => self.player.selected_slot = 7,
+            KeyCode::Digit9 => self.player.selected_slot = 8,
+            _ => {}
         }
     }
 }
@@ -256,8 +329,10 @@ impl ApplicationHandler for App {
 
         self.window = Some(window);
         self.renderer = Some(renderer);
-        self.flush_dirty_chunks(200);
+        // Mesh the whole initial world up front (a few ms in release builds).
+        self.flush_dirty_chunks(usize::MAX, Duration::from_secs(2));
         self.set_cursor_lock(true);
+        self.last_frame = Instant::now();
         self.update_title();
     }
 
@@ -265,12 +340,16 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) => {
-                if let Some(r) = &mut self.renderer {
-                    r.mark_resized();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.mark_resized();
                 }
             }
             WindowEvent::Focused(false) => self.set_cursor_lock(false),
-            WindowEvent::MouseInput { state, button, .. } if state == ElementState::Pressed => {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } => {
                 if !self.cursor_locked {
                     self.set_cursor_lock(true);
                     return;
@@ -297,44 +376,15 @@ impl ApplicationHandler for App {
                     return;
                 };
                 match event.state {
-                    ElementState::Pressed if !event.repeat => {
-                        match code {
-                            KeyCode::Escape => self.set_cursor_lock(!self.cursor_locked),
-                            KeyCode::KeyG => self.show_chunk_grid = !self.show_chunk_grid,
-                            KeyCode::KeyF => {
-                                self.player.flying = !self.player.flying;
-                                self.player.vel.y = 0.0;
-                            }
-                            KeyCode::KeyE => self.place_block(),
-                            KeyCode::KeyQ => self.pick_block(),
-                            KeyCode::KeyR => {
-                                let removed = self.world.reset(false);
-                                if let Some(r) = &mut self.renderer {
-                                    for c in removed {
-                                        r.remove_chunk_mesh(c);
-                                    }
-                                }
-                                self.player = Player::new();
-                                self.flush_dirty_chunks(200);
-                            }
-                            KeyCode::Space => self.player.on_space_pressed(),
-                            KeyCode::Digit1 => self.player.selected_slot = 0,
-                            KeyCode::Digit2 => self.player.selected_slot = 1,
-                            KeyCode::Digit3 => self.player.selected_slot = 2,
-                            KeyCode::Digit4 => self.player.selected_slot = 3,
-                            KeyCode::Digit5 => self.player.selected_slot = 4,
-                            KeyCode::Digit6 => self.player.selected_slot = 5,
-                            KeyCode::Digit7 => self.player.selected_slot = 6,
-                            KeyCode::Digit8 => self.player.selected_slot = 7,
-                            KeyCode::Digit9 => self.player.selected_slot = 8,
-                            _ => {}
+                    ElementState::Pressed => {
+                        if !event.repeat {
+                            self.on_key_pressed(code);
                         }
                         self.keys.insert(code);
                     }
                     ElementState::Released => {
                         self.keys.remove(&code);
                     }
-                    _ => {}
                 }
             }
             WindowEvent::RedrawRequested => self.tick_and_render(),

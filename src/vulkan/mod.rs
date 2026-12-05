@@ -13,37 +13,45 @@ use glam::{IVec3, Vec3};
 use winit::window::Window;
 
 use crate::player::{Frustum, Player};
-use crate::vulkan::buffer::GpuBuffer;
+use crate::vulkan::buffer::{host_coherent, GpuBuffer};
 use crate::vulkan::context::VkContext;
 use crate::vulkan::pipeline::{LineVertex, Pipelines, VoxelPushConstants};
-use crate::vulkan::swapchain::SwapchainBundle;
+use crate::vulkan::swapchain::{create_render_pass, SurfaceFormats, SwapchainBundle};
 use crate::vulkan::texture::TextureArray;
 use crate::world::chunk::{world_to_chunk, CHUNK_SIZE_I32};
-use crate::world::mesher::ChunkMeshData;
+use crate::world::mesher::{ChunkMeshData, VoxelVertex};
 use crate::world::raycast::RaycastHit;
 use crate::world::CubicWorld;
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const INITIAL_LINE_CAPACITY: usize = 8192;
 
+/// Vertex buffer, index buffer, index count.
+type MeshBuffers = (GpuBuffer, GpuBuffer, u32);
+
 struct ChunkGpuMesh {
-    opaque: Option<(GpuBuffer, GpuBuffer, u32)>,
-    trans: Option<(GpuBuffer, GpuBuffer, u32)>,
+    opaque: Option<MeshBuffers>,
+    trans: Option<MeshBuffers>,
 }
 
 struct FrameSync {
     cmd: vk::CommandBuffer,
     image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
     in_flight: vk::Fence,
     line_buf: GpuBuffer,
     line_cap: usize,
+    /// Buffers the GPU may still read until this slot's fence signals.
     deferred_free: Vec<GpuBuffer>,
 }
 
 pub struct VulkanRenderer {
     ctx: VkContext,
+    formats: SurfaceFormats,
+    render_pass: vk::RenderPass,
     swapchain: Option<SwapchainBundle>,
+    /// One per swapchain image (not per frame in flight): a present operation may still be
+    /// waiting on it until that same image is acquired again.
+    render_finished: Vec<vk::Semaphore>,
     textures: Option<TextureArray>,
     desc_layout: vk::DescriptorSetLayout,
     desc_pool: vk::DescriptorPool,
@@ -56,11 +64,57 @@ pub struct VulkanRenderer {
     sun_dir: Vec3,
 }
 
+fn create_semaphores(ctx: &VkContext, count: usize) -> Result<Vec<vk::Semaphore>> {
+    let info = vk::SemaphoreCreateInfo::default();
+    let mut semaphores = Vec::with_capacity(count);
+    for _ in 0..count {
+        semaphores.push(unsafe { ctx.device.create_semaphore(&info, None)? });
+    }
+    Ok(semaphores)
+}
+
+fn upload_pair(
+    ctx: &VkContext,
+    vertices: &[VoxelVertex],
+    indices: &[u32],
+) -> Result<Option<MeshBuffers>> {
+    if indices.is_empty() {
+        return Ok(None);
+    }
+    let vb = GpuBuffer::new_mapped_with_data(
+        ctx,
+        vk::BufferUsageFlags::VERTEX_BUFFER,
+        bytemuck::cast_slice(vertices),
+    )?;
+    match GpuBuffer::new_mapped_with_data(
+        ctx,
+        vk::BufferUsageFlags::INDEX_BUFFER,
+        bytemuck::cast_slice(indices),
+    ) {
+        Ok(ib) => Ok(Some((vb, ib, indices.len() as u32))),
+        Err(err) => {
+            vb.destroy(ctx);
+            Err(err)
+        }
+    }
+}
+
 impl VulkanRenderer {
     pub fn new(window: &Window) -> Result<Self> {
         let ctx = VkContext::new(window)?;
+        let formats = SurfaceFormats::choose(&ctx)?;
+        let render_pass = create_render_pass(&ctx, &formats)?;
+
+        // A minimized window has no drawable surface yet; render() retries until it does.
         let size = window.inner_size();
-        let swapchain = SwapchainBundle::create(&ctx, size.width.max(1), size.height.max(1), None)?;
+        let swapchain =
+            SwapchainBundle::create(&ctx, size.width, size.height, render_pass, &formats).ok();
+        let needs_resize = swapchain.is_none();
+        let render_finished = match &swapchain {
+            Some(sc) => create_semaphores(&ctx, sc.image_views.len())?,
+            None => Vec::new(),
+        };
+
         let textures = TextureArray::create_procedural(&ctx)?;
 
         let bindings = [vk::DescriptorSetLayoutBinding::default()
@@ -107,7 +161,7 @@ impl VulkanRenderer {
             .image_info(&img_info)];
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
 
-        let pipelines = Pipelines::create(&ctx, swapchain.render_pass, desc_layout)?;
+        let pipelines = Pipelines::create(&ctx, render_pass, desc_layout)?;
 
         let cmd_alloc = vk::CommandBufferAllocateInfo::default()
             .command_pool(ctx.command_pool)
@@ -117,14 +171,7 @@ impl VulkanRenderer {
 
         let mut frames = Vec::with_capacity(FRAMES_IN_FLIGHT);
         for cmd in cmds {
-            let image_available = unsafe {
-                ctx.device
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
-            };
-            let render_finished = unsafe {
-                ctx.device
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?
-            };
+            let image_available = create_semaphores(&ctx, 1)?[0];
             let in_flight = unsafe {
                 ctx.device.create_fence(
                     &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
@@ -135,12 +182,11 @@ impl VulkanRenderer {
                 &ctx,
                 (INITIAL_LINE_CAPACITY * size_of::<LineVertex>()) as vk::DeviceSize,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                &[host_coherent()],
             )?;
             frames.push(FrameSync {
                 cmd,
                 image_available,
-                render_finished,
                 in_flight,
                 line_buf,
                 line_cap: INITIAL_LINE_CAPACITY,
@@ -150,7 +196,10 @@ impl VulkanRenderer {
 
         Ok(Self {
             ctx,
-            swapchain: Some(swapchain),
+            formats,
+            render_pass,
+            swapchain,
+            render_finished,
             textures: Some(textures),
             desc_layout,
             desc_pool,
@@ -159,7 +208,7 @@ impl VulkanRenderer {
             frames,
             frame_idx: 0,
             chunk_meshes: HashMap::new(),
-            needs_resize: false,
+            needs_resize,
             sun_dir: Vec3::new(0.56, 0.72, 0.41).normalize(),
         })
     }
@@ -173,72 +222,75 @@ impl VulkanRenderer {
     }
 
     pub fn remove_chunk_mesh(&mut self, coord: IVec3) {
-        if let Some(old) = self.chunk_meshes.remove(&coord) {
-            let slot = &mut self.frames[self.frame_idx].deferred_free;
-            if let Some((vb, ib, _)) = old.opaque {
-                slot.push(vb);
-                slot.push(ib);
-            }
-            if let Some((vb, ib, _)) = old.trans {
-                slot.push(vb);
-                slot.push(ib);
-            }
+        let Some(old) = self.chunk_meshes.remove(&coord) else {
+            return;
+        };
+        // The most recent submission may still be reading these buffers. Park them on that
+        // submission's slot: its fence signals only once that submission (and every earlier
+        // one on this queue) has completed.
+        let slot = (self.frame_idx + FRAMES_IN_FLIGHT - 1) % FRAMES_IN_FLIGHT;
+        let parked = &mut self.frames[slot].deferred_free;
+        for (vb, ib, _) in [old.opaque, old.trans].into_iter().flatten() {
+            parked.push(vb);
+            parked.push(ib);
         }
     }
 
     pub fn upload_chunk_mesh(&mut self, coord: IVec3, data: &ChunkMeshData) -> Result<()> {
         self.remove_chunk_mesh(coord);
         if data.is_empty() {
+            // Empty sky cubes and sealed stone cubes own no GPU memory at all.
             return Ok(());
         }
-
-        let opaque = if !data.opaque_indices.is_empty() {
-            let vb = GpuBuffer::new_device_local(
-                &self.ctx,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-                bytemuck::cast_slice(&data.opaque_vertices),
-            )?;
-            let ib = GpuBuffer::new_device_local(
-                &self.ctx,
-                vk::BufferUsageFlags::INDEX_BUFFER,
-                bytemuck::cast_slice(&data.opaque_indices),
-            )?;
-            Some((vb, ib, data.opaque_indices.len() as u32))
-        } else {
-            None
+        let opaque = upload_pair(&self.ctx, &data.opaque_vertices, &data.opaque_indices)?;
+        let trans = match upload_pair(&self.ctx, &data.trans_vertices, &data.trans_indices) {
+            Ok(trans) => trans,
+            Err(err) => {
+                if let Some((vb, ib, _)) = opaque {
+                    vb.destroy(&self.ctx);
+                    ib.destroy(&self.ctx);
+                }
+                return Err(err);
+            }
         };
-
-        let trans = if !data.trans_indices.is_empty() {
-            let vb = GpuBuffer::new_device_local(
-                &self.ctx,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-                bytemuck::cast_slice(&data.trans_vertices),
-            )?;
-            let ib = GpuBuffer::new_device_local(
-                &self.ctx,
-                vk::BufferUsageFlags::INDEX_BUFFER,
-                bytemuck::cast_slice(&data.trans_indices),
-            )?;
-            Some((vb, ib, data.trans_indices.len() as u32))
-        } else {
-            None
-        };
-
-        self.chunk_meshes.insert(coord, ChunkGpuMesh { opaque, trans });
+        self.chunk_meshes
+            .insert(coord, ChunkGpuMesh { opaque, trans });
         Ok(())
     }
 
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<()> {
-        if width == 0 || height == 0 {
+        unsafe { self.ctx.device.device_wait_idle()? };
+        if let Some(old) = self.swapchain.take() {
+            old.destroy(&self.ctx);
+        }
+        let sc =
+            SwapchainBundle::create(&self.ctx, width, height, self.render_pass, &self.formats)?;
+        if sc.image_views.len() != self.render_finished.len() {
+            for sem in self.render_finished.drain(..) {
+                unsafe { self.ctx.device.destroy_semaphore(sem, None) };
+            }
+            self.render_finished = create_semaphores(&self.ctx, sc.image_views.len())?;
+        }
+        self.swapchain = Some(sc);
+        self.needs_resize = false;
+        Ok(())
+    }
+
+    fn ensure_line_capacity(&mut self, frame: usize, needed: usize) -> Result<()> {
+        if needed <= self.frames[frame].line_cap {
             return Ok(());
         }
-        unsafe { self.ctx.device.device_wait_idle()? };
-        let rp = self.swapchain.as_ref().expect("swapchain active").render_pass;
-        if let Some(mut old) = self.swapchain.take() {
-            old.destroy_swapchain_only(&self.ctx);
-        }
-        self.swapchain = Some(SwapchainBundle::create(&self.ctx, width, height, Some(rp))?);
-        self.needs_resize = false;
+        let capacity = needed.next_power_of_two().max(INITIAL_LINE_CAPACITY);
+        let buffer = GpuBuffer::new(
+            &self.ctx,
+            (capacity * size_of::<LineVertex>()) as vk::DeviceSize,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            &[host_coherent()],
+        )?;
+        // Safe to destroy immediately: this slot's fence was waited on in render().
+        let old = std::mem::replace(&mut self.frames[frame].line_buf, buffer);
+        old.destroy(&self.ctx);
+        self.frames[frame].line_cap = capacity;
         Ok(())
     }
 
@@ -250,93 +302,106 @@ impl VulkanRenderer {
         hit: Option<RaycastHit>,
         show_chunk_grid: bool,
     ) -> Result<()> {
-        let win_size = window.inner_size();
-        if win_size.width == 0 || win_size.height == 0 {
-            return Ok(());
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return Ok(()); // minimized
         }
-        if self.needs_resize {
-            self.recreate_swapchain(win_size.width, win_size.height)?;
+        if self.needs_resize || self.swapchain.is_none() {
+            if let Err(err) = self.recreate_swapchain(size.width, size.height) {
+                log::debug!("Swapchain not ready yet: {err:#}");
+                return Ok(());
+            }
         }
 
-        let fence = self.frames[self.frame_idx].in_flight;
+        let frame = self.frame_idx;
+        let fence = self.frames[frame].in_flight;
         unsafe {
-            self.ctx
-                .device
-                .wait_for_fences(&[fence], true, u64::MAX)?;
+            self.ctx.device.wait_for_fences(&[fence], true, u64::MAX)?;
         }
 
-        // Safely release old per-chunk buffers after this frame's fence completes
-        let to_free: Vec<GpuBuffer> = self.frames[self.frame_idx].deferred_free.drain(..).collect();
-        for buf in to_free {
+        // Nothing parked on this slot is referenced by pending GPU work any more.
+        for buf in std::mem::take(&mut self.frames[frame].deferred_free) {
             buf.destroy(&self.ctx);
         }
 
-        let sc_handle = self.swapchain.as_ref().expect("swapchain").swapchain;
-        let image_available = self.frames[self.frame_idx].image_available;
-        let acquire = unsafe {
-            self.ctx
-                .swapchain_loader
-                .acquire_next_image(sc_handle, u64::MAX, image_available, vk::Fence::null())
+        let Some((swapchain, extent)) = self.swapchain.as_ref().map(|sc| (sc.swapchain, sc.extent))
+        else {
+            return Ok(());
         };
-
-        let image_index = match acquire {
-            Ok((idx, suboptimal)) => {
+        let image_available = self.frames[frame].image_available;
+        let acquired = unsafe {
+            self.ctx.swapchain_loader.acquire_next_image(
+                swapchain,
+                u64::MAX,
+                image_available,
+                vk::Fence::null(),
+            )
+        };
+        let image_index = match acquired {
+            Ok((index, suboptimal)) => {
                 if suboptimal {
                     self.needs_resize = true;
                 }
-                idx
+                index
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.recreate_swapchain(win_size.width, win_size.height)?;
+                self.needs_resize = true;
                 return Ok(());
             }
-            Err(e) => return Err(e.into()),
+            Err(err) => return Err(err.into()),
         };
 
-        unsafe { self.ctx.device.reset_fences(&[fence])? };
-
-        let extent = self.swapchain.as_ref().expect("swapchain").extent;
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
-        let vp = player.view_proj_vulkan(aspect);
-        let frustum = Frustum::from_view_proj(vp);
+        let view_proj = player.view_proj_vulkan(aspect);
+        let frustum = Frustum::from_view_proj(view_proj);
         let eye = player.eye_pos();
 
-        // Build dynamic 3D wireframe overlay lines (block selection, chunk grid, crosshair)
         let lines = build_overlay_lines(world, &self.chunk_meshes, player, hit, show_chunk_grid);
-        if lines.len() > self.frames[self.frame_idx].line_cap {
-            let new_cap = (lines.len() * 2).max(INITIAL_LINE_CAPACITY);
-            let new_buf = GpuBuffer::new(
-                &self.ctx,
-                (new_cap * size_of::<LineVertex>()) as vk::DeviceSize,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?;
-            let old_buf = std::mem::replace(&mut self.frames[self.frame_idx].line_buf, new_buf);
-            old_buf.destroy(&self.ctx);
-            self.frames[self.frame_idx].line_cap = new_cap;
-        }
+        self.ensure_line_capacity(frame, lines.len())?;
         if !lines.is_empty() {
-            self.frames[self.frame_idx]
+            self.frames[frame]
                 .line_buf
                 .write_host(&self.ctx, bytemuck::cast_slice(&lines))?;
         }
 
-        let sc = self.swapchain.as_ref().expect("swapchain");
-        let pipes = self.pipelines.as_ref().expect("pipelines");
-        let cmd = self.frames[self.frame_idx].cmd;
-        let line_buffer = self.frames[self.frame_idx].line_buf.buffer;
+        // 3D frustum-culled cubic chunks, nearest first (front-to-back helps early-Z).
+        let mut visible: Vec<(IVec3, f32)> = self
+            .chunk_meshes
+            .keys()
+            .filter_map(|&coord| {
+                let min = (coord * CHUNK_SIZE_I32).as_vec3();
+                let max = min + Vec3::splat(CHUNK_SIZE_I32 as f32);
+                frustum
+                    .intersects_aabb(min, max)
+                    .then(|| (coord, (min + Vec3::splat(8.0)).distance_squared(eye)))
+            })
+            .collect();
+        visible.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+        let cmd = self.frames[frame].cmd;
+        let line_buffer = self.frames[frame].line_buf.buffer;
+        let render_finished = self.render_finished[image_index as usize];
+        let framebuffer = self
+            .swapchain
+            .as_ref()
+            .map(|sc| sc.framebuffers[image_index as usize])
+            .expect("swapchain checked above");
+        let pipes = self
+            .pipelines
+            .as_ref()
+            .expect("pipelines are created in new()");
+        let device = &self.ctx.device;
+        let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
 
         unsafe {
-            self.ctx
-                .device
-                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
-            self.ctx.device.begin_command_buffer(
+            device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            device.begin_command_buffer(
                 cmd,
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
-            // Bright alpine daylight clear color matching horizon atmospheric fog
+            // Bright alpine daylight clear color matching the horizon fog.
             let clears = [
                 vk::ClearValue {
                     color: vk::ClearColorValue {
@@ -350,49 +415,33 @@ impl VulkanRenderer {
                     },
                 },
             ];
-            let rp_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(sc.render_pass)
-                .framebuffer(sc.framebuffers[image_index as usize])
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent,
-                })
-                .clear_values(&clears);
-            self.ctx
-                .device
-                .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
-
-            let viewports = [vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: extent.width as f32,
-                height: extent.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            }];
-            let scissors = [vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
+            let full_rect = vk::Rect2D {
+                offset: vk::Offset2D::default(),
                 extent,
-            }];
-            self.ctx.device.cmd_set_viewport(cmd, 0, &viewports);
-            self.ctx.device.cmd_set_scissor(cmd, 0, &scissors);
+            };
+            let rp_begin = vk::RenderPassBeginInfo::default()
+                .render_pass(self.render_pass)
+                .framebuffer(framebuffer)
+                .render_area(full_rect)
+                .clear_values(&clears);
+            device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+            device.cmd_set_viewport(
+                cmd,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: extent.width as f32,
+                    height: extent.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            device.cmd_set_scissor(cmd, 0, &[full_rect]);
 
-            // Collect 3D frustum-culled visible cubic chunks
-            let mut visible: Vec<(IVec3, f32)> = Vec::with_capacity(self.chunk_meshes.len());
-            for &coord in self.chunk_meshes.keys() {
-                let min = (coord * CHUNK_SIZE_I32).as_vec3();
-                let max = min + Vec3::splat(CHUNK_SIZE_I32 as f32);
-                if frustum.intersects_aabb(min, max) {
-                    let center = min + Vec3::splat(8.0);
-                    visible.push((coord, center.distance_squared(eye)));
-                }
-            }
-
-            // Pass 1: Opaque voxels
-            self.ctx
-                .device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.voxel_opaque);
-            self.ctx.device.cmd_bind_descriptor_sets(
+            // Pass 1: opaque voxels.
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.voxel_opaque);
+            device.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::GRAPHICS,
                 pipes.voxel_layout,
@@ -401,101 +450,78 @@ impl VulkanRenderer {
                 &[],
             );
             let mut pc = VoxelPushConstants {
-                view_proj: vp.to_cols_array_2d(),
+                view_proj: view_proj.to_cols_array_2d(),
                 cam_pos_fog_start: [eye.x, eye.y, eye.z, 54.0],
                 sun_dir_fog_end: [self.sun_dir.x, self.sun_dir.y, self.sun_dir.z, 86.0],
                 params: [0.9, 0.0, 0.0, 0.0],
             };
-            self.ctx.device.cmd_push_constants(
-                cmd,
-                pipes.voxel_layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(&pc),
-            );
-            for &(coord, _) in &visible {
-                if let Some((vb, ib, count)) = &self.chunk_meshes[&coord].opaque {
-                    self.ctx
-                        .device
-                        .cmd_bind_vertex_buffers(cmd, 0, &[vb.buffer], &[0]);
-                    self.ctx
-                        .device
-                        .cmd_bind_index_buffer(cmd, ib.buffer, 0, vk::IndexType::UINT32);
-                    self.ctx.device.cmd_draw_indexed(cmd, *count, 1, 0, 0, 0);
+            device.cmd_push_constants(cmd, pipes.voxel_layout, stages, 0, bytemuck::bytes_of(&pc));
+            for (coord, _) in &visible {
+                if let Some((vb, ib, count)) = &self.chunk_meshes[coord].opaque {
+                    device.cmd_bind_vertex_buffers(cmd, 0, &[vb.buffer], &[0]);
+                    device.cmd_bind_index_buffer(cmd, ib.buffer, 0, vk::IndexType::UINT32);
+                    device.cmd_draw_indexed(cmd, *count, 1, 0, 0, 0);
                 }
             }
 
-            // Pass 2: Transparent glass voxels (sorted back-to-front by cube distance)
-            visible.sort_by(|a, b| b.1.total_cmp(&a.1));
-            self.ctx
-                .device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.voxel_trans);
+            // Pass 2: glass, back-to-front.
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.voxel_trans);
             pc.params[0] = 0.02;
-            self.ctx.device.cmd_push_constants(
-                cmd,
-                pipes.voxel_layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(&pc),
-            );
-            for &(coord, _) in &visible {
-                if let Some((vb, ib, count)) = &self.chunk_meshes[&coord].trans {
-                    self.ctx
-                        .device
-                        .cmd_bind_vertex_buffers(cmd, 0, &[vb.buffer], &[0]);
-                    self.ctx
-                        .device
-                        .cmd_bind_index_buffer(cmd, ib.buffer, 0, vk::IndexType::UINT32);
-                    self.ctx.device.cmd_draw_indexed(cmd, *count, 1, 0, 0, 0);
+            device.cmd_push_constants(cmd, pipes.voxel_layout, stages, 0, bytemuck::bytes_of(&pc));
+            for (coord, _) in visible.iter().rev() {
+                if let Some((vb, ib, count)) = &self.chunk_meshes[coord].trans {
+                    device.cmd_bind_vertex_buffers(cmd, 0, &[vb.buffer], &[0]);
+                    device.cmd_bind_index_buffer(cmd, ib.buffer, 0, vk::IndexType::UINT32);
+                    device.cmd_draw_indexed(cmd, *count, 1, 0, 0, 0);
                 }
             }
 
-            // Pass 3: Wireframe selection box, cubic chunk grid & minimal crosshair
+            // Pass 3: selection box, 16³ chunk grid and crosshair.
             if !lines.is_empty() {
-                self.ctx
-                    .device
-                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.line);
-                let mat = vp.to_cols_array_2d();
-                self.ctx.device.cmd_push_constants(
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.line);
+                let matrix = view_proj.to_cols_array_2d();
+                device.cmd_push_constants(
                     cmd,
                     pipes.line_layout,
                     vk::ShaderStageFlags::VERTEX,
                     0,
-                    bytemuck::bytes_of(&mat),
+                    bytemuck::bytes_of(&matrix),
                 );
-                self.ctx
-                    .device
-                    .cmd_bind_vertex_buffers(cmd, 0, &[line_buffer], &[0]);
-                self.ctx
-                    .device
-                    .cmd_draw(cmd, lines.len() as u32, 1, 0, 0);
+                device.cmd_bind_vertex_buffers(cmd, 0, &[line_buffer], &[0]);
+                device.cmd_draw(cmd, lines.len() as u32, 1, 0, 0);
             }
 
-            self.ctx.device.cmd_end_render_pass(cmd);
-            self.ctx.device.end_command_buffer(cmd)?;
+            device.cmd_end_render_pass(cmd);
+            device.end_command_buffer(cmd)?;
 
-            let wait_sems = [image_available];
+            // Reset the fence only right before the submit that will signal it again, so an
+            // early error return can never leave it unsignaled (which would deadlock).
+            device.reset_fences(&[fence])?;
+            let wait_semaphores = [image_available];
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let sig_sems = [self.frames[self.frame_idx].render_finished];
+            let signal_semaphores = [render_finished];
             let cmds = [cmd];
             let submit = [vk::SubmitInfo::default()
-                .wait_semaphores(&wait_sems)
+                .wait_semaphores(&wait_semaphores)
                 .wait_dst_stage_mask(&wait_stages)
                 .command_buffers(&cmds)
-                .signal_semaphores(&sig_sems)];
-            self.ctx.device.queue_submit(self.ctx.queue, &submit, fence)?;
+                .signal_semaphores(&signal_semaphores)];
+            device.queue_submit(self.ctx.queue, &submit, fence)?;
 
-            let swapchains = [sc.swapchain];
+            let swapchains = [swapchain];
             let indices = [image_index];
             let present = vk::PresentInfoKHR::default()
-                .wait_semaphores(&sig_sems)
+                .wait_semaphores(&signal_semaphores)
                 .swapchains(&swapchains)
                 .image_indices(&indices);
-            match self.ctx.swapchain_loader.queue_present(self.ctx.queue, &present) {
-                Ok(suboptimal) if suboptimal => self.needs_resize = true,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_resize = true,
-                Err(e) => return Err(e.into()),
-                Ok(_) => {}
+            match self
+                .ctx
+                .swapchain_loader
+                .queue_present(self.ctx.queue, &present)
+            {
+                Ok(false) => {}
+                Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_resize = true,
+                Err(err) => return Err(err.into()),
             }
         }
 
@@ -510,31 +536,33 @@ impl Drop for VulkanRenderer {
             let _ = self.ctx.device.device_wait_idle();
         }
         for (_, mesh) in self.chunk_meshes.drain() {
-            if let Some((vb, ib, _)) = mesh.opaque {
-                vb.destroy(&self.ctx);
-                ib.destroy(&self.ctx);
-            }
-            if let Some((vb, ib, _)) = mesh.trans {
+            for (vb, ib, _) in [mesh.opaque, mesh.trans].into_iter().flatten() {
                 vb.destroy(&self.ctx);
                 ib.destroy(&self.ctx);
             }
         }
-        for f in self.frames.drain(..) {
-            for b in f.deferred_free {
-                b.destroy(&self.ctx);
+        for frame in self.frames.drain(..) {
+            for buf in frame.deferred_free {
+                buf.destroy(&self.ctx);
             }
-            f.line_buf.destroy(&self.ctx);
+            frame.line_buf.destroy(&self.ctx);
             unsafe {
-                self.ctx.device.destroy_semaphore(f.image_available, None);
-                self.ctx.device.destroy_semaphore(f.render_finished, None);
-                self.ctx.device.destroy_fence(f.in_flight, None);
+                self.ctx
+                    .device
+                    .destroy_semaphore(frame.image_available, None);
+                self.ctx.device.destroy_fence(frame.in_flight, None);
             }
+        }
+        for sem in self.render_finished.drain(..) {
+            unsafe { self.ctx.device.destroy_semaphore(sem, None) };
         }
         if let Some(pipes) = self.pipelines.take() {
             pipes.destroy(&self.ctx);
         }
         unsafe {
-            self.ctx.device.destroy_descriptor_pool(self.desc_pool, None);
+            self.ctx
+                .device
+                .destroy_descriptor_pool(self.desc_pool, None);
             self.ctx
                 .device
                 .destroy_descriptor_set_layout(self.desc_layout, None);
@@ -543,15 +571,24 @@ impl Drop for VulkanRenderer {
             tex.destroy(&self.ctx);
         }
         if let Some(sc) = self.swapchain.take() {
-            sc.destroy_all(&self.ctx);
+            sc.destroy(&self.ctx);
+        }
+        unsafe {
+            self.ctx.device.destroy_render_pass(self.render_pass, None);
         }
     }
 }
 
 fn push_box(out: &mut Vec<LineVertex>, min: Vec3, max: Vec3, color: [f32; 4]) {
     let mut seg = |a: Vec3, b: Vec3| {
-        out.push(LineVertex { pos: a.to_array(), color });
-        out.push(LineVertex { pos: b.to_array(), color });
+        out.push(LineVertex {
+            pos: a.to_array(),
+            color,
+        });
+        out.push(LineVertex {
+            pos: b.to_array(),
+            color,
+        });
     };
     let (x0, y0, z0) = (min.x, min.y, min.z);
     let (x1, y1, z1) = (max.x, max.y, max.z);
@@ -580,7 +617,7 @@ fn build_overlay_lines(
 ) -> Vec<LineVertex> {
     let mut lines = Vec::with_capacity(256);
 
-    // Targeted block wireframe + orange placement preview outline
+    // Targeted block wireframe + orange placement preview outline.
     if let Some(h) = hit {
         let b = h.block.as_vec3();
         push_box(
@@ -598,7 +635,7 @@ fn build_overlay_lines(
         );
     }
 
-    // Toggleable [G] 16x16x16 cubic chunk wireframe grid with orange remesh flashes
+    // [G] 16x16x16 cubic chunk wireframe grid with orange remesh flashes.
     if show_grid {
         let pc = world_to_chunk(player.eye_pos().floor().as_ivec3());
         for (&coord, chunk) in &world.chunks {
@@ -626,22 +663,36 @@ fn build_overlay_lines(
                 } else {
                     [0.16, 0.80, 0.54, 0.42]
                 };
-                push_box(&mut lines, min + Vec3::splat(0.015), max - Vec3::splat(0.015), col);
+                push_box(
+                    &mut lines,
+                    min + Vec3::splat(0.015),
+                    max - Vec3::splat(0.015),
+                    col,
+                );
             }
         }
     }
 
-    // Minimal crisp center crosshair projected right in front of the near plane
+    // Minimal crosshair just beyond the near plane.
     let fwd = player.look_dir();
     let right = fwd.cross(Vec3::Y).normalize_or_zero();
     let up = right.cross(fwd).normalize_or_zero();
     let center = player.eye_pos() + fwd * 0.16;
     let arm = 0.0042;
-    let col = [1.0, 1.0, 1.0, 0.92];
-    lines.push(LineVertex { pos: (center - right * arm).to_array(), color: col });
-    lines.push(LineVertex { pos: (center + right * arm).to_array(), color: col });
-    lines.push(LineVertex { pos: (center - up * arm).to_array(), color: col });
-    lines.push(LineVertex { pos: (center + up * arm).to_array(), color: col });
+    let color = [1.0, 1.0, 1.0, 0.92];
+    for (a, b) in [
+        (center - right * arm, center + right * arm),
+        (center - up * arm, center + up * arm),
+    ] {
+        lines.push(LineVertex {
+            pos: a.to_array(),
+            color,
+        });
+        lines.push(LineVertex {
+            pos: b.to_array(),
+            color,
+        });
+    }
 
     lines
 }

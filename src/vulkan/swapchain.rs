@@ -1,19 +1,66 @@
-//! Vulkan swapchain, depth attachment, render pass, and framebuffer lifecycle.
+//! Vulkan swapchain, depth attachment, render pass and framebuffer lifecycle.
+//!
+//! The render pass is created once and outlives every swapchain recreation, so a failed
+//! recreate (e.g. while the window is minimized) can simply be retried next frame.
 
 use anyhow::{anyhow, Result};
 use ash::vk;
 
 use crate::vulkan::context::VkContext;
 
+/// Color and depth formats chosen once at startup.
+pub struct SurfaceFormats {
+    pub color: vk::SurfaceFormatKHR,
+    pub depth: vk::Format,
+}
+
+impl SurfaceFormats {
+    pub fn choose(ctx: &VkContext) -> Result<Self> {
+        let formats = unsafe {
+            ctx.surface_loader
+                .get_physical_device_surface_formats(ctx.physical_device, ctx.surface)?
+        };
+        let color = formats
+            .iter()
+            .copied()
+            .find(|f| {
+                matches!(
+                    f.format,
+                    vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM
+                ) && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+            })
+            .or_else(|| formats.first().copied())
+            .ok_or_else(|| anyhow!("Vulkan surface reports no formats"))?;
+
+        let depth = [
+            vk::Format::D32_SFLOAT,
+            vk::Format::D32_SFLOAT_S8_UINT,
+            vk::Format::D24_UNORM_S8_UINT,
+        ]
+        .into_iter()
+        .find(|&fmt| {
+            let props = unsafe {
+                ctx.instance
+                    .get_physical_device_format_properties(ctx.physical_device, fmt)
+            };
+            props
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+        })
+        .ok_or_else(|| anyhow!("No supported Vulkan depth buffer format found"))?;
+
+        Ok(Self { color, depth })
+    }
+}
+
 pub struct SwapchainBundle {
     pub swapchain: vk::SwapchainKHR,
     pub extent: vk::Extent2D,
     pub image_views: Vec<vk::ImageView>,
-    pub depth_image: vk::Image,
-    pub depth_memory: vk::DeviceMemory,
-    pub depth_view: vk::ImageView,
-    pub render_pass: vk::RenderPass,
     pub framebuffers: Vec<vk::Framebuffer>,
+    depth_image: vk::Image,
+    depth_memory: vk::DeviceMemory,
+    depth_view: vk::ImageView,
 }
 
 impl SwapchainBundle {
@@ -21,34 +68,16 @@ impl SwapchainBundle {
         ctx: &VkContext,
         width: u32,
         height: u32,
-        existing_render_pass: Option<vk::RenderPass>,
+        render_pass: vk::RenderPass,
+        formats: &SurfaceFormats,
     ) -> Result<Self> {
         let caps = unsafe {
             ctx.surface_loader
                 .get_physical_device_surface_capabilities(ctx.physical_device, ctx.surface)?
         };
-        let formats = unsafe {
-            ctx.surface_loader
-                .get_physical_device_surface_formats(ctx.physical_device, ctx.surface)?
-        };
         let present_modes = unsafe {
             ctx.surface_loader
                 .get_physical_device_surface_present_modes(ctx.physical_device, ctx.surface)?
-        };
-
-        let surface_fmt = formats
-            .iter()
-            .copied()
-            .find(|f| {
-                matches!(f.format, vk::Format::B8G8R8A8_UNORM | vk::Format::R8G8B8A8_UNORM)
-                    && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-            })
-            .unwrap_or(formats[0]);
-
-        let present_mode = if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
-            vk::PresentModeKHR::MAILBOX
-        } else {
-            vk::PresentModeKHR::FIFO
         };
 
         let extent = if caps.current_extent.width != u32::MAX {
@@ -59,6 +88,28 @@ impl SwapchainBundle {
                 height: height.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
             }
         };
+        if extent.width == 0 || extent.height == 0 {
+            return Err(anyhow!(
+                "Window surface has a zero-sized extent (minimized?)"
+            ));
+        }
+
+        // MAILBOX = low-latency vsync without tearing; FIFO is always available.
+        let present_mode = if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+            vk::PresentModeKHR::MAILBOX
+        } else {
+            vk::PresentModeKHR::FIFO
+        };
+
+        let composite_alpha = [
+            vk::CompositeAlphaFlagsKHR::OPAQUE,
+            vk::CompositeAlphaFlagsKHR::INHERIT,
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        ]
+        .into_iter()
+        .find(|&mode| caps.supported_composite_alpha.contains(mode))
+        .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE);
 
         let mut image_count = caps.min_image_count + 1;
         if caps.max_image_count > 0 && image_count > caps.max_image_count {
@@ -68,14 +119,14 @@ impl SwapchainBundle {
         let sc_info = vk::SwapchainCreateInfoKHR::default()
             .surface(ctx.surface)
             .min_image_count(image_count)
-            .image_color_space(surface_fmt.color_space)
-            .image_format(surface_fmt.format)
+            .image_color_space(formats.color.color_space)
+            .image_format(formats.color.format)
             .image_extent(extent)
             .image_array_layers(1)
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
-            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .composite_alpha(composite_alpha)
             .present_mode(present_mode)
             .clipped(true);
 
@@ -87,7 +138,7 @@ impl SwapchainBundle {
             let info = vk::ImageViewCreateInfo::default()
                 .image(img)
                 .view_type(vk::ImageViewType::TYPE_2D)
-                .format(surface_fmt.format)
+                .format(formats.color.format)
                 .subresource_range(
                     vk::ImageSubresourceRange::default()
                         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -97,14 +148,8 @@ impl SwapchainBundle {
             image_views.push(unsafe { ctx.device.create_image_view(&info, None)? });
         }
 
-        let depth_format = pick_depth_format(ctx)?;
         let (depth_image, depth_memory, depth_view) =
-            create_depth_resources(ctx, extent, depth_format)?;
-
-        let render_pass = match existing_render_pass {
-            Some(rp) => rp,
-            None => create_render_pass(ctx, surface_fmt.format, depth_format)?,
-        };
+            create_depth_resources(ctx, extent, formats.depth)?;
 
         let mut framebuffers = Vec::with_capacity(image_views.len());
         for &view in &image_views {
@@ -122,56 +167,28 @@ impl SwapchainBundle {
             swapchain,
             extent,
             image_views,
+            framebuffers,
             depth_image,
             depth_memory,
             depth_view,
-            render_pass,
-            framebuffers,
         })
     }
 
-    pub fn destroy_swapchain_only(&mut self, ctx: &VkContext) {
+    /// Destroys the swapchain and its per-image resources. Caller must ensure the GPU is idle.
+    pub fn destroy(self, ctx: &VkContext) {
         unsafe {
-            for fb in self.framebuffers.drain(..) {
+            for fb in self.framebuffers {
                 ctx.device.destroy_framebuffer(fb, None);
             }
             ctx.device.destroy_image_view(self.depth_view, None);
             ctx.device.destroy_image(self.depth_image, None);
             ctx.device.free_memory(self.depth_memory, None);
-            for view in self.image_views.drain(..) {
+            for view in self.image_views {
                 ctx.device.destroy_image_view(view, None);
             }
             ctx.swapchain_loader.destroy_swapchain(self.swapchain, None);
         }
     }
-
-    pub fn destroy_all(mut self, ctx: &VkContext) {
-        self.destroy_swapchain_only(ctx);
-        unsafe {
-            ctx.device.destroy_render_pass(self.render_pass, None);
-        }
-    }
-}
-
-fn pick_depth_format(ctx: &VkContext) -> Result<vk::Format> {
-    let candidates = [
-        vk::Format::D32_SFLOAT,
-        vk::Format::D32_SFLOAT_S8_UINT,
-        vk::Format::D24_UNORM_S8_UINT,
-    ];
-    for fmt in candidates {
-        let props = unsafe {
-            ctx.instance
-                .get_physical_device_format_properties(ctx.physical_device, fmt)
-        };
-        if props
-            .optimal_tiling_features
-            .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
-        {
-            return Ok(fmt);
-        }
-    }
-    Err(anyhow!("No supported Vulkan depth buffer format found"))
 }
 
 fn create_depth_resources(
@@ -204,13 +221,22 @@ fn create_depth_resources(
     let memory = unsafe { ctx.device.allocate_memory(&alloc, None)? };
     unsafe { ctx.device.bind_image_memory(image, memory, 0)? };
 
+    // Combined depth/stencil formats must expose both aspects when used as an attachment.
+    let mut aspect = vk::ImageAspectFlags::DEPTH;
+    if matches!(
+        format,
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT
+    ) {
+        aspect |= vk::ImageAspectFlags::STENCIL;
+    }
+
     let view_info = vk::ImageViewCreateInfo::default()
         .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
         .format(format)
         .subresource_range(
             vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::DEPTH)
+                .aspect_mask(aspect)
                 .level_count(1)
                 .layer_count(1),
         );
@@ -218,14 +244,10 @@ fn create_depth_resources(
     Ok((image, memory, view))
 }
 
-fn create_render_pass(
-    ctx: &VkContext,
-    color_fmt: vk::Format,
-    depth_fmt: vk::Format,
-) -> Result<vk::RenderPass> {
+pub fn create_render_pass(ctx: &VkContext, formats: &SurfaceFormats) -> Result<vk::RenderPass> {
     let attachments = [
         vk::AttachmentDescription::default()
-            .format(color_fmt)
+            .format(formats.color.format)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -234,7 +256,7 @@ fn create_render_pass(
             .initial_layout(vk::ImageLayout::UNDEFINED)
             .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
         vk::AttachmentDescription::default()
-            .format(depth_fmt)
+            .format(formats.depth)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -256,13 +278,16 @@ fn create_render_pass(
         .color_attachments(&color_refs)
         .depth_stencil_attachment(&depth_ref)];
 
+    // The single depth image is shared by all frames in flight, so the depth clear of this
+    // frame must wait for the previous frame's depth writes (write-after-write hazard).
     let deps = [vk::SubpassDependency::default()
         .src_subpass(vk::SUBPASS_EXTERNAL)
         .dst_subpass(0)
         .src_stage_mask(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
         )
+        .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
         .dst_stage_mask(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                 | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,

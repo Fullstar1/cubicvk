@@ -4,7 +4,7 @@
 use anyhow::Result;
 use ash::vk;
 
-use crate::vulkan::buffer::GpuBuffer;
+use crate::vulkan::buffer::{host_coherent, GpuBuffer};
 use crate::vulkan::context::VkContext;
 use crate::world::block::{GLASS_VARIANT_BASE, GLASS_VARIANT_COUNT, TEX_LAYER_COUNT};
 
@@ -24,7 +24,7 @@ impl TextureArray {
             ctx,
             pixels.len() as vk::DeviceSize,
             vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            &[host_coherent()],
         )?;
         staging.write_host(ctx, &pixels)?;
 
@@ -175,6 +175,7 @@ fn hash2(x: u32, y: u32, seed: u32) -> f32 {
     (n ^ (n >> 16)) as f32 / u32::MAX as f32
 }
 
+#[allow(clippy::too_many_arguments)]
 fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, r: f32, g: f32, b: f32, a: f32) {
     let i = ((layer * 256 + y * 16 + x) * 4) as usize;
     buf[i] = r.clamp(0.0, 255.0) as u8;
@@ -242,18 +243,14 @@ fn generate_pixels() -> Vec<u8> {
                     255.0,
                 );
             } else {
+                // Read the dirt pixel BEFORE calling `put`: `put` takes `&mut buf`, so the
+                // reads cannot happen inside its argument list (error E0502).
                 let di = ((2 * 256 + y * 16 + x) * 4) as usize;
                 let sh = if y == cut { 0.74 } else { 1.0 };
-                put(
-                    &mut buf,
-                    1,
-                    x,
-                    y,
-                    buf[di] as f32 * sh,
-                    buf[di + 1] as f32 * sh,
-                    buf[di + 2] as f32 * sh,
-                    255.0,
-                );
+                let dr = f32::from(buf[di]) * sh;
+                let dg = f32::from(buf[di + 1]) * sh;
+                let db = f32::from(buf[di + 2]) * sh;
+                put(&mut buf, 1, x, y, dr, dg, db, 255.0);
             }
         }
     }
@@ -298,18 +295,49 @@ fn generate_pixels() -> Vec<u8> {
                 _ => 0.0,
             } + (col - 0.5) * 18.0;
             let g = ridge + (grain - 0.5) * 16.0;
-            put(&mut buf, 5, x, y, 104.0 + g, 77.0 + g * 0.78, 49.0 + g * 0.55, 255.0);
+            put(
+                &mut buf,
+                5,
+                x,
+                y,
+                104.0 + g,
+                77.0 + g * 0.78,
+                49.0 + g * 0.55,
+                255.0,
+            );
 
             let dx = x as f32 - 7.5;
             let dy = y as f32 - 7.5;
             let n = hash2(x, y, 97);
             if dx.abs().max(dy.abs()) > 6.4 {
                 let v = (n - 0.5) * 16.0;
-                put(&mut buf, 6, x, y, 96.0 + v, 70.0 + v * 0.75, 45.0 + v * 0.55, 255.0);
+                put(
+                    &mut buf,
+                    6,
+                    x,
+                    y,
+                    96.0 + v,
+                    70.0 + v * 0.75,
+                    45.0 + v * 0.55,
+                    255.0,
+                );
             } else {
-                let ring = if (dx.hypot(dy) * 2.55).sin() > 0.15 { 10.0 } else { -11.0 };
+                let ring = if (dx.hypot(dy) * 2.55).sin() > 0.15 {
+                    10.0
+                } else {
+                    -11.0
+                };
                 let v = ring + (n - 0.5) * 10.0;
-                put(&mut buf, 6, x, y, 178.0 + v, 141.0 + v * 0.82, 92.0 + v * 0.62, 255.0);
+                put(
+                    &mut buf,
+                    6,
+                    x,
+                    y,
+                    178.0 + v,
+                    141.0 + v * 0.82,
+                    92.0 + v * 0.62,
+                    255.0,
+                );
             }
         }
     }
@@ -326,7 +354,16 @@ fn generate_pixels() -> Vec<u8> {
                 put(&mut buf, 7, x, y, 126.0, 92.0, 54.0, 255.0);
             } else {
                 let v = (if ly == 0 { 11.0 } else { 0.0 }) + tint + (n - 0.5) * 10.0;
-                put(&mut buf, 7, x, y, 189.0 + v, 145.0 + v * 0.8, 89.0 + v * 0.56, 255.0);
+                put(
+                    &mut buf,
+                    7,
+                    x,
+                    y,
+                    189.0 + v,
+                    145.0 + v * 0.8,
+                    89.0 + v * 0.56,
+                    255.0,
+                );
             }
         }
     }
@@ -345,7 +382,16 @@ fn generate_pixels() -> Vec<u8> {
             } else {
                 let bid = hash2(sx >> 3, row, 137);
                 let t = (bid - 0.5) * 24.0 + (n - 0.5) * 12.0 + if ly == 0 { 12.0 } else { 0.0 };
-                put(&mut buf, 8, x, y, 166.0 + t, 77.0 + t * 0.48, 56.0 + t * 0.36, 255.0);
+                put(
+                    &mut buf,
+                    8,
+                    x,
+                    y,
+                    166.0 + t,
+                    77.0 + t * 0.48,
+                    56.0 + t * 0.36,
+                    255.0,
+                );
             }
         }
     }
@@ -355,7 +401,10 @@ fn generate_pixels() -> Vec<u8> {
         for x in 0..16 {
             let border = x == 0 || x == 15 || y == 0 || y == 15;
             let rim = x == 1 || x == 14 || y == 1 || y == 14;
-            let glint = matches!((x, y), (3, 4) | (4, 3) | (3, 5) | (5, 3) | (11, 12) | (12, 11));
+            let glint = matches!(
+                (x, y),
+                (3, 4) | (4, 3) | (3, 5) | (5, 3) | (11, 12) | (12, 11)
+            );
             if border {
                 put(&mut buf, 9, x, y, 152.0, 206.0, 224.0, 255.0);
             } else if rim {

@@ -65,8 +65,10 @@ impl Pipelines {
             )?
         };
 
-        let voxel_opaque = build_voxel_pipeline(ctx, render_pass, voxel_layout, v_vert, v_frag, false)?;
-        let voxel_trans = build_voxel_pipeline(ctx, render_pass, voxel_layout, v_vert, v_frag, true)?;
+        let voxel_opaque =
+            build_voxel_pipeline(ctx, render_pass, voxel_layout, v_vert, v_frag, false)?;
+        let voxel_trans =
+            build_voxel_pipeline(ctx, render_pass, voxel_layout, v_vert, v_frag, true)?;
 
         let l_push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX)

@@ -48,4 +48,14 @@ You do **not** need Rust or Vulkan installed locally:
    - `cubicvk-macos-arm64.tar.gz` (`cubicvk`)
 5. Tag a commit (e.g. `git tag v0.1.0 && git push --tags`) to automatically publish a **GitHub Release** with all 3 binaries attached!
 
-> **Runtime requirement**: Any GPU driver supporting Vulkan 1.2+ (Windows: `vulkan-1.dll`, Linux: `libvulkan.so.1`, macOS: MoltenVK via Homebrew `brew install molten-vk`).
+> **Runtime requirement**: any GPU driver with Vulkan **1.0+** (Windows: `vulkan-1.dll`, Linux: `libvulkan1`, macOS: MoltenVK — the macOS archive ships `libMoltenVK.dylib` next to the binary, or `brew install molten-vk vulkan-loader`).
+
+## Shaders: compiler optional
+
+`build.rs` compiles `shaders/*.vert|frag` to SPIR-V 1.0 with the first tool it finds: `glslc`, `glslangValidator` or `glslang` (in `$VULKAN_SDK/bin`, then `PATH`). If none is installed, it embeds the committed **prebuilt SPIR-V** from `shaders/prebuilt/*.spv.hex` (byte-identical to glslang output) and prints a warning, so `cargo build` works on any machine and CI never depends on a compiler download. If a shader changes without a compiler available, the build warns that the fallback is stale. After editing shaders, refresh it with:
+
+```sh
+CUBICVK_UPDATE_PREBUILT_SPIRV=1 cargo build
+```
+
+`Cargo.lock` is committed, so CI builds the exact crate versions that were verified with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo build --release`.
