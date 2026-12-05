@@ -1,10 +1,12 @@
 name: Diagnose CI
 
-# On-demand diagnosis tool: runs the same checks as build.yml (fmt, clippy,
-# tests, release build) without fail-fast, then posts one sticky comment on the
-# branch's pull request with the full output. `fix-*` modes apply rustfmt or
-# `clippy --fix` and push the result back to the branch.
+# Diagnosis companion to build.yml: runs the same checks (fmt, clippy, tests,
+# release build) without fail-fast, then posts one sticky comment on the branch's
+# pull request with the full output. Runs on every PR push; `workflow_dispatch`
+# with a `fix-*` mode (default branch only) applies rustfmt or `clippy --fix`
+# and pushes the result back to the branch.
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       mode:
@@ -52,7 +54,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Apply automatic fixes
-        if: inputs.mode != 'diagnose'
+        if: github.event_name == 'workflow_dispatch' && inputs.mode != 'diagnose'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -88,7 +90,7 @@ jobs:
 
           {
             echo "<!-- cubicvk-diag -->"
-            echo "## CI diagnosis (mode: \`${{ inputs.mode }}\`)"
+            echo "## CI diagnosis (mode: \`${{ inputs.mode || 'diagnose' }}\`)"
             echo ""
             echo "| check | result |"
             echo "| --- | --- |"
@@ -152,7 +154,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')
+          PR="${{ github.event.pull_request.number }}"
+          if [ -z "$PR" ]; then
+            PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')
+          fi
           if [ -z "$PR" ]; then
             echo "::notice::No open PR for $GITHUB_REF_NAME; report is in the job summary."
             exit 0
