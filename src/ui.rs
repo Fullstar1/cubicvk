@@ -109,7 +109,7 @@ pub struct UiModel<'a> {
     pub chunk_count: usize,
     pub gpu_chunks: usize,
     pub show_grid: bool,
-    pub lan: &LanSession,
+    pub lan: &'a LanSession,
 }
 
 struct Painter {

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{bail, ensure, Result};
 use glam::{IVec3, Vec3};
@@ -230,6 +230,8 @@ impl LanHost {
                     .filter_map(|(other, other_peer)| {
                         if *other != id {
                             other_peer.name.as_ref().map(|name| (*other, name.clone()))
+                        } else {
+                            None
                         }
                     })
                     .collect();
@@ -300,7 +302,10 @@ impl LanHost {
     }
 
     fn drop_peer(&mut self, id: u8) {
-        let announced = self.peers.remove(&id).and_then(|peer| peer.name.is_some());
+        let announced = self
+            .peers
+            .remove(&id)
+            .map_or(false, |peer| peer.name.is_some());
         if announced {
             let frame = Message::PlayerLeave { id }.encode();
             for peer in self.peers.values_mut() {

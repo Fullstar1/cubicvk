@@ -119,7 +119,7 @@ impl LanSession {
     pub fn start_host(&mut self, registry: &Arc<BlockRegistry>) -> Result<SocketAddr> {
         let host = LanHost::bind("0.0.0.0:7777", Arc::clone(registry))?;
         let address = host.local_addr();
-        let mut beacon = Discovery::bind(crate::net::protocol::DISCOVERY_PORT)?;
+        let beacon = Discovery::bind(crate::net::protocol::DISCOVERY_PORT)?;
         let _ = beacon.beacon(address, "PLAYER");
         self.state = LanState::Hosting {
             beacon_due: Instant::now(),
@@ -384,4 +384,3 @@ impl Default for LanSession {
 
 // Re-exported for `main.rs` and `ui.rs`.
 pub use client::ClientEvents;
-pub use protocol::PlayerInfo;

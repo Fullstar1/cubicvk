@@ -70,9 +70,9 @@ impl Part {
         let (sin_y, cos_y) = self.rot_y.sin_cos();
         let mut out = [[0.0; 3]; 4];
         for (corner, unit) in out.iter_mut().zip(face.corners) {
-            let x = self.min[0] + f32::from(unit[0]) * self.size[0] - self.pivot[0];
-            let y = self.min[1] + f32::from(unit[1]) * self.size[1] - self.pivot[1];
-            let z = self.min[2] + f32::from(unit[2]) * self.size[2] - self.pivot[2];
+            let x = self.min[0] + unit[0] as f32 * self.size[0] - self.pivot[0];
+            let y = self.min[1] + unit[1] as f32 * self.size[1] - self.pivot[1];
+            let z = self.min[2] + unit[2] as f32 * self.size[2] - self.pivot[2];
             let swung_y = y * cos_x - z * sin_x;
             let swung_z = y * sin_x + z * cos_x;
             let turned_x = x * cos_y + swung_z * sin_y;

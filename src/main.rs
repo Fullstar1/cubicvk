@@ -543,7 +543,7 @@ impl App {
                     self.lan.type_ip_char('\u{8}');
                     consumed = true;
                 }
-                KeyCode::Return | KeyCode::NumpadEnter => {
+                KeyCode::Enter | KeyCode::NumpadEnter => {
                     let addr = match self.lan.manual_addr() {
                         Ok(addr) => addr,
                         Err(err) => {
