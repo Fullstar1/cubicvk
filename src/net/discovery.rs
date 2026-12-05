@@ -108,7 +108,7 @@ impl Discovery {
         let mut payload = Vec::with_capacity(8);
         payload.extend_from_slice(MAGIC);
         payload.push(0x02); // probe
-        payload.extend_from_slice(&0u16::to_le_bytes());
+        payload.extend_from_slice(&(0u16).to_le_bytes());
         payload.push(0);
         let dest = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
