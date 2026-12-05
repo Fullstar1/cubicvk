@@ -568,14 +568,8 @@ pub fn build_ui(
                 );
                 painter.center_text(x + w * 0.5, y + 344.0, "ESC TO RESUME", 1.1, MUTED);
             }
-            (UiScreen::Paused, LanState::Hosting { address, .. }) => {
-                painter.text(
-                    x + pad,
-                    y + 88.0,
-                    &format!("Listening on {}", address),
-                    1.5,
-                    MUTED,
-                );
+            (UiScreen::Paused, LanState::Hosting { .. }) => {
+                painter.text(x + pad, y + 88.0, &model.lan.status, 1.5, MUTED);
                 let names = model.lan.player_names();
                 painter.center_text(
                     x + w * 0.5,

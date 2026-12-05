@@ -151,7 +151,16 @@ impl App {
                 self.screen = UiScreen::Mods;
                 self.set_cursor_lock(false);
             }
-            UiAction::Back => self.screen = UiScreen::Paused,
+            UiAction::Back => {
+                // Inside the join browser, Back must also leave the Joining state —
+                // the pause menu re-renders the join browser whenever it is active.
+                if self.screen == UiScreen::Paused
+                    && matches!(self.lan.state, LanState::Joining { .. })
+                {
+                    self.lan.disconnect();
+                }
+                self.screen = UiScreen::Paused;
+            }
             UiAction::ToggleGrid => self.show_chunk_grid = !self.show_chunk_grid,
             UiAction::SelectSlot(slot) => {
                 if slot < self.registry.hotbar.len() {
@@ -497,7 +506,7 @@ impl App {
         }
     }
 
-    fn on_key_pressed(&mut self, code: KeyCode) {
+    fn on_key_pressed(&mut self, code: KeyCode, text: Option<&str>) {
         match code {
             KeyCode::Escape => {
                 match self.screen {
@@ -533,8 +542,9 @@ impl App {
             }
             _ => {}
         }
-        // Manual-IP text entry while browsing for a server: there is no platform text
-        // input yet, so key events build the address one character at a time.
+        // Manual-IP text entry while browsing for a server: the key's layout-aware
+        // text payload feeds the field ('.', ':', numpad, non-US layouts) and the
+        // physical-key map below is the fallback when a platform omits it.
         if matches!(self.lan.state, LanState::Joining { .. }) {
             let mut consumed = false;
             match code {
@@ -561,6 +571,17 @@ impl App {
                         Err(err) => self.lan.status = format!("Connect failed: {err:#}"),
                     }
                     consumed = true;
+                }
+                _ if text.is_some() => {
+                    // Layout-aware text payload: the only way to enter ':', numpad
+                    // keys and non-US layouts. Physical keys below are the fallback.
+                    if let Some(chars) = text {
+                        for ch in chars.chars() {
+                            if self.lan.type_ip_char(ch) {
+                                consumed = true;
+                            }
+                        }
+                    }
                 }
                 KeyCode::Period => {
                     self.lan.type_ip_char('.');
@@ -749,7 +770,7 @@ impl ApplicationHandler for App {
                 match event.state {
                     ElementState::Pressed => {
                         if !event.repeat {
-                            self.on_key_pressed(code);
+                            self.on_key_pressed(code, event.text.as_deref());
                         }
                         if self.screen == UiScreen::Playing
                             && !matches!(code, KeyCode::Escape | KeyCode::F1 | KeyCode::F2)

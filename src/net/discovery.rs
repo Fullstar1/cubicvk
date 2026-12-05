@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
+use if_addrs::IfAddr;
 
 use super::protocol::DISCOVERY_PORT;
 
@@ -25,6 +26,52 @@ fn ensure_name_len(bytes: &[u8]) -> Result<()> {
         bail!("server name is {} bytes, max {}", bytes.len(), u8::MAX);
     }
     Ok(())
+}
+
+/// All non-loopback IPv4 addresses currently assigned to this host, sorted and
+/// deduplicated. Shown in the hosting status so players know which address to share.
+pub fn local_ipv4s() -> Vec<Ipv4Addr> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let mut ips: Vec<Ipv4Addr> = interfaces
+        .into_iter()
+        .filter_map(|iface| match iface.addr {
+            IfAddr::V4(v4) if !v4.ip.is_loopback() => Some(v4.ip),
+            _ => None,
+        })
+        .collect();
+    ips.sort();
+    ips.dedup();
+    ips
+}
+
+/// Broadcast address of the subnet containing `ip` (`192.168.1.42/24` -> `192.168.1.255`).
+fn subnet_broadcast(ip: Ipv4Addr, netmask: Ipv4Addr) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(ip) | !u32::from(netmask))
+}
+
+/// Every destination discovery traffic must reach: the limited broadcast plus each
+/// non-loopback interface's subnet broadcast. `255.255.255.255` only rides the default
+/// route's interface, so VPN adapters (Radmin VPN, Tailscale, ...) never hear beacons
+/// unless their own subnet is addressed directly.
+fn broadcast_targets() -> Vec<IpAddr> {
+    let mut targets = vec![IpAddr::V4(Ipv4Addr::BROADCAST)];
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return targets;
+    };
+    for iface in interfaces {
+        if let IfAddr::V4(v4) = iface.addr {
+            if v4.ip.is_loopback() {
+                continue;
+            }
+            let broadcast = IpAddr::V4(subnet_broadcast(v4.ip, v4.netmask));
+            if !targets.contains(&broadcast) {
+                targets.push(broadcast);
+            }
+        }
+    }
+    targets
 }
 
 /// A discovery socket. `port` is 7778 for a host (it listens for probes/replies) or 0 for
@@ -51,12 +98,7 @@ impl Discovery {
         ensure_name_len(name_bytes)?;
         payload.push(u8::try_from(name_bytes.len()).expect("name length is <= u8::MAX"));
         payload.extend_from_slice(name_bytes);
-        let dest = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
-            DISCOVERY_PORT,
-        );
-        self.socket.send_to(&payload, dest)?;
-        Ok(())
+        self.broadcast(&payload)
     }
 
     /// Receive one beacon if one is waiting right now.
@@ -110,12 +152,28 @@ impl Discovery {
         payload.push(0x02); // probe
         payload.extend_from_slice(&(0u16).to_le_bytes());
         payload.push(0);
-        let dest = SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
-            DISCOVERY_PORT,
-        );
-        self.socket.send_to(&payload, dest)?;
-        Ok(())
+        self.broadcast(&payload)
+    }
+
+    /// Send `payload` to every broadcast target; succeeds when at least one send did.
+    fn broadcast(&self, payload: &[u8]) -> Result<()> {
+        let mut any_sent = false;
+        let mut last_err = None;
+        for target in broadcast_targets() {
+            let dest = SocketAddr::new(target, DISCOVERY_PORT);
+            match self.socket.send_to(payload, dest) {
+                Ok(_) => any_sent = true,
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if any_sent {
+            Ok(())
+        } else {
+            match last_err {
+                Some(err) => Err(err.into()),
+                None => Ok(()),
+            }
+        }
     }
 }
 
@@ -151,5 +209,26 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 7777)
         );
         assert_eq!(info.name, "test-host");
+    }
+
+    #[test]
+    fn subnet_broadcast_expands_the_host_bits() {
+        let ip = Ipv4Addr::new(192, 168, 1, 42);
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let expect = Ipv4Addr::new(192, 168, 1, 255);
+        assert_eq!(subnet_broadcast(ip, mask), expect);
+
+        let ip = Ipv4Addr::new(10, 20, 30, 40);
+        let mask = Ipv4Addr::new(255, 255, 0, 0);
+        let expect = Ipv4Addr::new(10, 20, 255, 255);
+        assert_eq!(subnet_broadcast(ip, mask), expect);
+    }
+
+    #[test]
+    fn broadcast_targets_always_reach_the_limited_broadcast() {
+        let targets = broadcast_targets();
+        assert!(targets.contains(&IpAddr::V4(Ipv4Addr::BROADCAST)));
+        let loopback_cast = IpAddr::V4(Ipv4Addr::new(127, 255, 255, 255));
+        assert!(!targets.contains(&loopback_cast));
     }
 }
