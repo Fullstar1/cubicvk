@@ -280,6 +280,8 @@ impl App {
             self.update_raycast();
             if self.lan.is_hosting() {
                 self.lan.broadcast_local_edit(hit.block, BlockId::Air, true);
+            } else if self.lan.is_connected() {
+                self.lan.request_edit(&mut self.world, hit.block, BlockId::Air);
             }
         }
     }
@@ -304,6 +306,12 @@ impl App {
                     target,
                     self.player.selected_block(&self.registry),
                     true,
+                );
+            } else if self.lan.is_connected() {
+                self.lan.request_edit(
+                    &mut self.world,
+                    target,
+                    self.player.selected_block(&self.registry),
                 );
             }
         }
@@ -330,6 +338,8 @@ impl App {
         self.flush_dirty_chunks(usize::MAX, Duration::from_secs(2));
         if self.lan.is_hosting() {
             self.lan.broadcast_world_reset(false);
+        } else if self.lan.is_connected() {
+            self.lan.request_reset();
         }
     }
 

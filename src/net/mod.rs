@@ -380,6 +380,21 @@ impl LanSession {
             host.broadcast_world_reset(showcase);
         }
     }
+
+    /// Ask the host to make a locally predicted edit authoritative while playing as a
+    /// client. No-op unless connected.
+    pub fn request_edit(&mut self, world: &mut CubicWorld, pos: IVec3, id: BlockId) {
+        if let LanState::Playing { client } = &mut self.state {
+            client.request_edit(world, pos, id);
+        }
+    }
+
+    /// Ask the host to reset the world while playing as a client. No-op unless connected.
+    pub fn request_reset(&mut self) {
+        if let LanState::Playing { client } = &mut self.state {
+            client.request_reset();
+        }
+    }
 }
 
 impl Default for LanSession {
@@ -442,5 +457,61 @@ mod tests {
             session.manual_addr().unwrap(),
             "10.0.0.2:7777".parse::<SocketAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn client_mode_forwards_edits_and_resets_to_the_host() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test listener");
+        let addr = listener.local_addr().expect("listener address");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf); // Hello
+            let welcome = protocol::Message::Welcome {
+                your_id: 1,
+                showcase: false,
+                players: Vec::new(),
+            };
+            let _ = stream.write_all(&welcome.encode());
+            let _ = stream.write_all(&protocol::Message::SyncDone.encode());
+            // The two frames the session must have queued after our edits.
+            for _ in 0..2 {
+                let mut header = [0u8; 4];
+                if stream.read_exact(&mut header).is_err() {
+                    return;
+                }
+                let len = u32::from_le_bytes(header) as usize;
+                let mut payload = vec![0u8; len];
+                if stream.read_exact(&mut payload).is_err() {
+                    return;
+                }
+                let _ = tx.send(payload[0]);
+            }
+        });
+
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut world = CubicWorld::new(false, Arc::clone(&registry));
+        let mut session = LanSession::none();
+        session
+            .connect("PLAYER", &registry, addr, &mut world)
+            .expect("handshake against the scripted host");
+        assert!(session.is_connected());
+        let local = protocol::PlayerInfo {
+            id: 1,
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+        };
+
+        session.request_edit(&mut world, IVec3::new(1, 2, 3), BlockId(7));
+        session.request_reset();
+        let _ = session.tick_client(&mut world, &local);
+
+        let first = rx.recv_timeout(Duration::from_secs(2)).expect("edit");
+        let second = rx.recv_timeout(Duration::from_secs(2)).expect("reset");
+        assert_eq!(first, protocol::MessageKind::EditRequest as u8);
+        assert_eq!(second, protocol::MessageKind::ResetRequest as u8);
     }
 }
