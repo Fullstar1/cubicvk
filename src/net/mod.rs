@@ -8,7 +8,8 @@ pub mod discovery;
 pub mod host;
 pub mod protocol;
 
-use std::net::SocketAddr;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,11 @@ pub(crate) fn pump_reads(inbox: &mut FrameBuffer, stream: &mut TcpStream) -> Res
 
 /// Writes as much of `outbox` as the socket accepts right now. A peer that stops reading
 /// makes the outbox grow; past `limit` the connection is treated as stalled.
-pub(crate) fn flush_outbox(stream: &mut TcpStream, outbox: &mut Vec<u8>, limit: usize) -> Result<()> {
+pub(crate) fn flush_outbox(
+    stream: &mut TcpStream,
+    outbox: &mut Vec<u8>,
+    limit: usize,
+) -> Result<()> {
     let mut written = 0;
     while written < outbox.len() {
         match stream.write(&outbox[written..]) {

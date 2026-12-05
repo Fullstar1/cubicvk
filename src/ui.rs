@@ -592,7 +592,12 @@ pub fn build_ui(
                     1.4,
                     INK,
                 );
-                painter.button(button_rect(0, y + 158.0), "STOP HOSTING", UiAction::StopHost, false);
+                painter.button(
+                    button_rect(0, y + 158.0),
+                    "STOP HOSTING",
+                    UiAction::StopHost,
+                    false,
+                );
                 painter.button(button_rect(1, y + 158.0), "RESUME GAME", UiAction::Resume, true);
             }
             (UiScreen::Paused, LanState::Joining { servers, selected, manual_ip, error, .. }) => {

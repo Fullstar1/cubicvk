@@ -178,7 +178,10 @@ impl App {
                 let _ = self.lan.scan();
             }
             UiAction::SelectServer(index) => self.lan.select_server(index),
-            UiAction::Connect => match self.lan.connect_selected("PLAYER", &self.registry, &mut self.world) {
+            UiAction::Connect => match self
+                .lan
+                .connect_selected("PLAYER", &self.registry, &mut self.world)
+            {
                 Ok(()) => {
                     self.screen = UiScreen::Playing;
                     self.resume_playing();
@@ -365,7 +368,12 @@ impl App {
                 && self
                     .keys
                     .iter()
-                    .any(|c| matches!(c, KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD));
+                    .any(|c| {
+                        matches!(
+                            c,
+                            KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD
+                        )
+                    });
             if playing_and_locked {
                 self.player.step(FIXED_DT, &self.keys, &self.world);
             }

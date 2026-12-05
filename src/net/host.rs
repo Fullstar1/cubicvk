@@ -3,7 +3,7 @@
 //! Builds on `protocol` only — a headless dedicated binary can reuse it unchanged.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,11 +75,6 @@ impl LanHost {
     /// Poses of every connected peer, for rendering remote players.
     pub fn remote_players(&self) -> Vec<protocol::PlayerInfo> {
         self.peers.values().filter_map(|peer| peer.state).collect()
-    }
-
-    /// Names of every connected peer.
-    pub fn player_names(&self) -> Vec<String> {
-        self.peers.values().filter_map(|peer| peer.name.clone()).collect()
     }
 
     /// Tell every peer the world was reset (host applies it locally itself).
