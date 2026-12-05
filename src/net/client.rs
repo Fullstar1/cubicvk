@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Result};
 use glam::IVec3;
 
-use super::flush_outbox;
+use super::{flush_outbox, pump_reads};
 use crate::net::protocol::{self, FrameBuffer, Message, SNAPSHOT_INTERVAL};
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
@@ -36,7 +36,6 @@ pub struct LanClient {
     stream: TcpStream,
     inbox: FrameBuffer,
     outbox: Vec<u8>,
-    name: String,
     /// Our player id, assigned by the host in `Welcome`.
     your_id: u8,
     /// id -> name of every player (including us).
@@ -117,13 +116,12 @@ impl LanClient {
         }
         ensure!(synced, "handshake never received SyncDone");
 
-        players.insert(your_id, name.clone());
+        players.insert(your_id, name);
 
         Ok(Self {
             stream,
             inbox,
             outbox: Vec::new(),
-            name,
             your_id,
             players,
             remote: HashMap::new(),
@@ -149,11 +147,16 @@ impl LanClient {
     }
 
     /// Whether the join sync finished and we are in live play.
+    // Not polled by the game loop yet; kept as public session API for the UI to adopt.
+    #[allow(dead_code)]
     pub fn synced(&self) -> bool {
         self.synced
     }
 
     /// Queue a block edit: we predict it locally and ask the host to confirm.
+    // The game loop still broadcasts edits only while hosting; client edits will call
+    // this once they are wired through `LanSession`.
+    #[allow(dead_code)]
     pub fn request_edit(&mut self, world: &mut CubicWorld, pos: IVec3, id: BlockId) {
         let touched = world.set_block(pos, id, true);
         self.dirty_chunks.extend(touched);
@@ -162,6 +165,8 @@ impl LanClient {
     }
 
     /// Ask the host to reset the world (showcase or flat).
+    // Not wired through `LanSession` yet; see `request_edit`.
+    #[allow(dead_code)]
     pub fn request_reset(&mut self) {
         self.outbox
             .extend_from_slice(&Message::ResetRequest.encode());
@@ -180,24 +185,7 @@ impl LanClient {
         std::mem::swap(&mut events.dirty_chunks, &mut self.dirty_chunks);
 
         // 1. Pump reads.
-        let mut chunk = [0u8; 16 * 1024];
-        let mut read_failed = false;
-        loop {
-            match self.stream.read(&mut chunk) {
-                Ok(0) => {
-                    read_failed = true;
-                    break;
-                }
-                Ok(count) => self.inbox.extend(&chunk[..count]),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => {
-                    read_failed = true;
-                    break;
-                }
-            }
-        }
-        if read_failed {
+        if pump_reads(&mut self.inbox, &mut self.stream).is_err() {
             events.disconnected = true;
             return events;
         }

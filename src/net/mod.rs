@@ -345,10 +345,11 @@ impl LanSession {
         }
     }
 
-    /// Connected player names (host view).
+    /// Connected player names (host peer list, or the session roster while connected).
     pub fn player_names(&self) -> Vec<String> {
         match &self.state {
             LanState::Hosting { host, .. } => host.player_names(),
+            LanState::Playing { client } => client.players().values().cloned().collect(),
             _ => Vec::new(),
         }
     }

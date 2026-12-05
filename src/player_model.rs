@@ -195,7 +195,7 @@ pub fn paint_skin_layers(buf: &mut [u8], first_layer: u32) {
             for x in 0..16u32 {
                 // Face: hair line on top, two eyes looking forward, a mouth.
                 let mut face = jitter(skin, x, y, 1);
-                if y < 2 || (y == 2 && (x < 2 || x > 13)) {
+                if y < 2 || (y == 2 && !(2..=13).contains(&x)) {
                     face = jitter(hair, x, y, 2);
                 } else if (y == 4 || y == 5) && ((4..=5).contains(&x) || (10..=11).contains(&x)) {
                     let pupil = y == 5 && (x == 5 || x == 10);
@@ -274,8 +274,10 @@ mod tests {
     #[test]
     fn yaw_turns_the_face_towards_the_look_direction() {
         let skin = skin_layers(0, 0);
-        let mut facing = Pose::default();
-        facing.yaw = std::f32::consts::FRAC_PI_2; // look_dir = +X
+        let mut facing = Pose {
+            yaw: std::f32::consts::FRAC_PI_2, // look_dir = +X
+            ..Default::default()
+        };
         let mut mesh = Vec::new();
         build_player_mesh(Vec3::ZERO, &facing, &skin, &mut mesh);
         // Front (-Z) face of the head is the 6th face of the 1st box.

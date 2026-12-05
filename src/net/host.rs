@@ -81,7 +81,7 @@ impl LanHost {
     pub fn broadcast_world_reset(&mut self, showcase: bool) {
         let frame = Message::WorldReset { showcase }.encode();
         for peer in self.peers.values_mut() {
-            let _ = peer.outbox.extend_from_slice(&frame);
+            peer.outbox.extend_from_slice(&frame);
         }
     }
 
@@ -97,7 +97,7 @@ impl LanHost {
     pub fn broadcast_local_edit(&mut self, pos: IVec3, id: BlockId, flash: bool) {
         let frame = Message::BlockEdit { pos, id, flash }.encode();
         for peer in self.peers.values_mut() {
-            let _ = peer.outbox.extend_from_slice(&frame);
+            peer.outbox.extend_from_slice(&frame);
         }
     }
 
@@ -188,7 +188,7 @@ impl LanHost {
             }
             let frame = Message::Snapshot { players }.encode();
             for peer in self.peers.values_mut() {
-                let _ = peer.outbox.extend_from_slice(&frame);
+                peer.outbox.extend_from_slice(&frame);
             }
             self.last_snapshot = Instant::now();
         }
@@ -258,7 +258,7 @@ impl LanHost {
                 let join = Message::PlayerJoin { id, name }.encode();
                 for (other, other_peer) in &mut self.peers {
                     if *other != id {
-                        let _ = other_peer.outbox.extend_from_slice(&join);
+                        other_peer.outbox.extend_from_slice(&join);
                     }
                 }
             }
@@ -276,7 +276,7 @@ impl LanHost {
                 }
                 .encode();
                 for peer in self.peers.values_mut() {
-                    let _ = peer.outbox.extend_from_slice(&frame);
+                    peer.outbox.extend_from_slice(&frame);
                 }
             }
             Message::ResetRequest => {
@@ -284,7 +284,7 @@ impl LanHost {
                 self.showcase = true;
                 let frame = Message::WorldReset { showcase: true }.encode();
                 for peer in self.peers.values_mut() {
-                    let _ = peer.outbox.extend_from_slice(&frame);
+                    peer.outbox.extend_from_slice(&frame);
                 }
             }
             // Server-directed messages a client has no business sending.
@@ -305,11 +305,11 @@ impl LanHost {
         let announced = self
             .peers
             .remove(&id)
-            .map_or(false, |peer| peer.name.is_some());
+            .is_some_and(|peer| peer.name.is_some());
         if announced {
             let frame = Message::PlayerLeave { id }.encode();
             for peer in self.peers.values_mut() {
-                let _ = peer.outbox.extend_from_slice(&frame);
+                peer.outbox.extend_from_slice(&frame);
             }
         }
     }
