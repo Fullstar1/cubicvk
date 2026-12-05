@@ -241,7 +241,7 @@ impl LanClient {
     ) -> Result<()> {
         match message {
             Message::Welcome {
-                your_id, players, ..
+                your_id: _, players, ..
             } => {
                 // The host may repeat Welcome; treat it as the source of truth for the roster.
                 self.players = players

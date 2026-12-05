@@ -175,7 +175,7 @@ fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, rgb: Rgb) {
 
 /// Deterministic +-6% brightness jitter so flat areas still read as fabric or skin.
 fn jitter(rgb: Rgb, x: u32, y: u32, salt: u32) -> Rgb {
-    let factor = 0.94 + 0.02 * f32::from((x * 7 + y * 13 + salt * 5) % 7);
+    let factor = 0.94 + 0.02 * ((x * 7 + y * 13 + salt * 5) % 7) as f32;
     [rgb[0] * factor, rgb[1] * factor, rgb[2] * factor]
 }
 

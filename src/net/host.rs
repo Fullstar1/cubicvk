@@ -3,10 +3,10 @@
 //! Builds on `protocol` only — a headless dedicated binary can reuse it unchanged.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{bail, ensure, Result};
 use glam::{IVec3, Vec3};
@@ -340,6 +340,8 @@ fn pump_reads(peer: &mut Peer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::time::Duration;
 
     /// Reads exactly `need` bytes from `stream`, honouring its read timeout.
     fn read_exact(stream: &mut TcpStream, need: usize) -> Vec<u8> {
