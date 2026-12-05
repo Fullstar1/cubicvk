@@ -85,9 +85,7 @@ impl LanClient {
                     }
                     // Nothing ever came back: the host never saw us, or something
                     // in between (proxy/VPN/firewall) cut the link after connect.
-                    bail!(
-                        "connection cut before the host replied - check proxy/VPN/firewall"
-                    );
+                    bail!("connection cut before the host replied - check proxy/VPN/firewall");
                 }
                 Ok(count) => {
                     replied = true;
