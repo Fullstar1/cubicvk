@@ -317,7 +317,8 @@ impl App {
             if self.lan.is_hosting() {
                 self.lan.broadcast_local_edit(target, selected, data, true);
             } else if self.lan.is_connected() {
-                self.lan.request_edit(&mut self.world, target, selected, data);
+                self.lan
+                    .request_edit(&mut self.world, target, selected, data);
             }
         }
     }

@@ -77,11 +77,7 @@ impl CubicWorld {
         blocks: Box<[BlockId; CHUNK_VOLUME]>,
         data: Box<[u8; CHUNK_VOLUME]>,
     ) {
-        let chunk = CubicChunk::from_saved(
-            coord,
-            SavedChunk { blocks, data },
-            &self.registry,
-        );
+        let chunk = CubicChunk::from_saved(coord, SavedChunk { blocks, data }, &self.registry);
         self.chunks.insert(coord, chunk);
         self.dirty.insert(coord);
     }
@@ -147,13 +143,7 @@ impl CubicWorld {
     /// block already was `id` and `data`). Neighbouring cubes are only touched when the
     /// edit lies on a chunk border (local coordinate `0` or `15`), keeping face culling
     /// & AO seamless.
-    pub fn set_block_data(
-        &mut self,
-        pos: IVec3,
-        id: BlockId,
-        data: u8,
-        flash: bool,
-    ) -> Vec<IVec3> {
+    pub fn set_block_data(&mut self, pos: IVec3, id: BlockId, data: u8, flash: bool) -> Vec<IVec3> {
         let ccoord = world_to_chunk(pos);
         let lx = world_to_local_coord(pos.x);
         let ly = world_to_local_coord(pos.y);

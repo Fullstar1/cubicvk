@@ -127,7 +127,11 @@ impl Player {
 
     fn collides_at(world: &CubicWorld, p: Vec3) -> bool {
         let min = Vec3::new(p.x - PLAYER_RADIUS, p.y, p.z - PLAYER_RADIUS);
-        let max = Vec3::new(p.x + PLAYER_RADIUS, p.y + PLAYER_HEIGHT, p.z + PLAYER_RADIUS);
+        let max = Vec3::new(
+            p.x + PLAYER_RADIUS,
+            p.y + PLAYER_HEIGHT,
+            p.z + PLAYER_RADIUS,
+        );
         let min_x = min.x.floor() as i32;
         let max_x = (max.x - 1e-4).floor() as i32;
         let min_y = min.y.floor() as i32;
@@ -149,7 +153,9 @@ impl Player {
                     }
                     // Slab/stair: overlap the player box with the real geometry so you
                     // can stand on a half slab and walk under a stair step.
-                    for box_ in shape_boxes(proto.shape, world.get_data(cell)).into_iter().flatten()
+                    for box_ in shape_boxes(proto.shape, world.get_data(cell))
+                        .into_iter()
+                        .flatten()
                     {
                         let b = box_.at(cell);
                         if max.x > b.min[0]

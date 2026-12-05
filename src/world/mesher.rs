@@ -381,9 +381,21 @@ fn emit_partial_cell<F, O>(
             let base_v = verts.len() as u32;
             for c in 0..4 {
                 let corner = face.corners[c];
-                let px = if corner[0] == 1 { box_.max[0] } else { box_.min[0] };
-                let py = if corner[1] == 1 { box_.max[1] } else { box_.min[1] };
-                let pz = if corner[2] == 1 { box_.max[2] } else { box_.min[2] };
+                let px = if corner[0] == 1 {
+                    box_.max[0]
+                } else {
+                    box_.min[0]
+                };
+                let py = if corner[1] == 1 {
+                    box_.max[1]
+                } else {
+                    box_.min[1]
+                };
+                let pz = if corner[2] == 1 {
+                    box_.max[2]
+                } else {
+                    box_.min[2]
+                };
                 verts.push(VoxelVertex {
                     pos: [origin[0] + px, origin[1] + py, origin[2] + pz],
                     uv: face.uvs[c],

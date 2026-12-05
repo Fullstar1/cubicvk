@@ -260,7 +260,11 @@ mod tests {
         assert_eq!(hit.block, IVec3::new(0, 0, 0));
         assert_eq!(hit.normal, IVec3::Y);
         assert_eq!(hit.block_id, BlockId::Grass);
-        assert!((hit.point.y - 1.0).abs() < 1e-4, "point on the cell top: {}", hit.point);
+        assert!(
+            (hit.point.y - 1.0).abs() < 1e-4,
+            "point on the cell top: {}",
+            hit.point
+        );
     }
 
     #[test]
@@ -287,7 +291,11 @@ mod tests {
             "hit the slab top at y=3.5, got {}",
             hit.point.y
         );
-        assert!((hit.distance - 1.0).abs() < 1e-4, "distance 4.5-3.5: {}", hit.distance);
+        assert!(
+            (hit.distance - 1.0).abs() < 1e-4,
+            "distance 4.5-3.5: {}",
+            hit.distance
+        );
     }
 
     #[test]
@@ -331,6 +339,10 @@ mod tests {
         )
         .expect("upward ray must hit the hanging slab");
         assert_eq!(hit.normal, -IVec3::Y);
-        assert!((hit.point.y - 2.5).abs() < 1e-4, "bottom of the top slab: {}", hit.point);
+        assert!(
+            (hit.point.y - 2.5).abs() < 1e-4,
+            "bottom of the top slab: {}",
+            hit.point
+        );
     }
 }

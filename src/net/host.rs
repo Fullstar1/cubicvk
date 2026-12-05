@@ -112,7 +112,13 @@ impl LanHost {
 
     /// Apply an edit the host player made locally, then broadcast it to every peer.
     pub fn broadcast_local_edit(&mut self, pos: IVec3, id: BlockId, data: u8, flash: bool) {
-        let frame = Message::BlockEdit { pos, id, data, flash }.encode();
+        let frame = Message::BlockEdit {
+            pos,
+            id,
+            data,
+            flash,
+        }
+        .encode();
         for peer in self.peers.values_mut() {
             peer.outbox.extend_from_slice(&frame);
         }

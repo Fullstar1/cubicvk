@@ -198,11 +198,7 @@ impl LanClient {
         self.remote
             .values()
             .map(|pose| {
-                protocol::lerp_pose(
-                    pose.prev,
-                    pose.cur,
-                    protocol::snapshot_alpha(pose.at, now),
-                )
+                protocol::lerp_pose(pose.prev, pose.cur, protocol::snapshot_alpha(pose.at, now))
             })
             .collect()
     }

@@ -87,11 +87,7 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
                 let delta = facing_delta(data & 0b11);
                 let axis = if delta.x != 0 { 0 } else { 2 };
                 let positive = if axis == 0 { delta.x > 0 } else { delta.z > 0 };
-                let (lo, hi) = if positive {
-                    (0.0, 0.5)
-                } else {
-                    (0.5, 1.0)
-                };
+                let (lo, hi) = if positive { (0.0, 0.5) } else { (0.5, 1.0) };
                 let mut min = [0.0, 0.0, 0.0];
                 let mut max = [1.0, 1.0, 1.0];
                 min[axis] = lo;
@@ -132,10 +128,7 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
             };
             step_min[axis] = lo;
             step_max[axis] = hi;
-            [
-                Some(full),
-                Some(Aabb::new(step_min, step_max)),
-            ]
+            [Some(full), Some(Aabb::new(step_min, step_max))]
         }
     }
 }
@@ -144,11 +137,7 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
 /// grain onto the faces perpendicular to their axis.
 pub fn face_layer_for(proto: &crate::prototype::BlockPrototype, data: u8, face: usize) -> u32 {
     if proto.oriented && data != 0 {
-        let axis = if data == 1 {
-            1
-        } else {
-            2
-        }; // 1 = along X, 2 = along Z
+        let axis = if data == 1 { 1 } else { 2 }; // 1 = along X, 2 = along Z
         let face_axis = match face {
             0 | 1 => 0,
             2 | 3 => 1,
@@ -173,7 +162,11 @@ pub fn neighbor_covers(neighbor: Aabb, fi: usize, our: Aabb) -> bool {
         _ => 2,
     };
     let plane_hi = fi == 0 || fi == 2 || fi == 4;
-    let plane = if plane_hi { our.max[axis] } else { our.min[axis] };
+    let plane = if plane_hi {
+        our.max[axis]
+    } else {
+        our.min[axis]
+    };
     let touches = if plane_hi {
         (neighbor.min[axis] - plane).abs() < 1e-4
     } else {
@@ -235,8 +228,7 @@ pub fn placement_for(
             // Vertical slab: clicking a vertical face of a full block mounts one flush
             // against that wall, its flat face pointing out along the hit normal.
             if hit.normal.y == 0
-                && !(existing_proto.shape == BlockShape::Slab
-                    && existing_data & SLAB_VERTICAL == 0)
+                && !(existing_proto.shape == BlockShape::Slab && existing_data & SLAB_VERTICAL == 0)
             {
                 let facing = facing_from_dir(hit.normal.as_vec3());
                 return Some((hit.block + hit.normal, SLAB_VERTICAL | facing));
@@ -254,8 +246,7 @@ pub fn placement_for(
             // Ascend away from the player.
             let to_player = player_pos + Vec3::new(0.5, 0.0, 0.5) - (target.as_vec3() + 0.5);
             let facing = facing_from_dir(-to_player);
-            let upside = hit.normal == -IVec3::Y
-                || (hit.normal.y == 0 && frac_y > 0.5);
+            let upside = hit.normal == -IVec3::Y || (hit.normal.y == 0 && frac_y > 0.5);
             let data = facing | if upside { STAIR_UPSIDE_DOWN } else { 0 };
             Some((target, data))
         }
@@ -280,12 +271,7 @@ pub fn placement_for(
 }
 
 /// What a break leaves behind: `(id, data)` after removing the piece the hit touched.
-pub fn break_result(
-    registry: &BlockRegistry,
-    id: BlockId,
-    data: u8,
-    point: Vec3,
-) -> (BlockId, u8) {
+pub fn break_result(registry: &BlockRegistry, id: BlockId, data: u8, point: Vec3) -> (BlockId, u8) {
     if id == BlockId::Air {
         return (BlockId::Air, 0);
     }
@@ -408,7 +394,12 @@ mod tests {
     fn slab_placement_aims_by_the_face_you_click() {
         let mut world = world();
         // Top of a block: resting bottom half in the cell above.
-        let down = hit(IVec3::new(0, 0, 0), IVec3::Y, Vec3::new(0.5, 1.0, 0.5), BlockId::Grass);
+        let down = hit(
+            IVec3::new(0, 0, 0),
+            IVec3::Y,
+            Vec3::new(0.5, 1.0, 0.5),
+            BlockId::Grass,
+        );
         assert_eq!(
             placement_for(&world, &down, Vec3::new(0.5, 1.0, 3.5), BlockId::Slab),
             Some((IVec3::new(0, 1, 0), SLAB_BOTTOM))
@@ -466,9 +457,15 @@ mod tests {
     fn stairs_face_away_from_the_player_and_flip_on_underside() {
         let world = world();
         // Player stands south (+Z) of the target: the stair ascends north (-Z).
-        let on_top = hit(IVec3::new(0, 0, 0), IVec3::Y, Vec3::new(0.5, 1.0, 0.5), BlockId::Grass);
-        let (cell, data) = placement_for(&world, &on_top, Vec3::new(0.5, 1.0, 4.5), BlockId::Stairs)
-            .expect("stairs place");
+        let on_top = hit(
+            IVec3::new(0, 0, 0),
+            IVec3::Y,
+            Vec3::new(0.5, 1.0, 0.5),
+            BlockId::Grass,
+        );
+        let (cell, data) =
+            placement_for(&world, &on_top, Vec3::new(0.5, 1.0, 4.5), BlockId::Stairs)
+                .expect("stairs place");
         assert_eq!(cell, IVec3::new(0, 1, 0));
         assert_eq!(data & 0b11, 0, "facing -Z (away from a player at +Z)");
         assert_eq!(data & STAIR_UPSIDE_DOWN, 0);
@@ -476,7 +473,12 @@ mod tests {
         // Placing against a ceiling flips them upside down.
         let (.., data) = placement_for(
             &world,
-            &hit(IVec3::new(0, 1, 0), -IVec3::Y, Vec3::new(0.5, 1.0, 0.5), BlockId::Grass),
+            &hit(
+                IVec3::new(0, 1, 0),
+                -IVec3::Y,
+                Vec3::new(0.5, 1.0, 0.5),
+                BlockId::Grass,
+            ),
             Vec3::new(0.5, 0.0, 4.5),
             BlockId::Stairs,
         )
