@@ -180,9 +180,7 @@ impl LanClient {
     }
 
     /// Queue a block edit: we predict it locally and ask the host to confirm.
-    // The game loop still broadcasts edits only while hosting; client edits will call
-    // this once they are wired through `LanSession`.
-    #[allow(dead_code)]
+    /// Reached from the game loop via `LanSession::request_edit`.
     pub fn request_edit(&mut self, world: &mut CubicWorld, pos: IVec3, id: BlockId) {
         let touched = world.set_block(pos, id, true);
         self.dirty_chunks.extend(touched);
@@ -191,8 +189,7 @@ impl LanClient {
     }
 
     /// Ask the host to reset the world (showcase or flat).
-    // Not wired through `LanSession` yet; see `request_edit`.
-    #[allow(dead_code)]
+    /// Reached from the game loop via `LanSession::request_reset`.
     pub fn request_reset(&mut self) {
         self.outbox
             .extend_from_slice(&Message::ResetRequest.encode());

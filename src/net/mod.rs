@@ -116,8 +116,8 @@ impl LanSession {
     }
 
     /// Start a listen server on port 7777 and begin advertising it on the LAN.
-    pub fn start_host(&mut self, registry: &Arc<BlockRegistry>) -> Result<SocketAddr> {
-        let host = LanHost::bind("0.0.0.0:7777", Arc::clone(registry))?;
+    pub fn start_host(&mut self) -> Result<SocketAddr> {
+        let host = LanHost::bind("0.0.0.0:7777")?;
         let address = host.local_addr();
         let beacon = Discovery::bind(crate::net::protocol::DISCOVERY_PORT)?;
         let _ = beacon.beacon(address, "PLAYER");
@@ -283,9 +283,9 @@ impl LanSession {
         self.status = String::new();
     }
 
-    /// One listen-server tick. Advertise on the LAN once per second. Returns peer ids that
-    /// left since the last tick.
-    pub fn tick_host(&mut self) -> Vec<u8> {
+    /// One listen-server tick against the game's `world`. Advertise on the LAN once per
+    /// second. Returns peer ids that left since the last tick.
+    pub fn tick_host(&mut self, world: &mut CubicWorld) -> Vec<u8> {
         let LanState::Hosting {
             host,
             address,
@@ -300,7 +300,7 @@ impl LanSession {
             let _ = beacon.beacon(*address, "PLAYER");
             *beacon_due = Instant::now();
         }
-        host.tick()
+        host.tick(world)
     }
 
     /// Refresh the host's own pose each tick.

@@ -170,7 +170,7 @@ impl App {
             // LAN multiplayer.
             UiAction::Host => {
                 if !self.lan.is_hosting() {
-                    if let Err(err) = self.lan.start_host(&self.registry) {
+                    if let Err(err) = self.lan.start_host() {
                         self.lan.status = format!("Host failed: {err:#}");
                     }
                 }
@@ -404,7 +404,7 @@ impl App {
             if self.lan.is_hosting() {
                 self.lan
                     .set_host_pose(self.player.pos, self.player.yaw, self.player.pitch, moving);
-                let _departed = self.lan.tick_host();
+                let _departed = self.lan.tick_host(&mut self.world);
             } else if self.lan.is_connected() {
                 let local = PlayerInfo {
                     id: self.lan.your_id(),
