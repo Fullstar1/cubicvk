@@ -161,15 +161,23 @@ impl Message {
         let mut w = Writer::default();
         w.u8(self.kind() as u8);
         match self {
-            Self::Hello { version, name, registry_hash } => {
+            Self::Hello {
+                version,
+                name,
+                registry_hash,
+            } => {
                 w.u16(*version);
                 w.text(name);
                 w.u64(*registry_hash);
             }
-            Self::Welcome { your_id, showcase, players } => {
+            Self::Welcome {
+                your_id,
+                showcase,
+                players,
+            } => {
                 w.u8(*your_id);
                 w.bool(*showcase);
-                w.u16(players.len() as u16);
+                w.u16(u16::try_from(players.len()).expect("player count fits in u16"));
                 for (id, name) in players {
                     w.u8(*id);
                     w.text(name);
@@ -183,7 +191,7 @@ impl Message {
             Self::PlayerLeave { id } => w.u8(*id),
             Self::PlayerState(info) => encode_player_info(&mut w, info),
             Self::Snapshot { players } => {
-                w.u16(players.len() as u16);
+                w.u16(u16::try_from(players.len()).expect("player count fits in u16"));
                 for info in players {
                     encode_player_info(&mut w, info);
                 }
@@ -199,7 +207,7 @@ impl Message {
             }
             Self::ChunkData { coord, blocks } => {
                 w.ivec3(*coord);
-                w.u16(CHUNK_VOLUME as u16);
+                w.u16(u16::try_from(CHUNK_VOLUME).expect("chunk volume fits in u16"));
                 for block in blocks {
                     w.u16(block.0);
                 }
@@ -209,14 +217,19 @@ impl Message {
             Self::ResetRequest => {}
         }
         let mut frame = Vec::with_capacity(w.bytes.len() + 4);
-        frame.extend_from_slice(&(w.bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(
+            &(u32::try_from(w.bytes.len()).expect("frame length fits in u32")).to_le_bytes(),
+        );
         frame.extend_from_slice(&w.bytes);
         frame
     }
 
     /// Decodes one frame payload, i.e. the bytes after the length prefix.
     pub fn decode(payload: &[u8]) -> Result<Self> {
-        let mut r = Reader { bytes: payload, pos: 0 };
+        let mut r = Reader {
+            bytes: payload,
+            pos: 0,
+        };
         let kind = MessageKind::from_byte(r.u8()?)?;
         let message = match kind {
             MessageKind::Hello => Self::Hello {
@@ -234,10 +247,17 @@ impl Message {
                     let name = r.text()?;
                     players.push((id, name));
                 }
-                Self::Welcome { your_id, showcase, players }
+                Self::Welcome {
+                    your_id,
+                    showcase,
+                    players,
+                }
             }
             MessageKind::Reject => Self::Reject { reason: r.text()? },
-            MessageKind::PlayerJoin => Self::PlayerJoin { id: r.u8()?, name: r.text()? },
+            MessageKind::PlayerJoin => Self::PlayerJoin {
+                id: r.u8()?,
+                name: r.text()?,
+            },
             MessageKind::PlayerLeave => Self::PlayerLeave { id: r.u8()? },
             MessageKind::PlayerState => Self::PlayerState(decode_player_info(&mut r)?),
             MessageKind::Snapshot => {
@@ -295,7 +315,13 @@ fn encode_player_info(w: &mut Writer, info: &PlayerInfo) {
 }
 
 fn decode_player_info(r: &mut Reader<'_>) -> Result<PlayerInfo> {
-    Ok(PlayerInfo { id: r.u8()?, pos: r.vec3()?, yaw: r.f32()?, pitch: r.f32()?, flags: r.u8()? })
+    Ok(PlayerInfo {
+        id: r.u8()?,
+        pos: r.vec3()?,
+        yaw: r.f32()?,
+        pitch: r.f32()?,
+        flags: r.u8()?,
+    })
 }
 
 /// Printable, space-free, length-capped player name for the wire and LAN discovery.
@@ -379,7 +405,7 @@ impl Writer {
     fn text(&mut self, value: &str) {
         let bytes = value.as_bytes();
         let len = bytes.len().min(u16::MAX as usize);
-        self.u16(len as u16);
+        self.u16(u16::try_from(len).expect("length fits in u16"));
         self.bytes.extend_from_slice(&bytes[..len]);
     }
 
@@ -555,6 +581,9 @@ mod tests {
         assert_eq!(sanitize_name("steve the miner"), "steve_the_miner");
         assert_eq!(sanitize_name("\u{1b}[31m").len(), 5);
         assert_eq!(sanitize_name(""), "PLAYER");
-        assert_eq!(sanitize_name("abcdefghijklmnopqrstuvwxyz").len(), MAX_NAME_LEN);
+        assert_eq!(
+            sanitize_name("abcdefghijklmnopqrstuvwxyz").len(),
+            MAX_NAME_LEN
+        );
     }
 }

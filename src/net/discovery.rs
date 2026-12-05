@@ -5,7 +5,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use super::protocol::DISCOVERY_PORT;
 
@@ -22,7 +22,7 @@ const TYPE_BEACON: u8 = 0x01;
 
 fn ensure_name_len(bytes: &[u8]) -> Result<()> {
     if bytes.len() > u8::MAX as usize {
-        bail!("server name is {bytes} bytes, max {}", u8::MAX);
+        bail!("server name is {} bytes, max {}", bytes.len(), u8::MAX);
     }
     Ok(())
 }
@@ -49,7 +49,7 @@ impl Discovery {
         payload.extend_from_slice(&listen_addr.port().to_le_bytes());
         let name_bytes = name.as_bytes();
         ensure_name_len(name_bytes)?;
-        payload.push(name_bytes.len() as u8);
+        payload.push(u8::try_from(name_bytes.len()).expect("name length is <= u8::MAX"));
         payload.extend_from_slice(name_bytes);
         let dest = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
@@ -108,7 +108,7 @@ impl Discovery {
         let mut payload = Vec::with_capacity(8);
         payload.extend_from_slice(MAGIC);
         payload.push(0x02); // probe
-        payload.extend_from_slice(&0u16::to_le_bytes());
+        payload.extend_from_slice(&(0u16).to_le_bytes());
         payload.push(0);
         let dest = SocketAddr::new(
             IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
@@ -130,7 +130,7 @@ mod tests {
         payload.push(0x01);
         payload.extend_from_slice(&7777u16.to_le_bytes());
         let name = b"test-host";
-        payload.push(name.len() as u8);
+        payload.push(u8::try_from(name.len()).expect("name length fits in u8"));
         payload.extend_from_slice(name);
 
         let client = Discovery::bind(DISCOVERY_PORT).unwrap();
