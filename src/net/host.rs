@@ -36,8 +36,12 @@ struct Peer {
     inbox: FrameBuffer,
     outbox: Vec<u8>,
     name: Option<String>,
-    /// Last `PlayerState` received from this peer.
+    /// Latest `PlayerState` received from this peer.
     state: Option<protocol::PlayerInfo>,
+    /// The `PlayerState` before `state`, for render-time interpolation.
+    prev_state: Option<protocol::PlayerInfo>,
+    /// When `state` arrived (interpolation clock).
+    state_at: Instant,
 }
 
 impl LanHost {
@@ -74,9 +78,19 @@ impl LanHost {
         self.self_info = info;
     }
 
-    /// Poses of every connected peer, for rendering remote players.
-    pub fn remote_players(&self) -> Vec<protocol::PlayerInfo> {
-        self.peers.values().filter_map(|peer| peer.state).collect()
+    /// Poses of every connected peer, for rendering remote players. Each pose is
+    /// interpolated from the previous snapshot to the latest one so 20 Hz updates
+    /// render smoothly instead of stepping.
+    pub fn remote_players(&self, now: Instant) -> Vec<protocol::PlayerInfo> {
+        self.peers
+            .values()
+            .filter_map(|peer| {
+                let cur = peer.state?;
+                let prev = peer.prev_state.unwrap_or(cur);
+                let alpha = protocol::snapshot_alpha(peer.state_at, now);
+                Some(protocol::lerp_pose(prev, cur, alpha))
+            })
+            .collect()
     }
 
     /// Tell every peer the world was reset (the game applies it locally itself).
@@ -97,8 +111,14 @@ impl LanHost {
     }
 
     /// Apply an edit the host player made locally, then broadcast it to every peer.
-    pub fn broadcast_local_edit(&mut self, pos: IVec3, id: BlockId, flash: bool) {
-        let frame = Message::BlockEdit { pos, id, flash }.encode();
+    pub fn broadcast_local_edit(&mut self, pos: IVec3, id: BlockId, data: u8, flash: bool) {
+        let frame = Message::BlockEdit {
+            pos,
+            id,
+            data,
+            flash,
+        }
+        .encode();
         for peer in self.peers.values_mut() {
             peer.outbox.extend_from_slice(&frame);
         }
@@ -132,6 +152,8 @@ impl LanHost {
                             outbox: Vec::new(),
                             name: None,
                             state: None,
+                            prev_state: None,
+                            state_at: Instant::now(),
                         },
                     );
                 }
@@ -275,10 +297,15 @@ impl LanHost {
                 {
                     let joining = self.peers.get_mut(&id).expect("the connecting peer");
                     joining.outbox.extend_from_slice(&welcome.encode());
-                    for (coord, blocks) in world.modified_chunk_snapshots() {
-                        joining
-                            .outbox
-                            .extend_from_slice(&Message::ChunkData { coord, blocks }.encode());
+                    for (coord, blocks, data) in world.modified_chunk_snapshots() {
+                        joining.outbox.extend_from_slice(
+                            &Message::ChunkData {
+                                coord,
+                                blocks,
+                                data,
+                            }
+                            .encode(),
+                        );
                     }
                     joining
                         .outbox
@@ -297,13 +324,22 @@ impl LanHost {
             Message::PlayerState(info) => {
                 ensure!(info.id == id, "peer {id} impersonates player {}", info.id);
                 let peer = self.peers.get_mut(&id).expect("the sending peer");
+                if peer.state.is_some() {
+                    peer.prev_state = peer.state;
+                }
                 peer.state = Some(info);
+                peer.state_at = Instant::now();
             }
-            Message::EditRequest { pos, id: block } => {
-                world.set_block(pos, block, true);
+            Message::EditRequest {
+                pos,
+                id: block,
+                data,
+            } => {
+                world.set_block_data(pos, block, data, true);
                 let frame = Message::BlockEdit {
                     pos,
                     id: block,
+                    data,
                     flash: true,
                 }
                 .encode();
@@ -547,6 +583,7 @@ mod tests {
                 &protocol::Message::EditRequest {
                     pos: IVec3::new(5, 4, -3),
                     id: BlockId(9),
+                    data: 0,
                 }
                 .encode(),
             )

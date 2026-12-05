@@ -501,6 +501,12 @@ fn generate_pixels(registry: &BlockRegistry) -> Vec<u8> {
                 paint_mod_texture(&mut buf, proto, start + mask, mask as u8);
             }
         }
+        // A mod-supplied PNG replaces the procedural pattern for this block. Connected
+        // glass is rejected at load, so layer[0] is the single layer all faces sample.
+        if let Some(pixels) = &proto.texture_rgba {
+            let base = proto.layers[0] as usize * 256 * 4;
+            buf[base..base + 1024].copy_from_slice(&pixels[..]);
+        }
     }
 
     paint_skin_layers(&mut buf, registry.texture_layer_count());

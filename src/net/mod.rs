@@ -336,13 +336,14 @@ impl LanSession {
         }
     }
 
-    /// Poses of every remote player, for rendering. The host sees its peers; a client sees
-    /// everyone (including the host) from snapshots.
-    pub fn remote_players(&self) -> Vec<protocol::PlayerInfo> {
+    /// Poses of every remote player, for rendering at `now`. The host sees its peers;
+    /// a client sees everyone (including the host) from snapshots. Both sides
+    /// interpolate between the last two 20 Hz updates so avatars glide.
+    pub fn remote_players(&self, now: Instant) -> Vec<protocol::PlayerInfo> {
         match &self.state {
-            LanState::Hosting { host, .. } => host.remote_players(),
+            LanState::Hosting { host, .. } => host.remote_players(now),
             LanState::Playing { client } => {
-                let mut out: Vec<_> = client.remote_players().values().copied().collect();
+                let mut out = client.remote_players(now);
                 out.sort_by_key(|info| info.id);
                 out
             }
@@ -368,9 +369,9 @@ impl LanSession {
     }
 
     /// Broadcast a local block edit to every connected peer (host already applied it).
-    pub fn broadcast_local_edit(&mut self, pos: IVec3, id: BlockId, flash: bool) {
+    pub fn broadcast_local_edit(&mut self, pos: IVec3, id: BlockId, data: u8, flash: bool) {
         if let LanState::Hosting { host, .. } = &mut self.state {
-            host.broadcast_local_edit(pos, id, flash);
+            host.broadcast_local_edit(pos, id, data, flash);
         }
     }
 
@@ -383,9 +384,9 @@ impl LanSession {
 
     /// Ask the host to make a locally predicted edit authoritative while playing as a
     /// client. No-op unless connected.
-    pub fn request_edit(&mut self, world: &mut CubicWorld, pos: IVec3, id: BlockId) {
+    pub fn request_edit(&mut self, world: &mut CubicWorld, pos: IVec3, id: BlockId, data: u8) {
         if let LanState::Playing { client } = &mut self.state {
-            client.request_edit(world, pos, id);
+            client.request_edit(world, pos, id, data);
         }
     }
 
@@ -505,7 +506,7 @@ mod tests {
             flags: 0,
         };
 
-        session.request_edit(&mut world, IVec3::new(1, 2, 3), BlockId(7));
+        session.request_edit(&mut world, IVec3::new(1, 2, 3), BlockId(7), 0);
         session.request_reset();
         let _ = session.tick_client(&mut world, &local);
 

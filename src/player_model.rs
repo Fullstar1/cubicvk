@@ -153,6 +153,75 @@ pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut V
     }
 }
 
+/// First-person viewmodel: a cube holding `layer`, glued to the camera (slightly right
+/// and below centre, `0.55 m` ahead). Appends to the shared voxel buffer and returns
+/// the `(start, len)` range for the dynamic draw.
+#[allow(clippy::cast_possible_truncation)]
+pub fn build_hand_mesh(
+    cam_pos: Vec3,
+    look_dir: Vec3,
+    layer: u32,
+    out: &mut Vec<VoxelVertex>,
+) -> (u32, u32) {
+    let forward = if look_dir.length_squared() < 1e-6 {
+        Vec3::new(0.0, 0.0, -1.0)
+    } else {
+        look_dir.normalize()
+    };
+    let right = {
+        let r = forward.cross(Vec3::Y);
+        if r.length_squared() < 1e-6 {
+            Vec3::X
+        } else {
+            r.normalize()
+        }
+    };
+    let up = right.cross(forward);
+    let back = -forward; // FACES' local +Z; (right, up, back) stays right-handed
+    let center = cam_pos + forward * 0.55 + right * 0.30 - up * 0.24;
+    let h = 0.14; // 0.28 m cube
+    let start = u32::try_from(out.len()).expect("vertex count fits in u32");
+    for face in FACES.iter() {
+        // Light by where the face actually points in the world, not its camera-space slot.
+        let wn = right * face.normal[0] as f32
+            + up * face.normal[1] as f32
+            + back * face.normal[2] as f32;
+        let packed = if wn.y.abs() >= wn.x.abs() && wn.y.abs() >= wn.z.abs() {
+            if wn.y > 0.0 {
+                0.0
+            } else {
+                1.0
+            }
+        } else if wn.x.abs() >= wn.z.abs() {
+            if wn.x > 0.0 {
+                2.0
+            } else {
+                3.0
+            }
+        } else if wn.z > 0.0 {
+            4.0
+        } else {
+            5.0
+        };
+        for index in [0, 1, 2, 0, 2, 3] {
+            let corner = face.corners[index];
+            let lx = if corner[0] == 1 { h } else { -h };
+            let ly = if corner[1] == 1 { h } else { -h };
+            let lz = if corner[2] == 1 { h } else { -h };
+            let world = center + right * lx + up * ly + back * lz;
+            out.push(VoxelVertex {
+                pos: [world.x, world.y, world.z],
+                uv: face.uvs[index],
+                layer: layer as f32,
+                packed_face: packed,
+                ao: 1.0,
+            });
+        }
+    }
+    let end = u32::try_from(out.len()).expect("vertex count fits in u32");
+    (start, end - start)
+}
+
 type Rgb = [f32; 3];
 
 const SKIN_TONES: [Rgb; 2] = [[236.0, 196.0, 160.0], [152.0, 106.0, 72.0]];

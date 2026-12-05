@@ -75,6 +75,12 @@ jobs:
         if: always()
         run: |
           mkdir -p diag
+          # Reveal any Cargo.lock drift: let cargo refresh the lockfile in the
+          # workspace (network is available here), capture what it changed, and
+          # run the remaining checks against the refreshed lock so their results
+          # reflect the code rather than the stale file.
+          cargo fetch > diag/fetch.txt 2>&1 || true
+          git diff -- Cargo.lock > diag/lockdiff.txt || true
           set +e
           cargo fmt --all -- --check > diag/fmt.txt 2>&1; echo $? > diag/fmt.code
           cargo clippy --locked --all-targets --message-format=short -- -D warnings > diag/clippy.txt 2>&1; echo $? > diag/clippy.code
@@ -99,6 +105,14 @@ jobs:
             echo "| \`cargo test\` | $(status "$TEST") |"
             echo "| \`cargo build --release\` | $(status "$BUILD") |"
             echo ""
+            if [ -s diag/lockdiff.txt ]; then
+              echo "### Cargo.lock drift (cargo fetch regenerated it)"
+              echo '```diff'
+              head -c 8000 diag/lockdiff.txt
+              echo ""
+              echo '```'
+              echo ""
+            fi
             if [ "$FMT" != 0 ]; then
               echo "### cargo fmt --check"
               echo '```'
