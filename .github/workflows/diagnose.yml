@@ -1,0 +1,165 @@
+name: Diagnose CI
+
+# On-demand diagnosis tool: runs the same checks as build.yml (fmt, clippy,
+# tests, release build) without fail-fast, then posts one sticky comment on the
+# branch's pull request with the full output. `fix-*` modes apply rustfmt or
+# `clippy --fix` and push the result back to the branch.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "diagnose = report only; fix-fmt = cargo fmt + push; fix-clippy = cargo clippy --fix + push"
+        required: true
+        default: diagnose
+        type: choice
+        options:
+          - diagnose
+          - fix-fmt
+          - fix-clippy
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install shader compiler & windowing headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            glslang-tools \
+            libvulkan-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libwayland-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Apply automatic fixes
+        if: inputs.mode != 'diagnose'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ "${{ inputs.mode }}" = "fix-fmt" ]; then
+            cargo fmt --all
+          else
+            cargo clippy --fix --locked --all-targets --allow-dirty --allow-staged -- -D warnings || true
+          fi
+          if git diff --quiet; then
+            echo "No changes produced."
+          else
+            git add -A
+            git commit -m "ci: apply ${{ inputs.mode }} fixes [skip ci]"
+            git push
+          fi
+
+      - name: Collect diagnosis
+        if: always()
+        run: |
+          mkdir -p diag
+          set +e
+          cargo fmt --all -- --check > diag/fmt.txt 2>&1; echo $? > diag/fmt.code
+          cargo clippy --locked --all-targets --message-format=short -- -D warnings > diag/clippy.txt 2>&1; echo $? > diag/clippy.code
+          cargo test --locked > diag/test.txt 2>&1; echo $? > diag/test.code
+          cargo build --release --locked --message-format=short > diag/build.txt 2>&1; echo $? > diag/build.code
+          set -e
+
+          FMT=$(cat diag/fmt.code)
+          CLIPPY=$(cat diag/clippy.code)
+          TEST=$(cat diag/test.code)
+          BUILD=$(cat diag/build.code)
+          status() { if [ "$1" = 0 ]; then echo "PASS"; else echo "FAIL"; fi; }
+
+          {
+            echo "<!-- cubicvk-diag -->"
+            echo "## CI diagnosis (mode: \`${{ inputs.mode }}\`)"
+            echo ""
+            echo "| check | result |"
+            echo "| --- | --- |"
+            echo "| \`cargo fmt --check\` | $(status "$FMT") |"
+            echo "| \`cargo clippy -D warnings\` | $(status "$CLIPPY") |"
+            echo "| \`cargo test\` | $(status "$TEST") |"
+            echo "| \`cargo build --release\` | $(status "$BUILD") |"
+            echo ""
+            if [ "$FMT" != 0 ]; then
+              echo "### cargo fmt --check"
+              echo '```'
+              head -c 12000 diag/fmt.txt
+              echo ""
+              echo '```'
+              echo ""
+            fi
+            echo "### cargo clippy -D warnings"
+            echo '```'
+            head -c 25000 diag/clippy.txt
+            echo ""
+            echo '```'
+            echo ""
+            if [ "$TEST" != 0 ]; then
+              echo "<details><summary>cargo test output (tail)</summary>"
+              echo ""
+              echo '```'
+              tail -c 8000 diag/test.txt
+              echo ""
+              echo '```'
+              echo ""
+              echo "</details>"
+              echo ""
+            fi
+            if [ "$BUILD" != 0 ]; then
+              echo "### cargo build --release"
+              echo '```'
+              head -c 10000 diag/build.txt
+              echo ""
+              echo '```'
+              echo ""
+            fi
+          } > diag/report.md
+
+          cat diag/report.md >> "$GITHUB_STEP_SUMMARY"
+
+          # Surface the first errors as annotations on the run.
+          {
+            grep -E '^src/.*: (error|warning)' diag/clippy.txt || true
+            grep -E '^src/.*: error' diag/build.txt || true
+          } | head -n 30 | while IFS= read -r line; do
+            line=${line//%/%25}
+            line=${line//$'\r'/%0D}
+            echo "::error::$line"
+          done
+          if [ "$FMT" != 0 ]; then
+            echo "::error::cargo fmt --check failed (diff in the job summary / PR comment)"
+          fi
+
+      - name: Post report to PR
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PR=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')
+          if [ -z "$PR" ]; then
+            echo "::notice::No open PR for $GITHUB_REF_NAME; report is in the job summary."
+            exit 0
+          fi
+          COMMENT_ID=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --jq '[.[] | select(.body | contains("<!-- cubicvk-diag -->"))][0].id // empty')
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" -F body=@diag/report.md --jq '.html_url'
+          else
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file diag/report.md
+          fi
