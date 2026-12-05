@@ -6,7 +6,6 @@ use glam::{IVec3, Vec3};
 
 use crate::prototype::{BlockRegistry, BlockShape};
 use crate::world::block::BlockId;
-use crate::world::chunk::world_to_chunk;
 use crate::world::raycast::RaycastHit;
 use crate::world::CubicWorld;
 
@@ -294,31 +293,6 @@ pub fn break_result(registry: &BlockRegistry, id: BlockId, data: u8, point: Vec3
     (BlockId::Air, 0)
 }
 
-/// World-space boxes of the cell `pos` (empty for air / unloaded fallback terrain).
-pub fn cell_boxes(world: &CubicWorld, pos: IVec3) -> [Option<Aabb>; 2] {
-    let id = world.get_block(pos);
-    if id == BlockId::Air {
-        return [None, None];
-    }
-    let proto = world.registry.get(id);
-    if proto.shape == BlockShape::Cube {
-        return [Some(Aabb::FULL), None];
-    }
-    shape_boxes(proto.shape, world.get_data(pos))
-}
-
-/// The cell coordinate a world position sits in (helper for collision scans).
-#[inline]
-pub fn cell_of(pos: Vec3) -> IVec3 {
-    pos.floor().as_ivec3()
-}
-
-/// Chunk coordinate of a cell (re-export for callers that only need the lookup key).
-#[inline]
-pub fn chunk_of(pos: IVec3) -> IVec3 {
-    world_to_chunk(pos)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,7 +342,7 @@ mod tests {
         assert_eq!(panel[0].max[1], 1.0);
 
         // Facing -Z hugs the far side of its cell: z in [0.5, 1].
-        let panel_n = boxes(BlockShape::Slab, SLAB_VERTICAL | 0);
+        let panel_n = boxes(BlockShape::Slab, SLAB_VERTICAL);
         assert_eq!(panel_n[0].min[2], 0.5);
         assert_eq!(panel_n[0].max[2], 1.0);
     }
@@ -384,7 +358,7 @@ mod tests {
         assert_eq!(stair[1].min[1], 0.5);
 
         // Upside-down: upper slab plus a lower step on the facing (+X) side.
-        let flipped = boxes(BlockShape::Stair, 3 | STAIR_UPSIDE_DOWN);
+        let flipped = boxes(BlockShape::Stair, 1 | STAIR_UPSIDE_DOWN);
         assert_eq!(flipped[0], Aabb::new([0.0, 0.5, 0.0], [1.0, 1.0, 1.0]));
         assert_eq!(flipped[1].min[0], 0.5);
         assert_eq!(flipped[1].max[1], 0.5);

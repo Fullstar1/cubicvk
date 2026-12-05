@@ -856,10 +856,7 @@ mod tests {
             &[],
             r##"{"blocks":[{"id":"t","name":"T","color":"#ffffff","texture":"../evil.png"}]}"##,
         );
-        let err = BlockRegistry::load_from_dir(&dir.0)
-            .err()
-            .unwrap()
-            .to_string();
+        let err = format!("{:#}", BlockRegistry::load_from_dir(&dir.0).err().unwrap());
         assert!(err.contains("plain .png file name"), "unexpected: {err}");
 
         dir.add(
@@ -868,10 +865,7 @@ mod tests {
             r##"{"blocks":[{"id":"t","name":"T","color":"#ffffff","texture":"big.png"}]}"##,
         );
         write_png(&dir.0.join("badtex/big.png"), 32, 32, [1, 2, 3, 4]);
-        let err = BlockRegistry::load_from_dir(&dir.0)
-            .err()
-            .unwrap()
-            .to_string();
+        let err = format!("{:#}", BlockRegistry::load_from_dir(&dir.0).err().unwrap());
         assert!(err.contains("must be 16x16"), "unexpected: {err}");
     }
 

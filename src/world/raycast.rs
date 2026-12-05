@@ -185,10 +185,12 @@ where
                     let min = cell_origin + Vec3::from(box_.min);
                     let max = cell_origin + Vec3::from(box_.max);
                     if let Some((t, n)) = ray_box(origin, dir, min, max) {
-                        if t >= dist - 1e-3 && t <= exit + 1e-3 && t <= max_distance {
-                            if best.is_none_or(|(bt, _)| t < bt) {
-                                best = Some((t, n));
-                            }
+                        if t >= dist - 1e-3
+                            && t <= exit + 1e-3
+                            && t <= max_distance
+                            && best.is_none_or(|(bt, _)| t < bt)
+                        {
+                            best = Some((t, n));
                         }
                     }
                 }

@@ -617,7 +617,7 @@ mod tests {
         round_trip(Message::ChunkData {
             coord: IVec3::new(1, -2, 3),
             blocks: (0..CHUNK_VOLUME as u16).map(BlockId).collect(),
-            data: (0..CHUNK_VOLUME as u8).collect(),
+            data: (0..CHUNK_VOLUME).map(|i| i as u8).collect(),
         });
         round_trip(Message::SyncDone);
         round_trip(Message::WorldReset { showcase: false });

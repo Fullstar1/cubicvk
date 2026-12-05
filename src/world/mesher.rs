@@ -334,6 +334,7 @@ fn face_hidden_by(
 
 /// Mesh one slab/stair cell from its boxes: border faces run the neighbour test,
 /// interior faces always emit. No AO on partials (flat `ao = 1.0`).
+#[allow(clippy::too_many_arguments)]
 fn emit_partial_cell<F, O>(
     registry: &BlockRegistry,
     prototype: &BlockPrototype,
