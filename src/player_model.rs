@@ -31,13 +31,7 @@ pub struct SkinLayers {
 /// textures of the shared texture array.
 pub fn skin_layers(block_layers: u32, player_id: u8) -> SkinLayers {
     let base = block_layers + (u32::from(player_id) % SKIN_VARIANTS) * SKIN_PARTS;
-    SkinLayers {
-        face: base,
-        hair: base + 1,
-        shirt: base + 2,
-        arm: base + 3,
-        leg: base + 4,
-    }
+    SkinLayers { face: base, hair: base + 1, shirt: base + 2, arm: base + 3, leg: base + 4 }
 }
 
 /// Orientation and walk cycle of one remote player.
@@ -230,11 +224,7 @@ mod tests {
     #[test]
     fn rig_spans_the_collision_height_and_is_centred_above_the_feet() {
         let skin = skin_layers(35, 3);
-        let pose = Pose {
-            yaw: 0.0,
-            pitch: 0.0,
-            swing: 0.0,
-        };
+        let pose = Pose { yaw: 0.0, pitch: 0.0, swing: 0.0 };
         let mut mesh = Vec::new();
         build_player_mesh(Vec3::new(10.0, 2.0, -3.0), &pose, &skin, &mut mesh);
         // 6 boxes x 6 faces x 6 vertices.

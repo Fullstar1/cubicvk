@@ -609,12 +609,7 @@ pub fn build_ui(
                 painter.text(x + pad, y + 112.0, "DISCOVERED SERVERS", 1.2, MUTED);
                 for (index, server) in servers.iter().enumerate().take(6) {
                     let ly = y + 134.0 + index as f32 * 18.0;
-                    let row = Rect {
-                        x: x + pad,
-                        y: ly - 2.0,
-                        w: w - pad * 2.0,
-                        h: 16.0,
-                    };
+                    let row = Rect { x: x + pad, y: ly - 2.0, w: w - pad * 2.0, h: 16.0 };
                     let hovered = painter
                         .hover
                         .is_some_and(|(hx, hy)| row.contains(hx, hy));
@@ -658,12 +653,7 @@ pub fn build_ui(
                 painter.button(button_rect(0, y + 296.0), "SCAN", UiAction::Scan, false);
                 painter.button(button_rect(1, y + 296.0), "CONNECT", UiAction::Connect, true);
                 painter.button(
-                    Rect {
-                        x: x + pad,
-                        y: y + 340.0,
-                        w: w - pad * 2.0,
-                        h: 36.0,
-                    },
+                    Rect { x: x + pad, y: y + 340.0, w: w - pad * 2.0, h: 36.0 },
                     "BACK",
                     UiAction::Back,
                     false,

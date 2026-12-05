@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Result};
 use glam::{IVec3, Vec3};
 
-use super::flush_outbox;
 use crate::net::protocol::{self, FrameBuffer, MAX_PLAYERS, Message};
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::CubicWorld;
+use super::flush_outbox;
 
 /// Everything the LAN server owns: its listening socket, connected peers, and the
 /// authoritative world it drives forward.

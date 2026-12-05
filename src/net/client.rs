@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Result};
 use glam::IVec3;
 
-use super::flush_outbox;
 use crate::net::protocol::{self, FrameBuffer, Message, SNAPSHOT_INTERVAL};
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::chunk::CHUNK_VOLUME;
 use crate::world::CubicWorld;
+use super::flush_outbox;
 
 /// Result of one client tick: what the UI/game should react to.
 pub struct ClientEvents {

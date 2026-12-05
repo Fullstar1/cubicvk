@@ -17,11 +17,13 @@ use anyhow::{bail, ensure, Result};
 
 use client::LanClient;
 use discovery::{Discovery, ServerInfo};
+use glam::{IVec3, Vec3};
 use host::LanHost;
+use self::protocol::FrameBuffer;
+
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::CubicWorld;
-use glam::{IVec3, Vec3};
 
 /// Reads whatever the non-blocking socket currently has into `inbox`. A clean EOF from the
 /// peer is reported as an error so the caller drops the connection.
@@ -117,12 +119,7 @@ impl LanSession {
         let address = host.local_addr();
         let mut beacon = Discovery::bind(crate::net::protocol::DISCOVERY_PORT)?;
         let _ = beacon.beacon(address, "PLAYER");
-        self.state = LanState::Hosting {
-            beacon_due: Instant::now(),
-            beacon,
-            host,
-            address,
-        };
+        self.state = LanState::Hosting { beacon_due: Instant::now(), beacon, host, address };
         self.status = format!("Hosting on {}", address);
         Ok(address)
     }

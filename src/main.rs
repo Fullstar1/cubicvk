@@ -425,11 +425,7 @@ impl App {
             } else {
                 0.0
             };
-            let pose = Pose {
-                yaw: info.yaw,
-                pitch: info.pitch,
-                swing,
-            };
+            let pose = Pose { yaw: info.yaw, pitch: info.pitch, swing };
             build_player_mesh(info.pos, &pose, &skin, &mut remote_vertices);
             remote_ranges.push((start, remote_vertices.len() as u32 - start));
         }
