@@ -27,7 +27,8 @@ A clean, modular Minecraft-inspired voxel game built from scratch in **Rust** us
 - `W A S D` — Move
 - `Mouse` — Look (click window to lock cursor)
 - `Space` — Jump (double-tap `Space` or press `F` to toggle Fly Mode)
-- `Shift` — Sprint (when walking) / Descend (when flying)
+- `Shift` — Crouch (camera lowers; grounded only) / Descend (when flying)
+- `Ctrl` — Sprint (when walking forward)
 - `Left Click` — Break targeted block
 - `Right Click` or `E` — Place selected block
 - `Middle Click` or `Q` — Pick targeted block
