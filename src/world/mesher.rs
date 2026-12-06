@@ -421,6 +421,40 @@ fn face_hidden_by(
     })
 }
 
+/// Texture coordinate of a partial box's face corner.
+///
+/// The face's unit UV is remapped onto the box's actual coordinates, so a
+/// smaller face keeps the texture's native resolution and shows only the slice
+/// it covers: a half-height slab face crops the texture to its half instead of
+/// stretching the whole image onto it.
+pub(crate) fn face_uv(
+    face: &FaceDef,
+    index: usize,
+    corner: [i32; 3],
+    coords: [f32; 3],
+) -> [f32; 2] {
+    let mut uv = [0.0f32; 2];
+    for k in 0..2 {
+        // Which tangent this UV component follows: `t_axes` is only the pair of
+        // face tangents, not necessarily u then v, so pick the axis the corner
+        // values are actually consistent with.
+        let t = [face.t_axes[0], face.t_axes[1]]
+            .into_iter()
+            .find(|&t| {
+                let comp = |c: usize| face.uvs[c][k];
+                let tang = |c: usize| face.corners[c][t];
+                (0..4).all(|a| (0..4).all(|b| tang(a) != tang(b) || comp(a) == comp(b)))
+            })
+            .unwrap_or(face.t_axes[k]);
+        uv[k] = if face.uvs[index][k] == corner[t] as f32 {
+            coords[t]
+        } else {
+            1.0 - coords[t]
+        };
+    }
+    uv
+}
+
 /// Mesh one slab/stair cell from its boxes: border faces run the neighbour test,
 /// interior faces always emit. Corners get the same geometry-aware AO as full
 /// cubes, so partial blocks shade like everything around them.
@@ -505,7 +539,7 @@ fn emit_partial_cell<F, O>(
                 ao_levels[c] = ao;
                 verts.push(VoxelVertex {
                     pos: [origin[0] + px, origin[1] + py, origin[2] + pz],
-                    uv: face.uvs[c],
+                    uv: face_uv(face, c, corner, [px, py, pz]),
                     layer,
                     packed_face,
                     ao: AO_CURVE[ao],
@@ -540,6 +574,35 @@ fn emit_partial_cell<F, O>(
 mod tests {
     use super::*;
     use crate::world::chunk::flat_terrain_block;
+
+    #[test]
+    fn partial_faces_crop_the_texture_instead_of_stretching() {
+        // A bottom slab's side face is half a cell tall: it must show half of
+        // the texture at native resolution, never the whole image squeezed
+        // onto the smaller face.
+        let bottom = Aabb::new([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]);
+        let face = &FACES[2]; // +X: tangents (y, z)
+        let mut along_u = Vec::new();
+        let mut along_v = Vec::new();
+        for (i, &corner) in face.corners.iter().enumerate() {
+            let coords = [
+                if corner[0] == 1 { bottom.max[0] } else { bottom.min[0] },
+                if corner[1] == 1 { bottom.max[1] } else { bottom.min[1] },
+                if corner[2] == 1 { bottom.max[2] } else { bottom.min[2] },
+            ];
+            let uv = face_uv(face, i, corner, coords);
+            along_u.push(uv[0]);
+            along_v.push(uv[1]);
+        }
+        along_u.sort_by(|a, b| a.total_cmp(b));
+        along_u.dedup();
+        along_v.sort_by(|a, b| a.total_cmp(b));
+        along_v.dedup();
+        // u runs along z across the whole texture; v runs along the cropped
+        // height and shows only the half the face covers.
+        assert_eq!(along_u, vec![0.0, 1.0], "width axis stays full");
+        assert_eq!(along_v, vec![0.5, 1.0], "height axis crops to its half");
+    }
 
     #[test]
     fn sky_and_sealed_stone_chunks_produce_zero_triangles() {

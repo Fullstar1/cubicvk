@@ -23,7 +23,7 @@ use crate::vulkan::texture::TextureArray;
 use crate::world::chunk::{world_to_chunk, CHUNK_SIZE_I32};
 use crate::world::mesher::{ChunkMeshData, VoxelVertex};
 use crate::world::raycast::RaycastHit;
-use crate::world::shape::{convex_hull_edges, shape_boxes};
+use crate::world::shape::{outline_edges, shape_boxes};
 use crate::world::CubicWorld;
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -762,9 +762,10 @@ fn build_overlay_lines(
 ) -> Vec<LineVertex> {
     let mut lines = Vec::with_capacity(256);
 
-    // Targeted block wireframe: the convex hull of the shape's boxes — one
-    // connected outline for any geometry (a stair reads as a single wedge, not two
-    // stacked boxes). The orange "ghost block" preview is gone by request.
+    // Targeted block wireframe: the visible edges of the shape's boxes — one
+    // connected outline that follows the real profile (a stair outlines its
+    // steps, not a smooth wedge). The orange "ghost block" preview is gone
+    // by request.
     if let Some(h) = hit {
         let origin = h.block.as_vec3();
         let target_id = world.get_block(h.block);
@@ -773,8 +774,8 @@ fn build_overlay_lines(
             .into_iter()
             .flatten()
             .collect();
-        let edges = convex_hull_edges(boxes.iter().copied());
-        // Outset every hull vertex away from the shape's centre so the lines never
+        let edges = outline_edges(boxes.iter().copied());
+        // Outset every outline vertex away from the shape's centre so the lines never
         // z-fight the faces they outline.
         let mut centre = [0.0f32; 3];
         for b in &boxes {

@@ -7,7 +7,7 @@ use glam::Vec3;
 
 use crate::player::PLAYER_HEIGHT;
 use crate::prototype::BlockShape;
-use crate::world::mesher::{FaceDef, VoxelVertex, FACES};
+use crate::world::mesher::{face_uv, FaceDef, VoxelVertex, FACES};
 use crate::world::shape::shape_boxes;
 
 /// Texture layers per skin: face, hair, shirt, arm, leg.
@@ -251,7 +251,7 @@ pub fn build_hand_mesh(
                 let world = center + right * lx + up * ly + back * lz;
                 out.push(VoxelVertex {
                     pos: [world.x, world.y, world.z],
-                    uv: face.uvs[index],
+                    uv: face_uv(face, index, corner, [unit(0), unit(1), unit(2)]),
                     layer: layer as f32,
                     packed_face: packed,
                     ao: 1.0,
