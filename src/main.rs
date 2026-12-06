@@ -31,7 +31,7 @@ use crate::vulkan::VulkanRenderer;
 use crate::world::chunk::world_to_chunk;
 use crate::world::mesher::{mesh_cubic_chunk, VoxelVertex};
 use crate::world::raycast::{raycast_voxel, RaycastHit};
-use crate::world::shape::{break_result, placement_for};
+use crate::world::shape::{break_result, placement_for, representative_data};
 use crate::world::CubicWorld;
 
 /// Fixed simulation tick. Rendering runs at the display rate and interpolates between ticks.
@@ -364,7 +364,7 @@ impl App {
             " | Click to lock mouse"
         };
         window.set_title(&format!(
-            "CUBICVK — {} FPS | 16³ Chunk ({},{},{}) | GPU {}/{} | [{}: {}] | {}{}{}",
+            "FACET — {} FPS | 16³ Chunk ({},{},{}) | GPU {}/{} | [{}: {}] | {}{}{}",
             self.fps,
             c.x,
             c.y,
@@ -468,9 +468,20 @@ impl App {
         // same rigs through the opaque voxel pipeline.
         if self.screen == UiScreen::Playing {
             let selected = self.player.selected_block(&self.registry);
-            let layer = self.registry.get(selected).face_layer(0);
-            let (start, len) =
-                build_hand_mesh(view.eye_pos(), view.look_dir(), layer, &mut remote_vertices);
+            let proto = self.registry.get(selected);
+            let layers = [
+                proto.face_layer(0),
+                proto.face_layer(1),
+                proto.face_layer(2),
+            ];
+            let (start, len) = build_hand_mesh(
+                view.eye_pos(),
+                view.look_dir(),
+                layers,
+                proto.shape,
+                representative_data(proto.shape),
+                &mut remote_vertices,
+            );
             remote_ranges.push((start, len));
         }
         if let Some(renderer) = self.renderer.as_mut() {
@@ -486,6 +497,25 @@ impl App {
 
         if let Some(window) = &self.window {
             let size = window.inner_size();
+            // Remote-player name tags, projected to pixels for the HUD.
+            let screen_size = [size.width as f32, size.height as f32];
+            let aspect = screen_size[0] / screen_size[1].max(1.0);
+            let mut nametags: Vec<(f32, f32, String)> = Vec::new();
+            if self.screen == UiScreen::Playing {
+                for info in self.lan.remote_players(Instant::now()) {
+                    let Some(name) = self.lan.player_name(info.id) else {
+                        continue;
+                    };
+                    let head = info.pos + Vec3::new(0.0, 2.05, 0.0);
+                    if let Some([x, y]) = view.project_to_screen(aspect, head, screen_size) {
+                        let in_x = (-90.0..screen_size[0] + 90.0).contains(&x);
+                        let in_y = (-50.0..screen_size[1] + 50.0).contains(&y);
+                        if in_x && in_y {
+                            nametags.push((x, y, name));
+                        }
+                    }
+                }
+            }
             let hud = build_ui(
                 size.width,
                 size.height,
@@ -504,6 +534,7 @@ impl App {
                         .map_or(0, VulkanRenderer::active_gpu_chunks),
                     show_grid: self.show_chunk_grid,
                     lan: &self.lan,
+                    nametags,
                 },
             );
             if let Some(renderer) = &mut self.renderer {
@@ -513,6 +544,7 @@ impl App {
                     &view,
                     self.current_hit,
                     self.show_chunk_grid,
+                    self.player.selected_block(&self.registry),
                     &hud,
                 ) {
                     log::error!("Vulkan render error: {err:#}");
@@ -708,7 +740,7 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("CUBICVK — Rust + Vulkan (16³ Cubic Chunks)")
+            .with_title("FACET — Rust + Vulkan (16³ Cubic Chunks)")
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
         let window = event_loop
             .create_window(attrs)

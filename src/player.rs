@@ -17,6 +17,9 @@ pub const EYE_HEIGHT: f32 = 1.62;
 pub const REACH_DISTANCE: f32 = 7.2;
 
 const GRAVITY: f32 = 26.0;
+/// Auto step-up: the tallest ledge the player walks over without jumping
+/// (half a block: slabs and stair risers).
+const STEP_HEIGHT: f32 = 0.5;
 const JUMP_SPEED: f32 = 8.9;
 const WALK_SPEED: f32 = 5.4;
 const SPRINT_SPEED: f32 = 8.4;
@@ -61,6 +64,18 @@ impl Player {
 
     pub fn eye_pos(&self) -> Vec3 {
         self.pos + Vec3::new(0.0, EYE_HEIGHT, 0.0)
+    }
+
+    /// Project a world point to physical pixels through this camera's Vulkan
+    /// view-projection (the same convention the HUD shader uses: `0,0` top-left).
+    /// `None` when the point sits behind the camera.
+    pub fn project_to_screen(&self, aspect: f32, world: Vec3, size: [f32; 2]) -> Option<[f32; 2]> {
+        let clip = self.view_proj_vulkan(aspect) * Vec4::new(world.x, world.y, world.z, 1.0);
+        if clip.w <= 1e-4 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        Some([(ndc.x * 0.5 + 0.5) * size[0], (ndc.y * 0.5 + 0.5) * size[1]])
     }
 
     pub fn look_dir(&self) -> Vec3 {
@@ -169,6 +184,26 @@ impl Player {
                         }
                     }
                 }
+            }
+        }
+        false
+    }
+
+    /// Walk up a ledge no taller than `STEP_HEIGHT` when a horizontal move is
+    /// blocked: retry the same move raised by the smallest clearance that fits,
+    /// scanning in `1/16 m` increments. Only while grounded — jumping into a wall
+    /// never teleports upward, and a low ceiling keeps the step from fitting.
+    fn step_up(&mut self, world: &CubicWorld, blocked: Vec3) -> bool {
+        if !self.grounded || self.flying {
+            return false;
+        }
+        const INCREMENTS: u32 = 8;
+        for i in 1..=INCREMENTS {
+            let lift = i as f32 * (STEP_HEIGHT / INCREMENTS as f32);
+            let candidate = Vec3::new(blocked.x, self.pos.y + lift, blocked.z);
+            if !Self::collides_at(world, candidate) {
+                self.pos = candidate;
+                return true;
             }
         }
         false
@@ -345,18 +380,19 @@ impl Player {
             self.vel.y = (self.vel.y - GRAVITY * dt).max(-48.0);
         }
 
-        // Axis-separated AABB resolution
+        // Axis-separated AABB resolution, with a half-block step-up assist: walking
+        // into a slab or a stair riser climbs it instead of stopping.
         let try_x = Vec3::new(self.pos.x + self.vel.x * dt, self.pos.y, self.pos.z);
         if !Self::collides_at(world, try_x) {
             self.pos.x = try_x.x;
-        } else {
+        } else if !self.step_up(world, try_x) {
             self.vel.x = 0.0;
         }
 
         let try_z = Vec3::new(self.pos.x, self.pos.y, self.pos.z + self.vel.z * dt);
         if !Self::collides_at(world, try_z) {
             self.pos.z = try_z.z;
-        } else {
+        } else if !self.step_up(world, try_z) {
             self.vel.z = 0.0;
         }
 
@@ -414,5 +450,142 @@ impl Frustum {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prototype::BlockRegistry;
+    use crate::world::block::BlockId;
+    use crate::world::shape::SLAB_BOTTOM;
+    use std::sync::Arc;
+
+    fn world_with_ground(cells: &[IVec3]) -> CubicWorld {
+        let mut world = CubicWorld::new(false, Arc::new(BlockRegistry::builtin()));
+        for &cell in cells {
+            world.set_block(cell, BlockId::Grass, false);
+        }
+        world
+    }
+
+    fn walking(yaw: f32) -> (HashSet<KeyCode>, Player) {
+        let mut keys = HashSet::new();
+        keys.insert(KeyCode::KeyW);
+        let mut player = Player::new();
+        player.yaw = yaw;
+        player.grounded = true;
+        (keys, player)
+    }
+
+    #[test]
+    fn walking_into_a_slab_climbs_it_without_jumping() {
+        let mut world = world_with_ground(&[
+            IVec3::new(0, 0, 0),
+            IVec3::new(1, 0, 0),
+            IVec3::new(2, 0, 0),
+            IVec3::new(3, 0, 0),
+        ]);
+        world.set_block_data(IVec3::new(1, 1, 0), BlockId::Slab, SLAB_BOTTOM, false);
+        let (keys, mut player) = walking(std::f32::consts::FRAC_PI_2); // forward = +X
+        player.pos = Vec3::new(0.5, 1.01, 0.5);
+        let mut peak = player.pos.y;
+        for _ in 0..120 {
+            player.step(1.0 / 60.0, &keys, &world);
+            peak = peak.max(player.pos.y);
+        }
+        assert!(
+            player.pos.x > 1.2,
+            "walked over the slab, x = {}",
+            player.pos.x
+        );
+        assert!(peak > 1.4, "stepped onto the slab, peak y = {peak}");
+    }
+
+    #[test]
+    fn walking_into_a_full_block_does_not_step_up() {
+        let mut world = world_with_ground(&[
+            IVec3::new(0, 0, 0),
+            IVec3::new(1, 0, 0),
+            IVec3::new(2, 0, 0),
+        ]);
+        world.set_block(IVec3::new(1, 1, 0), BlockId::Stone, false);
+        let (keys, mut player) = walking(std::f32::consts::FRAC_PI_2); // forward = +X
+        player.pos = Vec3::new(0.5, 1.01, 0.5);
+        let mut peak = player.pos.y;
+        for _ in 0..60 {
+            player.step(1.0 / 60.0, &keys, &world);
+            peak = peak.max(player.pos.y);
+        }
+        assert!(
+            player.pos.x < 1.0,
+            "must stay in front of the wall, x = {}",
+            player.pos.x
+        );
+        assert!(
+            peak < 1.2,
+            "must not teleport onto the wall, peak y = {peak}"
+        );
+    }
+
+    #[test]
+    fn stairs_can_be_climbed_from_the_front_in_two_half_block_steps() {
+        let mut world = world_with_ground(&[
+            IVec3::new(0, 0, 1),
+            IVec3::new(0, 0, 0),
+            IVec3::new(0, 0, -1),
+            IVec3::new(0, 0, -2),
+        ]);
+        // data 0: ascends toward -Z, so the player walks north (yaw = 0).
+        world.set_block_data(IVec3::new(0, 1, 0), BlockId::Stairs, 0, false);
+        let (keys, mut player) = walking(0.0);
+        player.pos = Vec3::new(0.5, 1.01, 1.5);
+        let mut peak = player.pos.y;
+        for _ in 0..180 {
+            player.step(1.0 / 60.0, &keys, &world);
+            peak = peak.max(player.pos.y);
+        }
+        assert!(
+            player.pos.z < 0.5,
+            "walked up and past the stair, z = {}",
+            player.pos.z
+        );
+        assert!(peak > 1.9, "reached the upper tread, peak y = {peak}");
+    }
+
+    #[test]
+    fn nametag_projection_maps_world_points_to_pixels_and_hides_what_is_behind() {
+        let mut player = Player::new();
+        player.pos = Vec3::new(0.0, 1.0, 0.0);
+        player.yaw = 0.0; // looking down -Z
+        player.pitch = 0.0;
+        let size = [1280.0, 720.0];
+        let aspect = 16.0 / 9.0;
+        let eye_ahead = Vec3::new(0.0, 1.0 + EYE_HEIGHT, -5.0); // straight ahead at eye height
+        let centre = player
+            .project_to_screen(aspect, eye_ahead, size)
+            .expect("in front of the camera");
+        assert!(
+            (centre[0] - 640.0).abs() < 1.0 && (centre[1] - 360.0).abs() < 1.0,
+            "eye-level point ahead lands at the screen centre, got {centre:?}"
+        );
+        let above = player
+            .project_to_screen(aspect, eye_ahead + Vec3::Y, size)
+            .unwrap();
+        let below = player
+            .project_to_screen(aspect, eye_ahead - Vec3::Y, size)
+            .unwrap();
+        assert!(
+            above[1] < centre[1],
+            "higher world points draw higher on screen"
+        );
+        assert!(
+            below[1] > centre[1],
+            "lower world points draw lower on screen"
+        );
+        let behind = player
+            .project_to_screen(aspect, Vec3::new(0.0, 1.0, 5.0), size)
+            .is_none();
+        assert!(behind, "points behind the camera are hidden");
     }
 }

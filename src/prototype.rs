@@ -24,12 +24,13 @@ pub enum Pattern {
 }
 
 /// Which geometry a prototype's `data` byte selects (see `world::shape`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BlockShape {
     #[default]
     Cube,
     Slab,
-    Stair,
+    Stairs,
 }
 
 #[derive(Debug)]
@@ -128,6 +129,10 @@ struct BlockSpec {
     /// replaces the procedural pattern for this block.
     #[serde(default)]
     texture: Option<String>,
+    /// Geometry: full cube (default), half-height slab, or stairs. The engine picks
+    /// which half / which way the block faces when it is placed.
+    #[serde(default)]
+    shape: BlockShape,
 }
 
 impl BlockRegistry {
@@ -264,7 +269,7 @@ impl BlockRegistry {
         }
         registry.prototypes[BlockId::Log.0 as usize].oriented = true;
         registry.prototypes[BlockId::Slab.0 as usize].shape = BlockShape::Slab;
-        registry.prototypes[BlockId::Stairs.0 as usize].shape = BlockShape::Stair;
+        registry.prototypes[BlockId::Stairs.0 as usize].shape = BlockShape::Stairs;
         debug_assert_eq!(registry.id("cubicvk:air"), Some(BlockId::Air));
         registry
     }
@@ -358,6 +363,9 @@ impl BlockRegistry {
             validate_id(group_ns)?;
             validate_id(group_name)?;
         }
+        if spec.shape != BlockShape::Cube && spec.connect_group.is_some() {
+            bail!("{key}: connect_group requires a cube shape (glass slabs are not supported)");
+        }
         if let Some(rel) = &spec.texture {
             if rel.is_empty()
                 || rel.contains('/')
@@ -405,7 +413,7 @@ impl BlockRegistry {
             connected_start: spec.connect_group.as_ref().map(|_| next + 1),
             connect_group: spec.connect_group,
             pattern: spec.pattern,
-            shape: BlockShape::Cube,
+            shape: spec.shape,
             oriented: false,
             texture_rgba,
             mod_owned: true,
@@ -509,7 +517,9 @@ impl BlockRegistry {
     /// The directory checked at startup, first beside the executable (release archives),
     /// then in the current working directory (`cargo run`), or via an explicit env override.
     pub fn discover_mods_dir() -> PathBuf {
-        if let Some(path) = std::env::var_os("CUBICVK_MODS_DIR") {
+        let env_mods =
+            std::env::var_os("FACET_MODS_DIR").or_else(|| std::env::var_os("CUBICVK_MODS_DIR"));
+        if let Some(path) = env_mods {
             return PathBuf::from(path);
         }
         let beside_exe = std::env::current_exe()
@@ -845,6 +855,49 @@ mod tests {
             reg.content_hash(),
             reg2.content_hash(),
             "texture bytes must feed the content hash"
+        );
+    }
+
+    #[test]
+    fn mod_blocks_can_declare_slab_and_stairs_shapes() {
+        let dir = TestMods::new();
+        dir.add(
+            "shapes",
+            &[],
+            r##"{"blocks":[
+                {"id":"pavement","name":"Pavement","color":"#8a8f99","shape":"slab"},
+                {"id":"step","name":"Step","color":"#b06a3c","shape":"stairs"}
+            ]}"##,
+        );
+        let reg = BlockRegistry::load_from_dir(&dir.0).unwrap();
+        assert_eq!(
+            reg.get(reg.id("shapes:pavement").unwrap()).shape,
+            BlockShape::Slab
+        );
+        assert_eq!(
+            reg.get(reg.id("shapes:step").unwrap()).shape,
+            BlockShape::Stairs
+        );
+        // A cube stays the default when no shape key is present.
+        assert_eq!(
+            reg.get(reg.id("cubicvk:grass").unwrap()).shape,
+            BlockShape::Cube
+        );
+    }
+
+    #[test]
+    fn connected_glass_may_not_use_a_non_cube_shape() {
+        let dir = TestMods::new();
+        dir.add(
+            "shapes",
+            &[],
+            r##"{"blocks":[{"id":"pane","name":"Pane","color":"#99d9ff","transparent":true,
+                "shape":"slab","connect_group":"shapes:pane"}]}"##,
+        );
+        let err = format!("{:#}", BlockRegistry::load_from_dir(&dir.0).err().unwrap());
+        assert!(
+            err.contains("connect_group requires a cube shape"),
+            "unexpected: {err}"
         );
     }
 

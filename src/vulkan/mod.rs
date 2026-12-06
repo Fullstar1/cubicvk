@@ -20,9 +20,11 @@ use crate::vulkan::context::VkContext;
 use crate::vulkan::pipeline::{LineVertex, Pipelines, VoxelPushConstants};
 use crate::vulkan::swapchain::{create_render_pass, SurfaceFormats, SwapchainBundle};
 use crate::vulkan::texture::TextureArray;
+use crate::world::block::BlockId;
 use crate::world::chunk::{world_to_chunk, CHUNK_SIZE_I32};
 use crate::world::mesher::{ChunkMeshData, VoxelVertex};
 use crate::world::raycast::RaycastHit;
+use crate::world::shape::{placement_for, shape_boxes};
 use crate::world::CubicWorld;
 
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -361,6 +363,7 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         window: &Window,
@@ -368,6 +371,7 @@ impl VulkanRenderer {
         player: &Player,
         hit: Option<RaycastHit>,
         show_chunk_grid: bool,
+        selected: BlockId,
         hud: &UiFrame,
     ) -> Result<()> {
         let size = window.inner_size();
@@ -424,7 +428,14 @@ impl VulkanRenderer {
         let frustum = Frustum::from_view_proj(view_proj);
         let eye = player.eye_pos();
 
-        let lines = build_overlay_lines(world, &self.chunk_meshes, player, hit, show_chunk_grid);
+        let lines = build_overlay_lines(
+            world,
+            &self.chunk_meshes,
+            player,
+            hit,
+            show_chunk_grid,
+            selected,
+        );
         self.ensure_line_capacity(frame, lines.len())?;
         if !lines.is_empty() {
             self.frames[frame]
@@ -728,25 +739,45 @@ fn build_overlay_lines(
     player: &Player,
     hit: Option<RaycastHit>,
     show_grid: bool,
+    selected: BlockId,
 ) -> Vec<LineVertex> {
     let mut lines = Vec::with_capacity(256);
 
-    // Targeted block wireframe + orange placement preview outline.
+    // Targeted block wireframe: one box per shape box so slabs and stairs show their
+    // real silhouette instead of a full cube. Orange placement preview: the boxes of
+    // the block that would actually be placed in the target cell.
     if let Some(h) = hit {
-        let b = h.block.as_vec3();
-        push_box(
-            &mut lines,
-            b - Vec3::splat(0.004),
-            b + Vec3::splat(1.004),
-            [0.06, 0.09, 0.14, 0.9],
-        );
-        let p = (h.block + h.normal).as_vec3();
-        push_box(
-            &mut lines,
-            p + Vec3::splat(0.04),
-            p + Vec3::splat(0.96),
-            [1.0, 0.54, 0.18, 0.36],
-        );
+        let origin = h.block.as_vec3();
+        let target_id = world.get_block(h.block);
+        let target_proto = world.registry.get(target_id);
+        for box_ in shape_boxes(target_proto.shape, world.get_data(h.block))
+            .into_iter()
+            .flatten()
+        {
+            let min = origin + Vec3::from(box_.min) - Vec3::splat(0.004);
+            let max = origin + Vec3::from(box_.max) + Vec3::splat(0.004);
+            push_box(&mut lines, min, max, [0.06, 0.09, 0.14, 0.9]);
+        }
+        let placement = placement_for(world, &h, player.pos, selected);
+        let (cell, data) = placement.unwrap_or((h.block + h.normal, 0));
+        let preview_proto = world.registry.get(selected);
+        let boxes = if placement.is_some() {
+            shape_boxes(preview_proto.shape, data)
+        } else {
+            [Some(crate::world::shape::Aabb::FULL), None]
+        };
+        for box_ in boxes.into_iter().flatten() {
+            let mut min = cell.as_vec3() + Vec3::from(box_.min);
+            let mut max = cell.as_vec3() + Vec3::from(box_.max);
+            // Keep the preview slightly inside the shape, like the old full-cell box.
+            for axis in 0..3 {
+                if max[axis] - min[axis] > 0.1 {
+                    min[axis] += 0.04;
+                    max[axis] -= 0.04;
+                }
+            }
+            push_box(&mut lines, min, max, [1.0, 0.54, 0.18, 0.36]);
+        }
     }
 
     // [G] 16x16x16 cubic chunk wireframe grid with orange remesh flashes.

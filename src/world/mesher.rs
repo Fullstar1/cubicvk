@@ -91,6 +91,113 @@ pub(crate) const FACES: [FaceDef; 6] = [
 
 const AO_CURVE: [f32; 4] = [0.46, 0.67, 0.84, 1.0];
 
+/// Geometry-aware ambient-occlusion occluder test: does opaque geometry contain
+/// this world-space point? Full cubes fill their cell; slabs and stairs only
+/// occlude where their boxes actually are, so a neighbour's unused half never
+/// darkens our corners (and a partial's own faces get real shading instead of
+/// flat light). `base` converts world points into `get`/`get_data`'s chunk-local
+/// frame; outside this chunk the data byte is unknown, so a partial neighbour
+/// conservatively counts as a full cube, matching the old cell-based behaviour
+/// on chunk borders.
+fn ao_occluded<F, O>(
+    registry: &BlockRegistry,
+    get: &F,
+    get_data: &O,
+    base: IVec3,
+    point: [f32; 3],
+) -> bool
+where
+    F: Fn(i32, i32, i32) -> BlockId,
+    O: Fn(i32, i32, i32) -> Option<u8>,
+{
+    let floor = [point[0].floor(), point[1].floor(), point[2].floor()];
+    let cell = [
+        floor[0] as i32 - base.x,
+        floor[1] as i32 - base.y,
+        floor[2] as i32 - base.z,
+    ];
+    let id = get(cell[0], cell[1], cell[2]);
+    if id == BlockId::Air || !registry.is_opaque(id) {
+        return false;
+    }
+    let proto = registry.get(id);
+    if proto.shape == BlockShape::Cube {
+        return true;
+    }
+    let Some(data) = get_data(cell[0], cell[1], cell[2]) else {
+        return true;
+    };
+    let local = [
+        point[0] - floor[0],
+        point[1] - floor[1],
+        point[2] - floor[2],
+    ];
+    for box_ in shape_boxes(proto.shape, data).into_iter().flatten() {
+        if (box_.min[0]..box_.max[0]).contains(&local[0])
+            && (box_.min[1]..box_.max[1]).contains(&local[1])
+            && (box_.min[2]..box_.max[2]).contains(&local[2])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classic three-sample corner AO, evaluated against real geometry. Sample points
+/// sit just off the face plane (`D`) and are biased off cell seams (`BIAS`) so a
+/// corner landing exactly on a cell boundary tests the neighbour cell the old
+/// cell-based formula used — for all-cube worlds the result is identical.
+fn corner_ao<F, O>(
+    registry: &BlockRegistry,
+    get: &F,
+    get_data: &O,
+    base: IVec3,
+    face: &FaceDef,
+    corner: [i32; 3],
+    corner_pos: [f32; 3],
+) -> usize
+where
+    F: Fn(i32, i32, i32) -> BlockId,
+    O: Fn(i32, i32, i32) -> Option<u8>,
+{
+    const D: f32 = 0.06;
+    const BIAS: f32 = 0.002;
+    let [a1, a2] = face.t_axes;
+    let s1 = if corner[a1] == 1 { 1.0 } else { -1.0 };
+    let s2 = if corner[a2] == 1 { 1.0 } else { -1.0 };
+    let mut d1 = [0.0f32; 3];
+    d1[a1] = s1 * D;
+    let mut d2 = [0.0f32; 3];
+    d2[a2] = s2 * D;
+    let n = face.normal;
+    let nd = [n[0] as f32 * D, n[1] as f32 * D, n[2] as f32 * D];
+    let mut q1 = [
+        corner_pos[0] + nd[0] + d1[0],
+        corner_pos[1] + nd[1] + d1[1],
+        corner_pos[2] + nd[2] + d1[2],
+    ];
+    q1[a2] += if corner[a2] == 1 { -BIAS } else { BIAS };
+    let mut q2 = [
+        corner_pos[0] + nd[0] + d2[0],
+        corner_pos[1] + nd[1] + d2[1],
+        corner_pos[2] + nd[2] + d2[2],
+    ];
+    q2[a1] += if corner[a1] == 1 { -BIAS } else { BIAS };
+    let q3 = [
+        corner_pos[0] + nd[0] + d1[0] + d2[0],
+        corner_pos[1] + nd[1] + d1[1] + d2[1],
+        corner_pos[2] + nd[2] + d1[2] + d2[2],
+    ];
+    let o1 = usize::from(ao_occluded(registry, get, get_data, base, q1));
+    let o2 = usize::from(ao_occluded(registry, get, get_data, base, q2));
+    if o1 == 1 && o2 == 1 {
+        0
+    } else {
+        let oc = usize::from(ao_occluded(registry, get, get_data, base, q3));
+        3 - (o1 + o2 + oc)
+    }
+}
+
 pub fn mesh_cubic_chunk<F, O>(
     registry: &BlockRegistry,
     chunk: &CubicChunk,
@@ -173,6 +280,7 @@ where
                         registry,
                         prototype,
                         data,
+                        base,
                         [wx, wy, wz],
                         (lx, ly, lz),
                         &get,
@@ -225,42 +333,23 @@ where
                     let packed_face = (fi + if is_emissive { 8 } else { 0 }) as f32;
                     let base_v = verts.len() as u32;
                     let mut ao_levels = [3usize; 4];
-                    let [a1, a2] = face.t_axes;
 
                     for c in 0..4 {
                         let corner = face.corners[c];
                         let ao = if !is_glass && !is_emissive {
-                            let s1 = if corner[a1] == 1 { 1 } else { -1 };
-                            let s2 = if corner[a2] == 1 { 1 } else { -1 };
-                            let mut d1 = [0i32; 3];
-                            let mut d2 = [0i32; 3];
-                            d1[a1] = s1;
-                            d2[a2] = s2;
-
-                            let o1 = usize::from(registry.is_opaque(get(
-                                lx + nx + d1[0],
-                                ly + ny + d1[1],
-                                lz + nz + d1[2],
-                            )));
-                            let o2 = usize::from(registry.is_opaque(get(
-                                lx + nx + d2[0],
-                                ly + ny + d2[1],
-                                lz + nz + d2[2],
-                            )));
-                            let oc = if o1 == 1 && o2 == 1 {
-                                1
-                            } else {
-                                usize::from(registry.is_opaque(get(
-                                    lx + nx + d1[0] + d2[0],
-                                    ly + ny + d1[1] + d2[1],
-                                    lz + nz + d1[2] + d2[2],
-                                )))
-                            };
-                            if o1 == 1 && o2 == 1 {
-                                0
-                            } else {
-                                3 - (o1 + o2 + oc)
-                            }
+                            corner_ao(
+                                registry,
+                                &get,
+                                &get_data,
+                                base,
+                                face,
+                                corner,
+                                [
+                                    wx + corner[0] as f32,
+                                    wy + corner[1] as f32,
+                                    wz + corner[2] as f32,
+                                ],
+                            )
                         } else {
                             3
                         };
@@ -333,12 +422,14 @@ fn face_hidden_by(
 }
 
 /// Mesh one slab/stair cell from its boxes: border faces run the neighbour test,
-/// interior faces always emit. No AO on partials (flat `ao = 1.0`).
+/// interior faces always emit. Corners get the same geometry-aware AO as full
+/// cubes, so partial blocks shade like everything around them.
 #[allow(clippy::too_many_arguments)]
 fn emit_partial_cell<F, O>(
     registry: &BlockRegistry,
     prototype: &BlockPrototype,
     data: u8,
+    base: IVec3,
     origin: [f32; 3],
     local: (i32, i32, i32),
     get: &F,
@@ -380,6 +471,7 @@ fn emit_partial_cell<F, O>(
             let packed_face = (fi + if prototype.emissive { 8 } else { 0 }) as f32;
             let layer = prototype.face_layer(fi) as f32;
             let base_v = verts.len() as u32;
+            let mut ao_levels = [3usize; 4];
             for c in 0..4 {
                 let corner = face.corners[c];
                 let px = if corner[0] == 1 {
@@ -397,22 +489,49 @@ fn emit_partial_cell<F, O>(
                 } else {
                     box_.min[2]
                 };
+                let ao = if !prototype.transparent && !prototype.emissive {
+                    corner_ao(
+                        registry,
+                        get,
+                        get_data,
+                        base,
+                        face,
+                        corner,
+                        [origin[0] + px, origin[1] + py, origin[2] + pz],
+                    )
+                } else {
+                    3
+                };
+                ao_levels[c] = ao;
                 verts.push(VoxelVertex {
                     pos: [origin[0] + px, origin[1] + py, origin[2] + pz],
                     uv: face.uvs[c],
                     layer,
                     packed_face,
-                    ao: 1.0,
+                    ao: AO_CURVE[ao],
                 });
             }
-            indices.extend_from_slice(&[
-                base_v,
-                base_v + 1,
-                base_v + 2,
-                base_v,
-                base_v + 2,
-                base_v + 3,
-            ]);
+            // Flip the diagonal to prevent AO interpolation anisotropy (uniform AO
+            // keeps the original winding).
+            if ao_levels[0] + ao_levels[2] < ao_levels[1] + ao_levels[3] {
+                indices.extend_from_slice(&[
+                    base_v + 1,
+                    base_v + 2,
+                    base_v + 3,
+                    base_v + 1,
+                    base_v + 3,
+                    base_v,
+                ]);
+            } else {
+                indices.extend_from_slice(&[
+                    base_v,
+                    base_v + 1,
+                    base_v + 2,
+                    base_v,
+                    base_v + 2,
+                    base_v + 3,
+                ]);
+            }
         }
     }
 }
@@ -457,6 +576,61 @@ mod tests {
         assert!(east_layers.contains(&((start + 0b0111) as f32)));
         assert!(east_layers.contains(&((start + 0b1011) as f32)));
         assert!(!east_layers.contains(&((start + 0b1111) as f32)));
+    }
+
+    #[test]
+    fn lone_slab_in_the_sky_stays_fully_lit() {
+        let registry = BlockRegistry::builtin();
+        let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
+        chunk.set(
+            8,
+            7,
+            8,
+            BlockId::Slab,
+            crate::world::shape::SLAB_BOTTOM,
+            &registry,
+        );
+        let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
+        assert!(!mesh.opaque_vertices.is_empty(), "the slab must mesh");
+        assert!(
+            mesh.opaque_vertices.iter().all(|v| v.ao == 1.0),
+            "nothing occludes a lone slab, got {:?}",
+            mesh.opaque_vertices
+                .iter()
+                .map(|v| v.ao)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn top_slab_in_the_next_cell_does_not_darken_the_ground_below_it() {
+        let registry = BlockRegistry::builtin();
+        let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
+        chunk.set(0, 0, 0, BlockId::Stone, 0, &registry);
+        // A top slab one cell over sits 0.5 m above the ground's top plane: it
+        // touches no corner of the ground block's top face, so the old cell-based
+        // AO (which treated every opaque neighbour cell as a full cube) must not
+        // darken it. World y of that top face is 33 in this sky chunk.
+        chunk.set(
+            1,
+            1,
+            0,
+            BlockId::Slab,
+            crate::world::shape::SLAB_TOP,
+            &registry,
+        );
+        let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
+        let ground_top: Vec<_> = mesh
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.packed_face == 0.0 && v.pos[1] == 33.0)
+            .collect();
+        assert_eq!(ground_top.len(), 4, "the ground block emits one top quad");
+        assert!(
+            ground_top.iter().all(|v| v.ao == 1.0),
+            "a half-block neighbour 0.5 m up must not shade the ground, got {:?}",
+            ground_top.iter().map(|v| v.ao).collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -68,6 +68,16 @@ pub fn facing_from_dir(dir: Vec3) -> u8 {
     }
 }
 
+/// The `data` byte an icon or first-person viewmodel shows for `shape`: the resting
+/// bottom slab, a normal stair, `0` for cubes. Placement still picks the real value.
+pub fn representative_data(shape: BlockShape) -> u8 {
+    match shape {
+        BlockShape::Slab => SLAB_BOTTOM,
+        BlockShape::Stairs => 0,
+        BlockShape::Cube => 0,
+    }
+}
+
 pub const SLAB_BOTTOM: u8 = 0b001;
 pub const SLAB_TOP: u8 = 0b010;
 pub const SLAB_VERTICAL: u8 = 0b1000;
@@ -104,7 +114,7 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
                 }
             }
         }
-        BlockShape::Stair => {
+        BlockShape::Stairs => {
             let facing = data & 0b11;
             let upside = data & STAIR_UPSIDE_DOWN != 0;
             let full = if upside {
@@ -240,7 +250,7 @@ pub fn placement_for(
             };
             Some((target, data))
         }
-        BlockShape::Stair => {
+        BlockShape::Stairs => {
             let target = hit.block + hit.normal;
             // Ascend away from the player.
             let to_player = player_pos + Vec3::new(0.5, 0.0, 0.5) - (target.as_vec3() + 0.5);
@@ -350,7 +360,7 @@ mod tests {
     #[test]
     fn stair_boxes_build_a_riser_that_flips_upside_down() {
         // Ascending towards -Z: full lower step, upper half on the -Z side.
-        let stair = boxes(BlockShape::Stair, 0);
+        let stair = boxes(BlockShape::Stairs, 0);
         assert_eq!(stair.len(), 2);
         assert_eq!(stair[0], Aabb::new([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]));
         assert_eq!(stair[1].min[2], 0.0);
@@ -358,7 +368,7 @@ mod tests {
         assert_eq!(stair[1].min[1], 0.5);
 
         // Upside-down: upper slab plus a lower step on the facing (+X) side.
-        let flipped = boxes(BlockShape::Stair, 1 | STAIR_UPSIDE_DOWN);
+        let flipped = boxes(BlockShape::Stairs, 1 | STAIR_UPSIDE_DOWN);
         assert_eq!(flipped[0], Aabb::new([0.0, 0.5, 0.0], [1.0, 1.0, 1.0]));
         assert_eq!(flipped[1].min[0], 0.5);
         assert_eq!(flipped[1].max[1], 0.5);

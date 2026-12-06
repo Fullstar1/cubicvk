@@ -7,9 +7,10 @@ use font8x8::{UnicodeFonts, BASIC_FONTS};
 
 use crate::net::{LanSession, LanState};
 use crate::player::Player;
-use crate::prototype::BlockRegistry;
+use crate::prototype::{BlockRegistry, BlockShape};
 use crate::world::chunk::world_to_chunk;
 use crate::world::raycast::RaycastHit;
+use crate::world::shape::{representative_data, shape_boxes};
 
 const INK: [f32; 4] = [0.95, 0.97, 1.0, 1.0];
 const MUTED: [f32; 4] = [0.63, 0.72, 0.83, 1.0];
@@ -110,6 +111,8 @@ pub struct UiModel<'a> {
     pub gpu_chunks: usize,
     pub show_grid: bool,
     pub lan: &'a LanSession,
+    /// Projected remote-player name tags: `(x, y, name)` in physical pixels.
+    pub nametags: Vec<(f32, f32, String)>,
 }
 
 struct Painter {
@@ -246,40 +249,68 @@ impl Painter {
         self.frame.buttons.push(Button { rect, action });
     }
 
-    /// Isometric block icon for the hotbar: the top face shows the prototype's top
-    /// texture layer and both side faces its side layer, shaded 1.0 / 0.72 / 0.52 so the
-    /// silhouette stays readable at slot size.
-    fn cube(&mut self, cx: f32, cy: f32, layers: [u32; 3], transparent: bool) {
+    /// Isometric block icon for the hotbar: the prototype's real shape boxes, not a
+    /// full cube, so slabs and stairs show their actual silhouette. The top face shows
+    /// the prototype's top texture layer and both side faces its side layer, shaded
+    /// 1.0 / 0.72 / 0.52 so the silhouette stays readable at slot size.
+    fn block_icon(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        layers: [u32; 3],
+        transparent: bool,
+        shape: BlockShape,
+        data: u8,
+    ) {
         let alpha = if transparent { 0.78 } else { 1.0 };
         let top = layers[0] as f32;
         let side = layers[2] as f32;
-        // Top face: back, right, front, left corners.
-        self.parallelogram(
-            [cx, cy - 11.0],
-            [cx + 10.0, cy - 6.0],
-            [cx, cy - 1.0],
-            [cx - 10.0, cy - 6.0],
-            [1.0, 1.0, 1.0, alpha],
-            top,
-        );
-        // Left face: top-left, top-right, bottom-right, bottom-left corners.
-        self.parallelogram(
-            [cx - 10.0, cy - 6.0],
-            [cx, cy - 1.0],
-            [cx, cy + 11.0],
-            [cx - 10.0, cy + 5.0],
-            [0.72, 0.72, 0.72, alpha],
-            side,
-        );
-        // Right face.
-        self.parallelogram(
-            [cx, cy - 1.0],
-            [cx + 10.0, cy - 6.0],
-            [cx + 10.0, cy + 5.0],
-            [cx, cy + 11.0],
-            [0.52, 0.52, 0.52, alpha],
-            side,
-        );
+        // Camera sees the top (+Y), west (-X) and north (-Z) faces. Block-local
+        // coordinates in [0, 1] project to slot pixels around (cx, cy).
+        let project = |p: [f32; 3]| -> [f32; 2] {
+            [
+                cx + (p[0] - p[2]) * 10.0,
+                cy + (p[0] + p[2]) * 5.0 - p[1] * 10.0,
+            ]
+        };
+        // Painter has no depth buffer: draw far boxes first so near steps overlap.
+        let mut boxes: Vec<_> = shape_boxes(shape, data).into_iter().flatten().collect();
+        boxes.sort_by(|a, b| {
+            (b.min[0] + b.min[2])
+                .partial_cmp(&(a.min[0] + a.min[2]))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for box_ in boxes {
+            let (x0, y0, z0) = (box_.min[0], box_.min[1], box_.min[2]);
+            let (x1, y1, z1) = (box_.max[0], box_.max[1], box_.max[2]);
+            // Top face: far, right, near, left corners (same uv winding as before).
+            self.parallelogram(
+                project([x0, y1, z0]),
+                project([x1, y1, z0]),
+                project([x1, y1, z1]),
+                project([x0, y1, z1]),
+                [1.0, 1.0, 1.0, alpha],
+                top,
+            );
+            // West face: top-back, top-front, bottom-front, bottom-back.
+            self.parallelogram(
+                project([x0, y1, z1]),
+                project([x0, y1, z0]),
+                project([x0, y0, z0]),
+                project([x0, y0, z1]),
+                [0.72, 0.72, 0.72, alpha],
+                side,
+            );
+            // North face: top-left, top-right, bottom-right, bottom-left.
+            self.parallelogram(
+                project([x0, y1, z0]),
+                project([x1, y1, z0]),
+                project([x1, y0, z0]),
+                project([x0, y0, z0]),
+                [0.52, 0.52, 0.52, alpha],
+                side,
+            );
+        }
     }
 
     /// Maps the unit square (uv 0..1) affinely onto the parallelogram `a b c d`, listed
@@ -348,7 +379,7 @@ pub fn build_ui(
     let chunk = world_to_chunk(model.player.pos.floor().as_ivec3());
     painter.rect(12.0, 12.0, 254.0_f32.min(painter.width - 24.0), 59.0, PANEL);
     painter.rect(12.0, 12.0, 3.0, 59.0, ORANGE);
-    painter.text(24.0, 20.0, "CUBICVK", 2.0, INK);
+    painter.text(24.0, 20.0, "FACET", 2.0, INK);
     painter.text(156.0, 22.0, &format!("{} FPS", model.fps), 1.3, GREEN);
     painter.text(
         24.0,
@@ -451,11 +482,13 @@ pub fn build_ui(
                 [0.24, 0.34, 0.41, 0.83]
             },
         );
-        painter.cube(
+        painter.block_icon(
             rect.x + slot / 2.0,
             rect.y + slot / 2.0 + 3.0,
             proto.layers,
             proto.transparent,
+            proto.shape,
+            representative_data(proto.shape),
         );
         painter.text(
             rect.x + 4.0,
@@ -497,6 +530,10 @@ pub fn build_ui(
         );
     }
 
+    for (x, y, name) in &model.nametags {
+        painter.center_text(*x, *y, name, 1.3, INK);
+    }
+
     if model.screen != UiScreen::Playing {
         let body_h = match (&model.screen, &model.lan.state) {
             (UiScreen::Paused, LanState::None) => 356.0,
@@ -514,7 +551,7 @@ pub fn build_ui(
             (UiScreen::Mods, _) => "DATA-STAGE PROTOTYPES / RESTART TO RELOAD",
             _ => "",
         };
-        let (x, y, w) = painter.modal_base("CUBICVK", subtitle, body_h);
+        let (x, y, w) = painter.modal_base("FACET", subtitle, body_h);
         let pad = 27.0;
         let bw = (w - pad * 2.0 - 10.0) * 0.5;
         let button_rect = |col: usize, row_y: f32| Rect {
@@ -770,6 +807,7 @@ mod tests {
                 gpu_chunks: 96,
                 show_grid: false,
                 lan: &LanSession::none(),
+                nametags: Vec::new(),
             },
         )
     }
@@ -792,6 +830,40 @@ mod tests {
     }
 
     #[test]
+    fn nametags_render_as_extra_hud_text() {
+        let registry = BlockRegistry::builtin();
+        let player = Player::new();
+        let build = |nametags: Vec<(f32, f32, String)>| {
+            build_ui(
+                1280,
+                720,
+                1.0,
+                None,
+                &UiModel {
+                    screen: UiScreen::Playing,
+                    player: &player,
+                    registry: &registry,
+                    target: None,
+                    fps: 60,
+                    chunk_count: 1,
+                    gpu_chunks: 1,
+                    show_grid: false,
+                    lan: &LanSession::none(),
+                    nametags,
+                },
+            )
+        };
+        let base = build(Vec::new());
+        let tagged = build(vec![(640.0, 120.0, "Steve".to_owned())]);
+        // Five glyphs of "Steve", two triangles each, on top of the base HUD.
+        assert_eq!(
+            tagged.vertices.len() - base.vertices.len(),
+            5 * 6,
+            "one text quad per glyph"
+        );
+    }
+
+    #[test]
     fn hotbar_buttons_match_registry_slots_and_dpi_hit_testing() {
         let registry = BlockRegistry::builtin();
         let player = Player::new();
@@ -810,6 +882,7 @@ mod tests {
                 gpu_chunks: 78,
                 show_grid: false,
                 lan: &LanSession::none(),
+                nametags: Vec::new(),
             },
         );
         let slots: Vec<_> = frame
@@ -844,6 +917,7 @@ mod tests {
                 gpu_chunks: 0,
                 show_grid: false,
                 lan: &LanSession::none(),
+                nametags: Vec::new(),
             },
         );
         // Hotbar icons are the only textured HUD quads: three faces of six vertices each,
