@@ -166,15 +166,18 @@ at placement time — mods do not set it (the engine keeps a separate bit so a
 no `shape`-independent `oriented` key yet (that stays engine-side for logs).
 `connect_group` still requires a cube shape.
 
-A door is a thin leaf inside the cell: the low two bits of `data` hold the
-facing (0-3, picked by the engine from the face you click) and bit `0b100`
-swings the leaf open. Closed, it is a 1/8-cell panel across the middle of the
-cell on the facing axis; open, it lies against the edge of the other horizontal
-axis and the rest of the cell stays passable. Placement puts the door in the
-cell beyond the clicked face — against a wall the leaf takes the wall's
-facing, on a floor or ceiling it turns to face the player. Clicking a placed
-door with the place key toggles the swing (the same host broadcast as a
-placement), and breaking removes the whole door.
+A door is a 3/16-thick leaf that lives on the edge of its cell, Minecraft
+style: the low two bits of `data` hold the facing (0-3, picked by the engine
+from the face you click), bit `0b100` swings the leaf open, and bit `0b1000`
+selects the hinge (set = viewer right, clear = viewer left — the half of the
+clicked face the player aimed at when placing). Closed, the leaf sits flush
+against the cell boundary opposite the facing direction; open, it swings about
+its hinge edge to lie against the side wall, spanning the full passage so only
+the hinge strip still blocks. Placement puts the door in the cell beyond the
+clicked face — against a wall the leaf takes the wall's facing, on a floor or
+ceiling it turns to face the player. Clicking a placed door with the place key
+toggles the swing (the same host broadcast as a placement; the hinge bit is
+kept), and breaking removes the whole door.
 
 ## Custom shaders
 
@@ -204,17 +207,21 @@ choices: `render_distance` (2-64 chunks), `shadows` and `soft_shadows`,
 `max_fps` (30-240), `vsync` and `ui_scale` (2.0-4.0). One unified SETTINGS
 menu (pause menu, main menu or `F1`) stacks those graphics rows over the
 controls reference — the separate CONTROLS button is gone. Sliders snap to
-their divisions (one tick per chunk, five FPS per tick, 0.1 per UI-scale tick)
-and follow a press-and-drag from tick to tick. The interface keeps a constant
+their divisions (one tick per chunk, five FPS per tick, one whole UI-scale
+unit from 2 to 4) and follow a press-and-drag from tick to tick. The interface keeps a constant
 share of the window height, so a given `ui_scale` looks the same at every
 resolution, and the fog range and far plane follow `render_distance` instead
 of a fixed radius.
 
 Local worlds autosave into `worlds/slot1.dat` .. `worlds/slot7.dat` when you
-leave the world or quit the game (versioned binary, magic `CVKW`); the
-seven-slot WORLDS menu loads the file on entry or starts a fresh world when
-the slot is empty. A client never writes the host's world. Both files are
-plain game data, not mod API.
+leave the world or quit the game (versioned binary, magic `CVKW`). Only the
+chunks that differ from freshly generated terrain are stored — pristine
+voxels stream back from the generator on load, so even a render distance of
+64 saves edits instead of gigabytes (older full-world files shrink to this
+on their next load-and-save). The seven-slot WORLDS menu loads a file
+on entry or starts a fresh world when the slot is empty, and every slot that
+holds a save carries a DELETE button (a second click confirms). A client
+never writes the host's world. Both files are plain game data, not mod API.
 
 ## Architecture and Future Mod APIs
 
@@ -225,7 +232,9 @@ plain game data, not mod API.
 - **Later:** exposing `oriented` (horizontal logs) to mods, a versioned
   prototype schema, more content types (recipes, items, world generation,
   entities), a deterministic and sandboxed data-stage scripting API, and
-  separately scheduled runtime event hooks. Do not run arbitrary native
+  separately scheduled runtime event hooks. Seeded world generation will draw
+  from the in-house SplitMix64 generator (`src/rng.rs`) — same seed, same
+  world on every platform — never from OS randomness. Do not run arbitrary native
   plugins or unsandboxed scripts on the render thread.
 - **Save compatibility:** runtime `BlockId(u16)` indices depend on the mod set
   and are *not* stable save IDs. A future save format must serialize the

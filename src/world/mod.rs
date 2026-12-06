@@ -277,8 +277,15 @@ impl CubicWorld {
     }
 
     /// Inserts a chunk straight from a world file, marked dirty for a re-mesh.
+    /// A stored chunk that still equals freshly generated terrain (older
+    /// full-world dumps wrote everything) drops back to pristine, so the next
+    /// save writes only real edits again.
     pub fn insert_saved(&mut self, coord: IVec3, saved: SavedChunk) {
-        let chunk = CubicChunk::from_saved(coord, saved, &self.registry);
+        let mut chunk = CubicChunk::from_saved(coord, saved, &self.registry);
+        let generated = CubicChunk::new_flat(coord);
+        if chunk.blocks == generated.blocks && chunk.data == generated.data {
+            chunk.modified = false;
+        }
         self.dirty.insert(coord);
         self.chunks.insert(coord, chunk);
     }

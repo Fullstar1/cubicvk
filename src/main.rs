@@ -2,6 +2,10 @@ mod net;
 mod player;
 mod player_model;
 mod prototype;
+// Seeded world generation lands next; the deterministic generator is in
+// place (and tested) now, so it stays unused-by-design until then.
+#[allow(dead_code)]
+mod rng;
 mod settings;
 mod ui;
 mod vulkan;
@@ -72,6 +76,8 @@ struct App {
     /// Pressed slider track: `(kind, physical left, physical width)` while the
     /// button is held, so the knob follows the cursor in divisions.
     slider_drag: Option<(crate::settings::SettingKind, f32, f32)>,
+    /// World slot whose DELETE button waits for its confirming second click.
+    pending_delete: Option<u8>,
     /// Seconds of simulated LAN time, drives the remote walk animation cycle.
     lan_time: f32,
     /// Remote players' body yaw; the head leads, the body follows past a dead zone.
@@ -120,6 +126,7 @@ impl App {
             active_slot: None,
             panorama_yaw: 0.0,
             slider_drag: None,
+            pending_delete: None,
             lan_time: 0.0,
             remote_body_yaw: HashMap::new(),
             last_frame: Instant::now(),
@@ -162,6 +169,10 @@ impl App {
     }
 
     fn ui_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
+        // Any click other than DELETE drops a pending confirmation.
+        if self.pending_delete.is_some() && !matches!(action, UiAction::DeleteSlot(_)) {
+            self.pending_delete = None;
+        }
         match action {
             UiAction::Resume => self.resume_playing(),
             UiAction::Reset => {
@@ -187,6 +198,23 @@ impl App {
             // Main menu / world flow.
             UiAction::Singleplayer => self.open_sub(UiScreen::Worlds),
             UiAction::WorldSlot(slot) => self.enter_world_slot(slot),
+            UiAction::DeleteSlot(slot) => {
+                if self.pending_delete == Some(slot) {
+                    match std::fs::remove_file(world::save::slot_path(slot as usize)) {
+                        Ok(()) => {
+                            if self.active_slot == Some(slot) {
+                                // Never resurrect a world the player just deleted.
+                                self.active_slot = None;
+                            }
+                            self.lan.status = format!("SLOT {} DELETED", slot + 1);
+                        }
+                        Err(err) => self.lan.status = format!("DELETE FAILED: {err}"),
+                    }
+                    self.pending_delete = None;
+                } else {
+                    self.pending_delete = Some(slot);
+                }
+            }
             UiAction::ExitWorld => self.exit_world(),
             // LAN multiplayer: the pause-menu HOST button only opens the tab;
             // the tab's own button starts or stops the server.
@@ -273,6 +301,7 @@ impl App {
         if self.screen == UiScreen::Join && matches!(self.lan.state, LanState::Joining { .. }) {
             self.lan.disconnect();
         }
+        self.pending_delete = None;
         self.screen = self.ui_back;
     }
 
@@ -327,6 +356,7 @@ impl App {
         if slot as usize >= world::save::WORLD_SLOTS {
             return;
         }
+        self.pending_delete = None;
         let path = world::save::slot_path(slot as usize);
         if path.exists() {
             match world::save::load_world_from_file(&mut self.world, &path) {
@@ -778,7 +808,13 @@ impl App {
                     settings: &self.settings,
                     ui_layers: self.renderer.as_ref().and_then(VulkanRenderer::ui_layers),
                     nametags,
-                    world_slots: std::array::from_fn(world::save::slot_label),
+                    world_slots: std::array::from_fn(|slot| {
+                        (
+                            world::save::slot_label(slot),
+                            world::save::slot_path(slot).exists(),
+                        )
+                    }),
+                    delete_pending: self.pending_delete,
                 },
             );
             if let Some(renderer) = &mut self.renderer {
