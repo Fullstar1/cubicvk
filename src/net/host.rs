@@ -62,6 +62,7 @@ impl LanHost {
                 yaw: 0.0,
                 pitch: 0.0,
                 flags: 0,
+                held: 0,
             },
             last_snapshot: Instant::now(),
             showcase: false,
@@ -372,9 +373,43 @@ impl LanHost {
             | Message::BlockEdit { .. }
             | Message::ChunkData { .. }
             | Message::SyncDone
-            | Message::WorldReset { .. } => bail!("client sent server message"),
+            | Message::WorldReset { .. }
+            | Message::HostLeft => bail!("client sent server message"),
         }
         Ok(())
+    }
+
+    /// Queue `HostLeft` for every player and push it out immediately, so a
+    /// host leaving the game kicks the clients before the sockets drop.
+    pub fn announce_host_left(&mut self) {
+        let frame = protocol::Message::HostLeft.encode();
+        for peer in self.peers.values_mut() {
+            peer.outbox.extend_from_slice(&frame);
+            let _ = flush_outbox(&mut peer.stream, &mut peer.outbox, 16 * 1024 * 1024);
+        }
+    }
+
+    /// Re-send every modified chunk plus a `SyncDone` to each player, so a
+    /// host who loaded a world from file brings the clients along.
+    pub fn resync_world(&mut self, world: &CubicWorld) {
+        let snapshots = world.modified_chunk_snapshots();
+        for peer in self.peers.values_mut() {
+            if peer.name.is_none() {
+                continue;
+            }
+            for (coord, blocks, data) in &snapshots {
+                peer.outbox.extend_from_slice(
+                    &protocol::Message::ChunkData {
+                        coord: *coord,
+                        blocks: blocks.clone(),
+                        data: data.clone(),
+                    }
+                    .encode(),
+                );
+            }
+            peer.outbox
+                .extend_from_slice(&protocol::Message::SyncDone.encode());
+        }
     }
 
     fn drop_peer(&mut self, id: u8) {
@@ -466,6 +501,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             flags: protocol::FLAG_MOVING,
+            held: 0,
         };
         assert!(info.moving());
         let standing = protocol::PlayerInfo { flags: 0, ..info };

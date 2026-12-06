@@ -68,8 +68,10 @@ struct Part {
 }
 
 impl Part {
-    /// World-space (rig-pixel) positions of the face's four corners after the part's
-    /// swing (about X) and head turn (about Y) around its pivot.
+    /// World-space (rig-pixel) positions of the face's four corners: the part
+    /// swings about its own pivot, then the whole swung position is carried
+    /// around the body's vertical axis, so limbs orbit the torso instead of
+    /// spinning in place when the body turns.
     fn corners(&self, face: &FaceDef) -> [[f32; 3]; 4] {
         let (sin_x, cos_x) = self.rot_x.sin_cos();
         let (sin_y, cos_y) = self.rot_y.sin_cos();
@@ -80,12 +82,15 @@ impl Part {
             let z = self.min[2] + unit[2] as f32 * self.size[2] - self.pivot[2];
             let swung_y = y * cos_x - z * sin_x;
             let swung_z = y * sin_x + z * cos_x;
-            let turned_x = x * cos_y + swung_z * sin_y;
-            let turned_z = -x * sin_y + swung_z * cos_y;
+            // Absolute rig position after the swing: the body turn rotates it
+            // about the model's vertical axis (x = z = 0), not about the
+            // limb's own pivot.
+            let ax = self.pivot[0] + x;
+            let az = self.pivot[2] + swung_z;
             *corner = [
-                self.pivot[0] + turned_x,
+                ax * cos_y + az * sin_y,
                 self.pivot[1] + swung_y,
-                self.pivot[2] + turned_z,
+                -ax * sin_y + az * cos_y,
             ];
         }
         out
@@ -104,9 +109,17 @@ pub fn lagged_body_yaw(body: f32, head: f32, dead_zone: f32) -> f32 {
     }
 }
 
-/// Appends the six boxes of a player standing with their feet at `feet`, facing `pose`.
+/// Appends the boxes of a player standing with their feet at `feet`, facing `pose`.
+/// `held` are the per-face texture layers of the block in their right hand
+/// (mesher order: +Y, -Y, +X, -X, +Z, -Z); `None` draws no held block.
 #[allow(clippy::cast_possible_truncation)] // face_index is 0-5, always fits in u32
-pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut Vec<VoxelVertex>) {
+pub fn build_player_mesh(
+    feet: Vec3,
+    pose: &Pose,
+    skin: &SkinLayers,
+    held: Option<[u32; 6]>,
+    out: &mut Vec<VoxelVertex>,
+) {
     let head = Part {
         min: [-4.0, 24.0, -4.0],
         size: [8.0, 8.0, 8.0],
@@ -142,14 +155,25 @@ pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut V
         rot_y: -pose.body_yaw,
         layers: [skin.leg; 6],
     };
-    for part in [
+    // The block rides the right hand: a 16-rig-pixel cube centred just forward
+    // of the hand, swung by the arm and carried around the body with it.
+    let held_part = held.map(|layers| Part {
+        min: [-2.0, 6.0, -16.0],
+        size: [16.0, 16.0, 16.0],
+        pivot: [6.0, 22.0, 0.0],
+        rot_x: -pose.swing,
+        rot_y: -pose.body_yaw,
+        layers,
+    });
+    let standing = [
         head,
         torso,
         arm(-8.0, pose.swing),
         arm(4.0, -pose.swing),
         leg(-4.0, -pose.swing),
         leg(0.0, pose.swing),
-    ] {
+    ];
+    for part in standing.iter().chain(held_part.iter()) {
         for (face_index, face) in FACES.iter().enumerate() {
             let corners = part.corners(face);
             for index in [0, 1, 2, 0, 2, 3] {
@@ -358,7 +382,7 @@ mod tests {
             swing: 0.0,
         };
         let mut mesh = Vec::new();
-        build_player_mesh(Vec3::new(10.0, 2.0, -3.0), &pose, &skin, &mut mesh);
+        build_player_mesh(Vec3::new(10.0, 2.0, -3.0), &pose, &skin, None, &mut mesh);
         // 6 boxes x 6 faces x 6 vertices.
         assert_eq!(mesh.len(), 6 * 6 * 6);
         let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
@@ -416,7 +440,7 @@ mod tests {
             ..Default::default()
         };
         let mut mesh = Vec::new();
-        build_player_mesh(Vec3::ZERO, &facing, &skin, &mut mesh);
+        build_player_mesh(Vec3::ZERO, &facing, &skin, None, &mut mesh);
         // Front (-Z) face of the head is the 6th face of the 1st box.
         let face_front = &mesh[5 * 6..6 * 6];
         let mean_x: f32 = face_front.iter().map(|v| v.pos[0]).sum::<f32>() / 6.0;
@@ -444,6 +468,62 @@ mod tests {
             (wrapped - expect).abs() < 1e-4,
             "short-way wrap, got {wrapped}, want {expect}"
         );
+    }
+
+    #[test]
+    fn limbs_orbit_the_body_axis_when_the_body_turns() {
+        // A quarter turn must swing the limbs around the torso's vertical axis,
+        // not spin each limb in place around its own pivot.
+        let skin = skin_layers(35, 3);
+        let pose = Pose {
+            yaw: 0.0,
+            body_yaw: std::f32::consts::FRAC_PI_2,
+            pitch: 0.0,
+            swing: 0.0,
+        };
+        let mut mesh = Vec::new();
+        build_player_mesh(Vec3::ZERO, &pose, &skin, None, &mut mesh);
+        // Left arm: part index 2, 36 vertices (6 faces x 6).
+        let arm = &mesh[2 * 36..3 * 36];
+        let mean_x = arm.iter().map(|v| v.pos[0]).sum::<f32>() / arm.len() as f32;
+        let mean_z = arm.iter().map(|v| v.pos[2]).sum::<f32>() / arm.len() as f32;
+        // The arm's pivot is 6 rig-pixels left of the axis; after the turn it
+        // must sit ON the axis (x = 0) and 6 pixels behind it (z = -6px).
+        assert!(
+            mean_x.abs() < 1e-3,
+            "limb should orbit onto the body axis, mean x = {mean_x}"
+        );
+        assert!(
+            (mean_z + 6.0 * PX).abs() < 1e-3,
+            "limb should orbit to -Z, mean z = {mean_z}"
+        );
+    }
+
+    #[test]
+    fn held_block_adds_a_box_in_the_right_hand() {
+        let skin = skin_layers(35, 3);
+        let pose = Pose {
+            yaw: 0.0,
+            body_yaw: 0.0,
+            pitch: 0.0,
+            swing: 0.0,
+        };
+        let mut bare = Vec::new();
+        build_player_mesh(Vec3::ZERO, &pose, &skin, None, &mut bare);
+        assert_eq!(bare.len(), 6 * 6 * 6, "six boxes without a held block");
+        let mut held = Vec::new();
+        build_player_mesh(
+            Vec3::ZERO,
+            &pose,
+            &skin,
+            Some([1, 2, 3, 3, 3, 3]),
+            &mut held,
+        );
+        assert_eq!(held.len(), 7 * 6 * 6, "one extra box, six faces");
+        // The held block uses exactly the layers it was given.
+        for vertex in &held[7 * 6 * 6 - 6 * 6..] {
+            assert!((1..=3).contains(&(vertex.layer as u32)));
+        }
     }
 
     #[test]

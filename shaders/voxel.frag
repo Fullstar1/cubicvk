@@ -41,9 +41,11 @@ void main() {
     float ndl = max(dot(n, sun_dir), 0.0);
     float hemi = n.y * 0.5 + 0.5;
     vec3 ambient = mix(vec3(0.42, 0.46, 0.54), vec3(0.66, 0.78, 0.94), hemi);
-    vec3 sun_light = vec3(1.06, 0.99, 0.88) * ndl * 0.62;
+    // params.y = shadows toggle: the directional sun term (the hard shadows).
+    vec3 sun_light = vec3(1.06, 0.99, 0.88) * ndl * 0.62 * pc.params.y;
     float face_boost = (fi == 0) ? 1.04 : (fi == 1) ? 0.70 : (fi == 2 || fi == 3) ? 0.92 : 0.84;
-    float ao_shade = mix(1.0, in_ao, 0.92);
+    // params.z = soft shadows toggle: the ambient-occlusion corner darkening.
+    float ao_shade = mix(1.0, in_ao, 0.92 * pc.params.z);
 
     vec3 lit = albedo.rgb * (ambient * 0.78 + sun_light) * face_boost * ao_shade;
     if (in_emissive > 0.5) {

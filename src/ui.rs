@@ -24,13 +24,21 @@ pub const NO_TEXTURE: f32 = -1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiScreen {
+    /// The hub: singleplayer, join a friend, settings, quit.
+    MainMenu,
     Playing,
     Paused,
+    /// Hosting controls (status, players, save/load), one button away from the
+    /// pause menu so ESC never lands here directly.
+    Host,
+    /// LAN server browser.
+    Join,
     Help,
     Mods,
+    Graphics,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiAction {
     Resume,
     Reset,
@@ -47,6 +55,19 @@ pub enum UiAction {
     Connect,
     Scan,
     SelectServer(usize),
+    /// Enter the world from the main menu.
+    Singleplayer,
+    /// Leave the world back to the main menu (stops hosting / disconnects).
+    ExitWorld,
+    /// Open the graphics settings screen.
+    OpenGraphics,
+    /// Host only: save / load the world to a file.
+    SaveWorld,
+    LoadWorld,
+    /// Graphics screen: toggles fire directly, sliders carry `SettingValue`.
+    Setting(crate::settings::SettingKind),
+    /// Graphics screen: a slider click at ratio `t` across the track.
+    SettingValue(crate::settings::SettingKind, f32),
 }
 
 #[repr(C)]
@@ -79,6 +100,8 @@ impl Rect {
 struct Button {
     rect: Rect,
     action: UiAction,
+    /// Set on slider tracks: the click's horizontal ratio becomes the value.
+    slider: Option<crate::settings::SettingKind>,
 }
 
 /// All content is rebuilt into one host-visible frame-local buffer on each redraw.
@@ -97,8 +120,22 @@ impl UiFrame {
             .iter()
             .rev()
             .find(|button| button.rect.contains(x, y))
-            .map(|button| button.action)
+            .map(|button| match button.slider {
+                Some(kind) => {
+                    let t = ((x - button.rect.x) / button.rect.w).clamp(0.0, 1.0);
+                    UiAction::SettingValue(kind, t)
+                }
+                None => button.action,
+            })
     }
+}
+
+/// Texture-array layers of the optional interface skins (`ui/panel.png`,
+/// `ui/button.png`); `None` slots keep the flat fills.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UiLayerIds {
+    pub panel: Option<f32>,
+    pub button: Option<f32>,
 }
 
 pub struct UiModel<'a> {
@@ -111,6 +148,11 @@ pub struct UiModel<'a> {
     pub gpu_chunks: usize,
     pub show_grid: bool,
     pub lan: &'a LanSession,
+    /// Live graphics settings: the graphics screen edits these through
+    /// `UiAction::Setting` / `SettingValue`.
+    pub settings: &'a crate::settings::Settings,
+    /// Interface texture layers (from the renderer), when the PNGs exist.
+    pub ui_layers: Option<UiLayerIds>,
     /// Projected remote-player name tags: `(x, y, name)` in physical pixels.
     pub nametags: Vec<(f32, f32, String)>,
 }
@@ -120,11 +162,13 @@ struct Painter {
     width: f32,
     height: f32,
     hover: Option<(f32, f32)>,
+    /// Interface skins; `None` slots draw the flat fills instead.
+    ui_layers: Option<UiLayerIds>,
 }
 
 impl Painter {
     fn new(width: u32, height: u32, dpi: f32, hover: Option<(f32, f32)>) -> Self {
-        let scale = dpi.clamp(1.0, 2.5);
+        let scale = dpi.clamp(2.0, 4.0);
         Self {
             frame: UiFrame {
                 vertices: Vec::with_capacity(2400),
@@ -134,6 +178,7 @@ impl Painter {
             width: width as f32 / scale,
             height: height as f32 / scale,
             hover: hover.map(|(x, y)| (x / scale, y / scale)),
+            ui_layers: None,
         }
     }
 
@@ -155,14 +200,21 @@ impl Painter {
     }
 
     fn quad(&mut self, rect: Rect, color: [f32; 4], glyph: [u32; 2]) {
+        self.quad_layer(rect, color, glyph, NO_TEXTURE);
+    }
+
+    /// One quad with an explicit texture layer: `NO_TEXTURE` keeps the flat
+    /// colour / packed-glyph path; a real layer samples `u_textures` across
+    /// `uv` (used by the optional interface skins).
+    fn quad_layer(&mut self, rect: Rect, color: [f32; 4], glyph: [u32; 2], layer: f32) {
         let x = rect.x;
         let y = rect.y;
         let r = x + rect.w;
         let b = y + rect.h;
-        let a = self.vertex([x, y], [0.0, 0.0], color, glyph, NO_TEXTURE);
-        let c = self.vertex([r, y], [1.0, 0.0], color, glyph, NO_TEXTURE);
-        let d = self.vertex([r, b], [1.0, 1.0], color, glyph, NO_TEXTURE);
-        let e = self.vertex([x, b], [0.0, 1.0], color, glyph, NO_TEXTURE);
+        let a = self.vertex([x, y], [0.0, 0.0], color, glyph, layer);
+        let c = self.vertex([r, y], [1.0, 0.0], color, glyph, layer);
+        let d = self.vertex([r, b], [1.0, 1.0], color, glyph, layer);
+        let e = self.vertex([x, b], [0.0, 1.0], color, glyph, layer);
         self.frame.vertices.extend_from_slice(&[a, c, d, a, d, e]);
     }
 
@@ -226,6 +278,8 @@ impl Painter {
 
     fn button(&mut self, rect: Rect, label: &str, action: UiAction, accent: bool) {
         let hover = self.hover.is_some_and(|(x, y)| rect.contains(x, y));
+        // The optional ui/button.png skin replaces the flat fill; the state
+        // colour tints it so hover / accent still read.
         let bg = if accent {
             if hover {
                 [0.98, 0.60, 0.30, 0.98]
@@ -237,7 +291,10 @@ impl Painter {
         } else {
             [0.12, 0.18, 0.25, 0.96]
         };
-        self.rect(rect.x, rect.y, rect.w, rect.h, bg);
+        match self.ui_layers.and_then(|ids| ids.button) {
+            Some(layer) => self.quad_layer(rect, bg, SOLID, layer),
+            None => self.rect(rect.x, rect.y, rect.w, rect.h, bg),
+        }
         let fg = if accent { [0.06, 0.09, 0.13, 1.0] } else { INK };
         self.center_text(
             rect.x + rect.w / 2.0,
@@ -246,7 +303,43 @@ impl Painter {
             2.0,
             fg,
         );
-        self.frame.buttons.push(Button { rect, action });
+        self.frame.buttons.push(Button {
+            rect,
+            action,
+            slider: None,
+        });
+    }
+
+    /// Horizontal slider: track, filled up to `t`, knob on top. The whole
+    /// track is one click target and the click's ratio becomes the value.
+    fn slider(&mut self, rect: Rect, kind: crate::settings::SettingKind, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        let hover = self.hover.is_some_and(|(x, y)| rect.contains(x, y));
+        let track = Rect {
+            x: rect.x,
+            y: rect.y + rect.h * 0.34,
+            w: rect.w,
+            h: rect.h * 0.32,
+        };
+        self.rect(track.x, track.y, track.w, track.h, [0.07, 0.11, 0.16, 0.98]);
+        let fill = if hover {
+            [0.93, 0.52, 0.15, 1.0]
+        } else {
+            [0.78, 0.40, 0.11, 1.0]
+        };
+        self.rect(track.x, track.y, track.w * t, track.h, fill);
+        self.rect(
+            rect.x + rect.w * t - 4.0,
+            rect.y + rect.h * 0.1,
+            8.0,
+            rect.h * 0.8,
+            INK,
+        );
+        self.frame.buttons.push(Button {
+            rect,
+            action: UiAction::Setting(kind),
+            slider: Some(kind),
+        });
     }
 
     /// Isometric block icon for the hotbar: the prototype's real shape boxes, not a
@@ -307,7 +400,18 @@ impl Painter {
         let panel_h = panel_h.min(self.height - 20.0);
         let x = (self.width - panel_w) * 0.5;
         let y = (self.height - panel_h) * 0.5;
-        self.rect(x, y, panel_w, panel_h, [0.035, 0.063, 0.11, 0.97]);
+        let panel = Rect {
+            x,
+            y,
+            w: panel_w,
+            h: panel_h,
+        };
+        match self.ui_layers.and_then(|ids| ids.panel) {
+            Some(layer) => {
+                self.quad_layer(panel, [0.035, 0.063, 0.11, 0.97], SOLID, layer);
+            }
+            None => self.rect(x, y, panel_w, panel_h, [0.035, 0.063, 0.11, 0.97]),
+        }
         self.outline(
             Rect {
                 x,
@@ -401,11 +505,19 @@ fn icon_faces(shape: BlockShape, data: u8, layers: [u32; 3]) -> Vec<IconFace> {
 pub fn build_ui(
     physical_width: u32,
     physical_height: u32,
-    scale_factor: f32,
+    // Window scale, kept for call-site stability; the interface size itself
+    // follows `Settings::ui_scale` (2-4) so the slider owns it.
+    _scale_factor: f32,
     hover: Option<(f32, f32)>,
     model: &UiModel<'_>,
 ) -> UiFrame {
-    let mut painter = Painter::new(physical_width, physical_height, scale_factor, hover);
+    let mut painter = Painter::new(
+        physical_width,
+        physical_height,
+        model.settings.ui_scale,
+        hover,
+    );
+    painter.ui_layers = model.ui_layers;
     if painter.width < 280.0 || painter.height < 180.0 {
         return painter.frame;
     }
@@ -460,6 +572,7 @@ pub fn build_ui(
                 h: 29.0,
             },
             action: UiAction::ToggleGrid,
+            slider: None,
         });
         if model.player.flying {
             painter.rect(right - 8.0, 47.0, 72.0, 22.0, [0.08, 0.29, 0.31, 0.84]);
@@ -534,6 +647,7 @@ pub fn build_ui(
         painter.frame.buttons.push(Button {
             rect,
             action: UiAction::SelectSlot(idx),
+            slider: None,
         });
     }
 
@@ -570,16 +684,22 @@ pub fn build_ui(
 
     if model.screen != UiScreen::Playing {
         let body_h = match (&model.screen, &model.lan.state) {
-            (UiScreen::Paused, LanState::None) => 356.0,
-            (UiScreen::Paused, LanState::Hosting { .. }) => 252.0,
-            (UiScreen::Paused, LanState::Joining { .. }) => 380.0,
+            (UiScreen::MainMenu, _) => 300.0,
+            (UiScreen::Paused, LanState::Playing { .. }) => 320.0,
+            (UiScreen::Paused, _) => 430.0,
+            (UiScreen::Host, _) => 330.0,
+            (UiScreen::Join, LanState::Joining { .. }) => 420.0,
+            (UiScreen::Graphics, _) => 430.0,
             (UiScreen::Help, _) => 404.0,
             (UiScreen::Mods, _) => 350.0,
             _ => 0.0,
         };
         let subtitle = match (&model.screen, &model.lan.state) {
-            (UiScreen::Paused, LanState::Hosting { .. }) => "LAN SERVER • OTHER PLAYERS CAN JOIN",
-            (UiScreen::Paused, LanState::Joining { .. }) => "BROWSE LAN OR ENTER AN IP ADDRESS",
+            (UiScreen::MainMenu, _) => "SINGLEPLAYER / JOIN A FRIEND",
+            (UiScreen::Host, _) => "LAN SERVER • OTHER PLAYERS CAN JOIN",
+            (UiScreen::Join, LanState::Joining { .. }) => "BROWSE LAN OR ENTER AN IP ADDRESS",
+            (UiScreen::Graphics, _) => "GRAPHICS / SAVED AS YOU SLIDE",
+            (UiScreen::Paused, LanState::Playing { .. }) => "PAUSED / CONNECTED AS CLIENT",
             (UiScreen::Paused, _) => "PAUSED / WORLD SIMULATION STOPPED",
             (UiScreen::Help, _) => "CONTROLS / PLAY GUIDE",
             (UiScreen::Mods, _) => "DATA-STAGE PROTOTYPES / RESTART TO RELOAD",
@@ -596,7 +716,81 @@ pub fn build_ui(
         };
 
         match (&model.screen, &model.lan.state) {
-            (UiScreen::Paused, LanState::None) => {
+            (UiScreen::MainMenu, _) => {
+                painter.text(
+                    x + pad,
+                    y + 89.0,
+                    &format!("{} CUBES LOADED", model.chunk_count),
+                    1.5,
+                    MUTED,
+                );
+                painter.text(
+                    x + pad,
+                    y + 112.0,
+                    &format!(
+                        "{} MODS / {} BLOCKS",
+                        model.registry.mods.len(),
+                        hotbar.len()
+                    ),
+                    1.5,
+                    MUTED,
+                );
+                painter.button(
+                    button_rect(0, y + 150.0),
+                    "SINGLEPLAYER",
+                    UiAction::Singleplayer,
+                    true,
+                );
+                painter.button(
+                    button_rect(1, y + 150.0),
+                    "JOIN FRIEND",
+                    UiAction::Join,
+                    false,
+                );
+                painter.button(
+                    button_rect(0, y + 198.0),
+                    "GRAPHICS",
+                    UiAction::OpenGraphics,
+                    false,
+                );
+                painter.button(button_rect(1, y + 198.0), "CONTROLS", UiAction::Help, false);
+                painter.button(
+                    Rect {
+                        x: x + pad,
+                        y: y + 246.0,
+                        w: w - pad * 2.0,
+                        h: 40.0,
+                    },
+                    "QUIT GAME",
+                    UiAction::Quit,
+                    false,
+                );
+            }
+            (UiScreen::Paused, LanState::Playing { .. }) => {
+                painter.text(x + pad, y + 88.0, &model.lan.status, 1.5, MUTED);
+                painter.button(button_rect(0, y + 130.0), "RESUME", UiAction::Resume, true);
+                painter.button(button_rect(1, y + 130.0), "CONTROLS", UiAction::Help, false);
+                painter.button(button_rect(0, y + 178.0), "MODS", UiAction::Mods, false);
+                painter.button(
+                    button_rect(1, y + 178.0),
+                    "GRAPHICS",
+                    UiAction::OpenGraphics,
+                    false,
+                );
+                painter.button(
+                    Rect {
+                        x: x + pad,
+                        y: y + 226.0,
+                        w: w - pad * 2.0,
+                        h: 40.0,
+                    },
+                    "EXIT WORLD",
+                    UiAction::ExitWorld,
+                    false,
+                );
+                painter.center_text(x + w * 0.5, y + 278.0, "ESC TO RESUME", 1.1, MUTED);
+            }
+            (UiScreen::Paused, LanState::None) | (UiScreen::Paused, LanState::Hosting { .. }) => {
                 painter.text(
                     x + pad,
                     y + 89.0,
@@ -627,19 +821,31 @@ pub fn build_ui(
                 painter.button(button_rect(0, y + 246.0), "CONTROLS", UiAction::Help, false);
                 painter.button(button_rect(1, y + 246.0), "MODS", UiAction::Mods, false);
                 painter.button(
+                    button_rect(0, y + 294.0),
+                    "GRAPHICS",
+                    UiAction::OpenGraphics,
+                    false,
+                );
+                painter.button(
+                    button_rect(1, y + 294.0),
+                    "EXIT WORLD",
+                    UiAction::ExitWorld,
+                    false,
+                );
+                painter.button(
                     Rect {
                         x: x + pad,
-                        y: y + 294.0,
+                        y: y + 342.0,
                         w: w - pad * 2.0,
                         h: 40.0,
                     },
-                    "QUIT",
+                    "QUIT GAME",
                     UiAction::Quit,
                     false,
                 );
-                painter.center_text(x + w * 0.5, y + 344.0, "ESC TO RESUME", 1.1, MUTED);
+                painter.center_text(x + w * 0.5, y + 394.0, "ESC TO RESUME", 1.1, MUTED);
             }
-            (UiScreen::Paused, LanState::Hosting { .. }) => {
+            (UiScreen::Host, _) => {
                 painter.text(x + pad, y + 88.0, &model.lan.status, 1.5, MUTED);
                 let names = model.lan.player_names();
                 painter.center_text(
@@ -651,19 +857,42 @@ pub fn build_ui(
                 );
                 painter.button(
                     button_rect(0, y + 158.0),
+                    "SAVE WORLD",
+                    UiAction::SaveWorld,
+                    false,
+                );
+                painter.button(
+                    button_rect(1, y + 158.0),
+                    "LOAD WORLD",
+                    UiAction::LoadWorld,
+                    false,
+                );
+                painter.button(
+                    button_rect(0, y + 206.0),
                     "STOP HOSTING",
                     UiAction::StopHost,
                     false,
                 );
                 painter.button(
-                    button_rect(1, y + 158.0),
+                    button_rect(1, y + 206.0),
                     "RESUME GAME",
                     UiAction::Resume,
                     true,
                 );
+                painter.button(
+                    Rect {
+                        x: x + pad,
+                        y: y + 254.0,
+                        w: w - pad * 2.0,
+                        h: 36.0,
+                    },
+                    "BACK",
+                    UiAction::Back,
+                    false,
+                );
             }
             (
-                UiScreen::Paused,
+                UiScreen::Join,
                 LanState::Joining {
                     servers,
                     selected,
@@ -702,6 +931,7 @@ pub fn build_ui(
                     painter.frame.buttons.push(Button {
                         rect: row,
                         action: UiAction::SelectServer(index),
+                        slider: None,
                     });
                 }
                 if servers.is_empty() {
@@ -742,6 +972,97 @@ pub fn build_ui(
                     UiAction::Back,
                     false,
                 );
+            }
+            (UiScreen::Graphics, _) => {
+                use crate::settings::SettingKind;
+                let control_w = 150.0;
+                let control_x = x + w - pad - control_w;
+                let dist_track = Rect {
+                    x: control_x,
+                    y: y + 96.0,
+                    w: control_w,
+                    h: 24.0,
+                };
+                painter.text(x + pad, y + 101.0, "RENDER DISTANCE", 1.35, MUTED);
+                let dist_value = format!("{} CHUNKS", model.settings.render_distance);
+                painter.text(control_x - 96.0, y + 101.0, &dist_value, 1.35, INK);
+                let dist_t = model.settings.slider_t(SettingKind::RenderDistance);
+                painter.slider(dist_track, SettingKind::RenderDistance, dist_t);
+                let fps_track = Rect {
+                    x: control_x,
+                    y: y + 140.0,
+                    w: control_w,
+                    h: 24.0,
+                };
+                painter.text(x + pad, y + 145.0, "MAX FPS", 1.35, MUTED);
+                let fps_value = format!("{} FPS", model.settings.max_fps);
+                painter.text(control_x - 96.0, y + 145.0, &fps_value, 1.35, INK);
+                let fps_t = model.settings.slider_t(SettingKind::MaxFps);
+                painter.slider(fps_track, SettingKind::MaxFps, fps_t);
+                let scale_track = Rect {
+                    x: control_x,
+                    y: y + 184.0,
+                    w: control_w,
+                    h: 24.0,
+                };
+                painter.text(x + pad, y + 189.0, "UI SCALE", 1.35, MUTED);
+                let scale_value = format!("{:.2}X", model.settings.ui_scale);
+                painter.text(control_x - 96.0, y + 189.0, &scale_value, 1.35, INK);
+                let scale_t = model.settings.slider_t(SettingKind::UiScale);
+                painter.slider(scale_track, SettingKind::UiScale, scale_t);
+                let shadows_btn = Rect {
+                    x: control_x + control_w - 90.0,
+                    y: y + 234.0,
+                    w: 90.0,
+                    h: 32.0,
+                };
+                painter.text(x + pad, y + 243.0, "SHADOWS", 1.35, MUTED);
+                let shadows_label = if model.settings.shadows { "ON" } else { "OFF" };
+                painter.button(
+                    shadows_btn,
+                    shadows_label,
+                    UiAction::Setting(SettingKind::Shadows),
+                    model.settings.shadows,
+                );
+                let soft_btn = Rect {
+                    x: control_x + control_w - 90.0,
+                    y: y + 278.0,
+                    w: 90.0,
+                    h: 32.0,
+                };
+                painter.text(x + pad, y + 287.0, "SOFT SHADOWS", 1.35, MUTED);
+                let soft_label = if model.settings.soft_shadows {
+                    "ON"
+                } else {
+                    "OFF"
+                };
+                painter.button(
+                    soft_btn,
+                    soft_label,
+                    UiAction::Setting(SettingKind::SoftShadows),
+                    model.settings.soft_shadows,
+                );
+                let vsync_btn = Rect {
+                    x: control_x + control_w - 90.0,
+                    y: y + 322.0,
+                    w: 90.0,
+                    h: 32.0,
+                };
+                painter.text(x + pad, y + 331.0, "V-SYNC", 1.35, MUTED);
+                let vsync_label = if model.settings.vsync { "ON" } else { "OFF" };
+                painter.button(
+                    vsync_btn,
+                    vsync_label,
+                    UiAction::Setting(SettingKind::VSync),
+                    model.settings.vsync,
+                );
+                let back = Rect {
+                    x: x + pad,
+                    y: y + 372.0,
+                    w: w - pad * 2.0,
+                    h: 36.0,
+                };
+                painter.button(back, "BACK", UiAction::Back, false);
             }
             (UiScreen::Help, _) => {
                 let rows = [
@@ -810,7 +1131,8 @@ pub fn build_ui(
                     MUTED,
                 );
             }
-            (UiScreen::Paused, LanState::Playing { .. }) => {}
+            // Paused while joining and Join without a live browser fall here.
+            (UiScreen::Paused, _) | (UiScreen::Join, _) => {}
             (UiScreen::Playing, _) => {}
         }
     }
@@ -841,6 +1163,8 @@ mod tests {
                 gpu_chunks: 96,
                 show_grid: false,
                 lan: &LanSession::none(),
+                settings: &crate::settings::Settings::default(),
+                ui_layers: None,
                 nametags: Vec::new(),
             },
         )
@@ -858,8 +1182,61 @@ mod tests {
             .find(|b| b.action == UiAction::Resume)
             .unwrap();
         assert_eq!(
-            frame.action_at(resume.rect.x + 5.0, resume.rect.y + 5.0),
+            frame.action_at(
+                (resume.rect.x + 5.0) * frame.scale,
+                (resume.rect.y + 5.0) * frame.scale
+            ),
             Some(UiAction::Resume)
+        );
+    }
+
+    #[test]
+    fn main_menu_offers_singleplayer_join_and_quit() {
+        let frame = test_frame(UiScreen::MainMenu);
+        let has = |action: UiAction| frame.buttons.iter().any(|b| b.action == action);
+        assert!(has(UiAction::Singleplayer), "singleplayer entry");
+        assert!(has(UiAction::Join), "join a friend");
+        assert!(has(UiAction::Quit), "quit the game");
+        assert!(!has(UiAction::ExitWorld), "no world to exit from the hub");
+    }
+
+    #[test]
+    fn host_panel_carries_save_and_load() {
+        let frame = test_frame(UiScreen::Host);
+        let has = |action: UiAction| frame.buttons.iter().any(|b| b.action == action);
+        assert!(has(UiAction::SaveWorld), "save the world to file");
+        assert!(has(UiAction::LoadWorld), "load the world from file");
+        assert!(has(UiAction::StopHost), "stop hosting");
+    }
+
+    #[test]
+    fn graphics_screen_wires_sliders_and_toggles() {
+        let frame = test_frame(UiScreen::Graphics);
+        let sliders: Vec<_> = frame
+            .buttons
+            .iter()
+            .filter(|b| b.slider.is_some())
+            .collect();
+        assert_eq!(sliders.len(), 3, "distance, fps and ui-scale tracks");
+        let has = |action: UiAction| frame.buttons.iter().any(|b| b.action == action);
+        assert!(has(UiAction::Setting(
+            crate::settings::SettingKind::Shadows
+        )));
+        assert!(has(UiAction::Setting(
+            crate::settings::SettingKind::SoftShadows
+        )));
+        assert!(has(UiAction::Setting(crate::settings::SettingKind::VSync)));
+        // A click at 3/4 across the render-distance track asks for that ratio.
+        let want = crate::settings::SettingKind::RenderDistance;
+        let track = sliders
+            .iter()
+            .find(|b| b.slider == Some(want))
+            .expect("render distance track");
+        let px = (track.rect.x + track.rect.w * 0.75) * frame.scale;
+        let py = (track.rect.y + track.rect.h * 0.5) * frame.scale;
+        assert_eq!(
+            frame.action_at(px, py),
+            Some(UiAction::SettingValue(want, 0.75))
         );
     }
 
@@ -883,12 +1260,16 @@ mod tests {
                     gpu_chunks: 1,
                     show_grid: false,
                     lan: &LanSession::none(),
+                    settings: &crate::settings::Settings::default(),
+                    ui_layers: None,
                     nametags,
                 },
             )
         };
         let base = build(Vec::new());
-        let tagged = build(vec![(640.0, 120.0, "Steve".to_owned())]);
+        // Painter coordinates are physical / ui_scale; the default ui_scale
+        // is 2, so place the tag well inside the 640-wide painter space.
+        let tagged = build(vec![(320.0, 60.0, "Steve".to_owned())]);
         // Five glyphs of "Steve", two triangles each, on top of the base HUD.
         assert_eq!(
             tagged.vertices.len() - base.vertices.len(),
@@ -916,6 +1297,8 @@ mod tests {
                 gpu_chunks: 78,
                 show_grid: false,
                 lan: &LanSession::none(),
+                settings: &crate::settings::Settings::default(),
+                ui_layers: None,
                 nametags: Vec::new(),
             },
         );
@@ -1003,6 +1386,8 @@ mod tests {
                 gpu_chunks: 0,
                 show_grid: false,
                 lan: &LanSession::none(),
+                settings: &crate::settings::Settings::default(),
+                ui_layers: None,
                 nametags: Vec::new(),
             },
         );

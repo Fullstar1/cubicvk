@@ -14,7 +14,8 @@ use crate::world::chunk::CHUNK_VOLUME;
 
 /// Bumped whenever the wire format changes; mismatched peers are rejected on hello.
 /// v2 adds the per-block `data` byte (slab/stair/log state) to edits and chunk data.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// v3 adds `PlayerInfo::held` (the block in hand) and the `HostLeft` kick.
+pub const PROTOCOL_VERSION: u16 = 3;
 /// TCP port a host listens on when the player does not choose one.
 pub const DEFAULT_PORT: u16 = 7777;
 /// UDP port a host answers LAN discovery probes on.
@@ -45,6 +46,7 @@ pub enum MessageKind {
     SyncDone = 11,
     WorldReset = 12,
     ResetRequest = 13,
+    HostLeft = 14,
 }
 
 impl MessageKind {
@@ -63,6 +65,7 @@ impl MessageKind {
             11 => Self::SyncDone,
             12 => Self::WorldReset,
             13 => Self::ResetRequest,
+            14 => Self::HostLeft,
             other => bail!("unknown message kind {other}"),
         })
     }
@@ -76,6 +79,8 @@ pub struct PlayerInfo {
     pub yaw: f32,
     pub pitch: f32,
     pub flags: u8,
+    /// Block id in the player's hand, so other players see what they hold.
+    pub held: u16,
 }
 
 impl PlayerInfo {
@@ -142,6 +147,8 @@ pub enum Message {
     },
     /// Client -> host: ask for a world reset.
     ResetRequest,
+    /// Host -> everyone: the host left the game; clients return to the menu.
+    HostLeft,
 }
 
 impl Message {
@@ -160,6 +167,7 @@ impl Message {
             Self::SyncDone => MessageKind::SyncDone,
             Self::WorldReset { .. } => MessageKind::WorldReset,
             Self::ResetRequest => MessageKind::ResetRequest,
+            Self::HostLeft => MessageKind::HostLeft,
         }
     }
 
@@ -236,6 +244,7 @@ impl Message {
             Self::SyncDone => {}
             Self::WorldReset { showcase } => w.bool(*showcase),
             Self::ResetRequest => {}
+            Self::HostLeft => {}
         }
         let mut frame = Vec::with_capacity(w.bytes.len() + 4);
         frame.extend_from_slice(
@@ -327,6 +336,7 @@ impl Message {
                 Self::WorldReset { showcase }
             }
             MessageKind::ResetRequest => Self::ResetRequest,
+            MessageKind::HostLeft => Self::HostLeft,
         };
         ensure!(
             r.pos == payload.len(),
@@ -360,6 +370,7 @@ pub fn lerp_pose(from: PlayerInfo, to: PlayerInfo, t: f32) -> PlayerInfo {
         yaw: from.yaw + shortest_angle(to.yaw - from.yaw) * t,
         pitch: from.pitch + (to.pitch - from.pitch) * t,
         flags: to.flags,
+        held: to.held,
     }
 }
 
@@ -369,6 +380,7 @@ fn encode_player_info(w: &mut Writer, info: &PlayerInfo) {
     w.f32(info.yaw);
     w.f32(info.pitch);
     w.u8(info.flags);
+    w.u16(info.held);
 }
 
 fn decode_player_info(r: &mut Reader<'_>) -> Result<PlayerInfo> {
@@ -378,6 +390,7 @@ fn decode_player_info(r: &mut Reader<'_>) -> Result<PlayerInfo> {
         yaw: r.f32()?,
         pitch: r.f32()?,
         flags: r.u8()?,
+        held: r.u16()?,
     })
 }
 
@@ -584,7 +597,9 @@ mod tests {
             yaw: 0.14,
             pitch: -0.1,
             flags: FLAG_MOVING,
+            held: 7,
         }));
+        round_trip(Message::HostLeft);
         round_trip(Message::Snapshot {
             players: vec![
                 PlayerInfo {
@@ -593,6 +608,7 @@ mod tests {
                     yaw: 0.0,
                     pitch: 0.0,
                     flags: 0,
+                    held: 0,
                 },
                 PlayerInfo {
                     id: 1,
@@ -600,6 +616,7 @@ mod tests {
                     yaw: 1.0,
                     pitch: 0.5,
                     flags: FLAG_MOVING,
+                    held: 3,
                 },
             ],
         });

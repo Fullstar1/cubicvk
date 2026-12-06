@@ -19,7 +19,7 @@ use crate::vulkan::buffer::{host_coherent, GpuBuffer};
 use crate::vulkan::context::VkContext;
 use crate::vulkan::pipeline::{LineVertex, Pipelines, VoxelPushConstants};
 use crate::vulkan::swapchain::{create_render_pass, SurfaceFormats, SwapchainBundle};
-use crate::vulkan::texture::TextureArray;
+use crate::vulkan::texture::{TextureArray, UiTextures};
 use crate::world::chunk::{world_to_chunk, CHUNK_SIZE_I32};
 use crate::world::mesher::{ChunkMeshData, VoxelVertex};
 use crate::world::raycast::RaycastHit;
@@ -78,6 +78,11 @@ pub struct VulkanRenderer {
     pending_remote_ranges: Vec<(u32, u32)>,
     remote_ranges: Vec<(u32, u32)>,
     needs_resize: bool,
+    /// Present mode: `true` = V-Sync (FIFO), `false` = IMMEDIATE/MAILBOX.
+    vsync: bool,
+    /// Graphics toggles: directional sun term and ambient occlusion.
+    shadows: bool,
+    soft_shadows: bool,
     sun_dir: Vec3,
 }
 
@@ -125,14 +130,16 @@ impl VulkanRenderer {
         // A minimized window has no drawable surface yet; render() retries until it does.
         let size = window.inner_size();
         let swapchain =
-            SwapchainBundle::create(&ctx, size.width, size.height, render_pass, &formats).ok();
+            SwapchainBundle::create(&ctx, size.width, size.height, render_pass, &formats, true)
+                .ok();
         let needs_resize = swapchain.is_none();
         let render_finished = match &swapchain {
             Some(sc) => create_semaphores(&ctx, sc.image_views.len())?,
             None => Vec::new(),
         };
 
-        let textures = TextureArray::create_procedural(&ctx, registry)?;
+        let ui_textures = UiTextures::load();
+        let textures = TextureArray::create_procedural(&ctx, registry, &ui_textures)?;
 
         let bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -245,6 +252,9 @@ impl VulkanRenderer {
             pending_remote_ranges: Vec::new(),
             remote_ranges: Vec::new(),
             needs_resize,
+            vsync: true,
+            shadows: true,
+            soft_shadows: true,
             sun_dir: Vec3::new(0.56, 0.72, 0.41).normalize(),
         })
     }
@@ -267,6 +277,35 @@ impl VulkanRenderer {
 
     pub fn mark_resized(&mut self) {
         self.needs_resize = true;
+    }
+
+    /// Applies the V-Sync toggle: the next swapchain recreation picks the
+    /// matching present mode.
+    pub fn set_vsync(&mut self, vsync: bool) {
+        if self.vsync != vsync {
+            self.vsync = vsync;
+            self.needs_resize = true;
+        }
+    }
+
+    /// Applies the shadow toggles: `shadows` scales the directional sun term,
+    /// `soft_shadows` scales the ambient-occlusion darkening.
+    pub fn set_lighting(&mut self, shadows: bool, soft_shadows: bool) {
+        self.shadows = shadows;
+        self.soft_shadows = soft_shadows;
+    }
+
+    /// Texture-array layers of the optional interface skins, or `None` when
+    /// neither `ui/panel.png` nor `ui/button.png` is present.
+    pub fn ui_layers(&self) -> Option<crate::ui::UiLayerIds> {
+        let tex = self.textures.as_ref()?;
+        if tex.ui_panel.is_none() && tex.ui_button.is_none() {
+            return None;
+        }
+        Some(crate::ui::UiLayerIds {
+            panel: tex.ui_panel.map(|layer| layer as f32),
+            button: tex.ui_button.map(|layer| layer as f32),
+        })
     }
 
     pub fn active_gpu_chunks(&self) -> usize {
@@ -315,8 +354,14 @@ impl VulkanRenderer {
         if let Some(old) = self.swapchain.take() {
             old.destroy(&self.ctx);
         }
-        let sc =
-            SwapchainBundle::create(&self.ctx, width, height, self.render_pass, &self.formats)?;
+        let sc = SwapchainBundle::create(
+            &self.ctx,
+            width,
+            height,
+            self.render_pass,
+            &self.formats,
+            self.vsync,
+        )?;
         if sc.image_views.len() != self.render_finished.len() {
             for sem in self.render_finished.drain(..) {
                 unsafe { self.ctx.device.destroy_semaphore(sem, None) };
@@ -560,7 +605,12 @@ impl VulkanRenderer {
                 view_proj: view_proj.to_cols_array_2d(),
                 cam_pos_fog_start: [eye.x, eye.y, eye.z, 54.0],
                 sun_dir_fog_end: [self.sun_dir.x, self.sun_dir.y, self.sun_dir.z, 86.0],
-                params: [0.9, 0.0, 0.0, 0.0],
+                params: [
+                    0.9,
+                    if self.shadows { 1.0 } else { 0.0 },
+                    if self.soft_shadows { 1.0 } else { 0.0 },
+                    0.0,
+                ],
             };
             device.cmd_push_constants(cmd, pipes.voxel_layout, stages, 0, bytemuck::bytes_of(&pc));
             for (coord, _) in &visible {

@@ -2,6 +2,7 @@ pub mod block;
 pub mod chunk;
 pub mod mesher;
 pub mod raycast;
+pub mod save;
 pub mod shape;
 
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,10 @@ pub struct CubicWorld {
     pub registry: Arc<BlockRegistry>,
     pub chunks: HashMap<IVec3, CubicChunk>,
     pub dirty: HashSet<IVec3>,
+    /// Horizontal chunk render distance (the graphics-settings slider, 2-64).
+    /// Chunks outside this radius are neither streamed nor drawn, including
+    /// chunks other players' LAN edits created far away.
+    pub horiz_radius: i32,
     saved_edits: HashMap<IVec3, SavedChunk>,
     last_center: Option<IVec3>,
 }
@@ -33,6 +38,7 @@ impl CubicWorld {
             registry,
             chunks: HashMap::new(),
             dirty: HashSet::new(),
+            horiz_radius: HORIZ_RADIUS,
             saved_edits: HashMap::new(),
             last_center: None,
         };
@@ -216,10 +222,11 @@ impl CubicWorld {
         let min_cy = (-2).min(center.y - VERT_RADIUS);
         let max_cy = 1.max(center.y + VERT_RADIUS);
 
-        for cx in (center.x - HORIZ_RADIUS)..=(center.x + HORIZ_RADIUS) {
-            for cz in (center.z - HORIZ_RADIUS)..=(center.z + HORIZ_RADIUS) {
+        let radius = self.horiz_radius;
+        for cx in (center.x - radius)..=(center.x + radius) {
+            for cz in (center.z - radius)..=(center.z + radius) {
                 let d2 = (cx - center.x).pow(2) + (cz - center.z).pow(2);
-                if d2 > HORIZ_RADIUS * HORIZ_RADIUS + 2 {
+                if d2 > radius * radius + 2 {
                     continue;
                 }
                 for cy in min_cy..=max_cy {
@@ -228,7 +235,7 @@ impl CubicWorld {
             }
         }
 
-        let unload_h2 = (HORIZ_RADIUS + 2).pow(2);
+        let unload_h2 = (self.horiz_radius + 2).pow(2);
         let unload_v = VERT_RADIUS + 3;
         let to_remove: Vec<IVec3> = self
             .chunks
@@ -251,6 +258,44 @@ impl CubicWorld {
         }
 
         to_remove
+    }
+
+    /// Stashed edits for chunks that streamed out: `(coord, contents)`.
+    pub fn stashed_edits(&self) -> Vec<(IVec3, SavedChunk)> {
+        self.saved_edits
+            .iter()
+            .map(|(&coord, saved)| (coord, saved.clone()))
+            .collect()
+    }
+
+    /// Drops every chunk (and stash) so a world file can refill the world.
+    pub fn clear_for_load(&mut self) {
+        self.chunks.clear();
+        self.dirty.clear();
+        self.saved_edits.clear();
+        self.last_center = None;
+    }
+
+    /// Inserts a chunk straight from a world file, marked dirty for a re-mesh.
+    pub fn insert_saved(&mut self, coord: IVec3, saved: SavedChunk) {
+        let chunk = CubicChunk::from_saved(coord, saved, &self.registry);
+        self.dirty.insert(coord);
+        self.chunks.insert(coord, chunk);
+    }
+
+    /// Changes the horizontal render distance and forces the next
+    /// `stream_around` pass to re-evaluate which chunks load and unload.
+    pub fn set_horiz_radius(&mut self, radius: i32) {
+        self.horiz_radius = radius.clamp(2, 64);
+        self.last_center = None;
+    }
+
+    /// Whether `coord` lies inside the horizontal render distance around
+    /// `center` (both chunk coordinates): the same circle `stream_around`
+    /// loads, so meshes for chunks outside it are never drawn.
+    pub fn in_render_range(&self, coord: IVec3, center: IVec3) -> bool {
+        let d = coord - center;
+        d.x * d.x + d.z * d.z <= self.horiz_radius * self.horiz_radius + 2
     }
 
     pub fn tick_flashes(&mut self, dt: f32) {
@@ -368,6 +413,25 @@ mod tests {
 
     fn world() -> CubicWorld {
         CubicWorld::new(false, Arc::new(BlockRegistry::builtin()))
+    }
+
+    #[test]
+    fn render_range_follows_the_radius_setting() {
+        let mut world = world();
+        let center = IVec3::ZERO;
+        // Default radius 5: the circle loads 5^2 + 2.
+        assert!(world.in_render_range(IVec3::new(5, 0, 0), center));
+        assert!(!world.in_render_range(IVec3::new(6, 0, 0), center));
+        // Shrinking the slider radius shrinks the drawn set...
+        world.set_horiz_radius(2);
+        assert!(!world.in_render_range(IVec3::new(3, 0, 0), center));
+        assert!(world.in_render_range(IVec3::new(2, 0, 0), center));
+        // ...and the setting is clamped to the advertised 2-64 range.
+        world.set_horiz_radius(999);
+        assert_eq!(world.horiz_radius, 64);
+        assert!(world.in_render_range(IVec3::new(64, 0, 0), center));
+        world.set_horiz_radius(1);
+        assert_eq!(world.horiz_radius, 2);
     }
 
     #[test]
