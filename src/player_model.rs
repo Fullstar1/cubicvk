@@ -401,8 +401,7 @@ mod tests {
             };
             for vertex in &mesh[face_index * 6..face_index * 6 + 6] {
                 assert_eq!(
-                    vertex.layer as u32,
-                    want,
+                    vertex.layer as u32, want,
                     "face {face_index} must sample its own layer"
                 );
             }
