@@ -32,6 +32,7 @@ use crate::player::{Player, EYE_HEIGHT, REACH_DISTANCE};
 use crate::player_model::{build_hand_mesh, build_player_mesh, lagged_body_yaw, skin_layers, Pose};
 use crate::prototype::{BlockRegistry, BlockShape};
 use crate::ui::{build_ui, UiAction, UiFrame, UiModel, UiScreen};
+use crate::vulkan::texture::sun_layer;
 use crate::vulkan::VulkanRenderer;
 use crate::world::block::BlockId;
 use crate::world::chunk::world_to_chunk;
@@ -867,6 +868,47 @@ impl App {
                 &mut remote_vertices,
             );
             remote_ranges.push((start, len));
+        }
+        // The sun: a far billboard through the opaque voxel pipeline, anchored
+        // just past the fog end (behind every terrain face, inside the far
+        // plane). The shader exempts its texture layer from fog and lighting.
+        if let Some(renderer) = self.renderer.as_ref() {
+            let distance = renderer.fog_end() + 24.0;
+            let anchor = view.eye_pos() + crate::world::mesher::SUN_DIR * distance;
+            let fwd = view.look_dir();
+            let right = {
+                let r = fwd.cross(Vec3::Y);
+                if r.length_squared() < 1e-6 {
+                    Vec3::X
+                } else {
+                    r.normalize()
+                }
+            };
+            let up = right.cross(fwd);
+            let half = distance * 0.035;
+            let layer = sun_layer(&self.registry) as f32;
+            let corners = [
+                anchor - right * half - up * half,
+                anchor + right * half - up * half,
+                anchor + right * half + up * half,
+                anchor - right * half + up * half,
+            ];
+            let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+            // Two counter-clockwise triangles: bl, br, tr + bl, tr, tl.
+            let order = [0usize, 1, 2, 0, 2, 3];
+            let start = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
+            for &index in &order {
+                let pos = corners[index];
+                remote_vertices.push(VoxelVertex {
+                    pos: [pos.x, pos.y, pos.z],
+                    uv: uvs[index],
+                    layer,
+                    packed_face: 0.0,
+                    ao: 1.0,
+                });
+            }
+            let end = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
+            remote_ranges.push((start, end - start));
         }
         if let Some(renderer) = self.renderer.as_mut() {
             let _ = renderer.update_remote_players(&remote_vertices, &remote_ranges);
