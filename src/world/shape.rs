@@ -68,153 +68,135 @@ pub fn facing_from_dir(dir: Vec3) -> u8 {
     }
 }
 
-/// Edges of the convex hull of a shape's boxes: one connected wireframe for any
-/// geometry. A slab's hull is the slab itself; a stair's hull is a single wedge
-/// instead of two stacked box outlines.
-pub fn convex_hull_edges(boxes: impl IntoIterator<Item = Aabb>) -> Vec<([f32; 3], [f32; 3])> {
-    let mut verts: Vec<[f32; 3]> = Vec::new();
-    for b in boxes {
-        for corner in [
-            [b.min[0], b.min[1], b.min[2]],
-            [b.max[0], b.min[1], b.min[2]],
-            [b.min[0], b.max[1], b.min[2]],
-            [b.max[0], b.max[1], b.min[2]],
-            [b.min[0], b.min[1], b.max[2]],
-            [b.max[0], b.min[1], b.max[2]],
-            [b.min[0], b.max[1], b.max[2]],
-            [b.max[0], b.max[1], b.max[2]],
-        ] {
-            if !verts.contains(&corner) {
-                verts.push(corner);
-            }
-        }
-    }
-    if verts.len() < 4 {
-        return Vec::new();
-    }
-    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let cross = |a: [f32; 3], b: [f32; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
+/// Outline of a shape's boxes: the visible edges of the union's surface.
+///
+/// The convex hull is wrong for non-convex shapes - a stair's hull cuts a smooth
+/// diagonal across the steps, which no real stair has. Every box edge is split at
+/// its neighbours' boundaries and kept only when it is neither buried inside the
+/// union nor a flat seam where two faces of the same orientation continue each
+/// other. What survives is a set of axis-aligned segments following the shape's
+/// real zig-zag profile: a slab outlines its own box, a stair gets its steps.
+pub fn outline_edges(boxes: impl IntoIterator<Item = Aabb>) -> Vec<([f32; 3], [f32; 3])> {
+    let boxes: Vec<Aabb> = boxes.into_iter().collect();
+    const EPS: f32 = 1e-3;
+    let inside = |b: &Aabb, p: [f32; 3]| -> bool {
+        (0..3).all(|i| p[i] >= b.min[i] - EPS && p[i] <= b.max[i] + EPS)
     };
-    const EPS: f32 = 1e-5;
-    // Supporting planes: vertex triples whose plane leaves every point on one side.
-    // Each plane's coplanar points are reduced to their 2D convex hull so interior
-    // corners never join the outline.
-    let mut faces: Vec<Vec<usize>> = Vec::new();
-    let mut seen: Vec<Vec<usize>> = Vec::new();
-    let n = verts.len();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            for k in (j + 1)..n {
-                let normal = cross(sub(verts[j], verts[i]), sub(verts[k], verts[i]));
-                if dot(normal, normal) < 1e-12 {
-                    continue;
-                }
-                let mut all_pos = true;
-                let mut all_neg = true;
-                let mut on_plane = Vec::new();
-                for (l, v) in verts.iter().enumerate() {
-                    let d = dot(normal, sub(*v, verts[i]));
-                    all_pos &= d >= -EPS;
-                    all_neg &= d <= EPS;
-                    if d.abs() <= EPS {
-                        on_plane.push(l);
-                    }
-                }
-                if !(all_pos || all_neg) || on_plane.len() < 3 {
-                    continue;
-                }
-                let mut key = on_plane.clone();
-                key.sort_unstable();
-                if seen.contains(&key) {
-                    continue;
-                }
-                seen.push(key);
-                // Orthonormal in-plane basis for the 2D hull below.
-                let mut centre = [0.0f32; 3];
-                for &l in &on_plane {
-                    for axis in 0..3 {
-                        centre[axis] += verts[l][axis] / on_plane.len() as f32;
-                    }
-                }
-                let u_raw = sub(verts[on_plane[0]], centre);
-                let u_len = dot(u_raw, u_raw).sqrt();
-                if u_len <= EPS {
-                    continue;
-                }
-                let u = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len];
-                let w = {
-                    let nlen = dot(normal, normal).sqrt();
-                    let n = [normal[0] / nlen, normal[1] / nlen, normal[2] / nlen];
-                    cross(n, u)
+    // Hidden under the union (buried), or lying flat where two boxes' faces of
+    // the same orientation meet - that seam is not part of the outline.
+    let covered = |p0: [f32; 3], p1: [f32; 3]| -> bool {
+        let axis = (0..3).find(|&i| (p0[i] - p1[i]).abs() > EPS).unwrap_or(3);
+        if axis == 3 {
+            return false;
+        }
+        let (t0, t1) = if axis == 0 {
+            (1, 2)
+        } else if axis == 1 {
+            (0, 2)
+        } else {
+            (0, 1)
+        };
+        // Buried when every perpendicular offset around the segment is inside.
+        let mut buried = true;
+        'offsets: for s0 in [1.0f32, -1.0] {
+            for s1 in [1.0f32, -1.0] {
+                let off = |p: [f32; 3]| {
+                    let mut q = p;
+                    q[t0] += s0;
+                    q[t1] += s1;
+                    boxes.iter().any(|b| inside(b, q))
                 };
-                // Monotone chain over the projected points (drops interior corners
-                // and collinear midpoints).
-                let mut pts: Vec<(f32, f32, usize)> = on_plane
-                    .iter()
-                    .map(|&l| {
-                        let v = sub(verts[l], centre);
-                        (dot(v, u), dot(v, w), l)
-                    })
-                    .collect();
-                pts.sort_by(|a, b| {
-                    a.0.partial_cmp(&b.0)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                });
-                let orient = |a: usize, b: usize, c: usize| {
-                    (pts[b].0 - pts[a].0) * (pts[c].1 - pts[a].1)
-                        - (pts[b].1 - pts[a].1) * (pts[c].0 - pts[a].0)
-                };
-                // Andrew's monotone chain over `pts` positions; collinear and
-                // interior points fall out of the ring.
-                let mut ring: Vec<usize> = Vec::new();
-                for p in 0..pts.len() {
-                    while ring.len() >= 2 {
-                        let (a, b) = (ring[ring.len() - 2], ring[ring.len() - 1]);
-                        if orient(a, b, p) > 0.0 {
-                            break;
-                        }
-                        ring.pop();
-                    }
-                    ring.push(p);
+                if !(off(p0) && off(p1)) {
+                    buried = false;
+                    break 'offsets;
                 }
-                let lower_len = ring.len() + 1;
-                for p in (0..pts.len()).rev() {
-                    while ring.len() >= lower_len {
-                        let (a, b) = (ring[ring.len() - 2], ring[ring.len() - 1]);
-                        if orient(a, b, p) > 0.0 {
-                            break;
+            }
+        }
+        if buried {
+            return true;
+        }
+        // Flat seam: both endpoints lie on faces of two different boxes that
+        // share an axis and a side, and therefore the same outward normal.
+        for i in 0..boxes.len() {
+            for j in (i + 1)..boxes.len() {
+                for k in 0..3 {
+                    for edge in [boxes[i].min[k], boxes[i].max[k]] {
+                        if (boxes[j].min[k] - edge).abs() > EPS
+                            && (boxes[j].max[k] - edge).abs() > EPS
+                        {
+                            continue;
                         }
-                        ring.pop();
+                        let on_face = |b: &Aabb, p: [f32; 3]| -> bool {
+                            (0..3).all(|m| {
+                                if m == k {
+                                    (p[m] - edge).abs() <= EPS
+                                } else {
+                                    p[m] >= b.min[m] - EPS && p[m] <= b.max[m] + EPS
+                                }
+                            })
+                        };
+                        if on_face(&boxes[i], p0)
+                            && on_face(&boxes[i], p1)
+                            && on_face(&boxes[j], p0)
+                            && on_face(&boxes[j], p1)
+                        {
+                            return true;
+                        }
                     }
-                    ring.push(p);
                 }
-                ring.pop(); // closing point repeats the start
-                let ring: Vec<usize> = ring.iter().map(|&p| pts[p].2).collect();
-                if ring.len() >= 3 {
-                    faces.push(ring);
+            }
+        }
+        false
+    };
+
+    let mut segments = Vec::new();
+    for (i, b) in boxes.iter().enumerate() {
+        for axis in 0..3 {
+            let (t0, t1) = if axis == 0 {
+                (1, 2)
+            } else if axis == 1 {
+                (0, 2)
+            } else {
+                (0, 1)
+            };
+            for fixed0 in [b.min[t0], b.max[t0]] {
+                for fixed1 in [b.min[t1], b.max[t1]] {
+                    // Split the edge where other boxes' boundaries cross it.
+                    let mut cuts = vec![b.min[axis], b.max[axis]];
+                    for (j, other) in boxes.iter().enumerate() {
+                        if j == i {
+                            continue;
+                        }
+                        for c in [other.min[axis], other.max[axis]] {
+                            if c > b.min[axis] + EPS && c < b.max[axis] - EPS {
+                                cuts.push(c);
+                            }
+                        }
+                    }
+                    cuts.sort_by(|x, y| x.total_cmp(y));
+                    cuts.dedup_by(|x, y| (*x - *y).abs() <= EPS);
+                    for pair in cuts.windows(2) {
+                        let (start, end) = (pair[0], pair[1]);
+                        if end - start <= EPS {
+                            continue;
+                        }
+                        let mut p0 = [0.0f32; 3];
+                        let mut p1 = [0.0f32; 3];
+                        p0[axis] = start;
+                        p1[axis] = end;
+                        p0[t0] = fixed0;
+                        p1[t0] = fixed0;
+                        p0[t1] = fixed1;
+                        p1[t1] = fixed1;
+                        if !covered(p0, p1) {
+                            segments.push((p0, p1));
+                        }
+                    }
                 }
             }
         }
     }
-    let mut edges: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
-    for face in &faces {
-        for t in 0..face.len() {
-            let a = face[t];
-            let b = face[(t + 1) % face.len()];
-            edges.insert((a.min(b), a.max(b)));
-        }
-    }
-    edges
-        .into_iter()
-        .map(|(a, b)| (verts[a], verts[b]))
-        .collect()
+    segments
 }
 
 /// The `data` byte an icon or first-person viewmodel shows for `shape`: the resting
@@ -238,7 +220,10 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
     match shape {
         BlockShape::Cube => [Some(Aabb::FULL), None],
         BlockShape::Slab => {
-            if data & SLAB_VERTICAL != 0 {
+            if data & (SLAB_BOTTOM | SLAB_TOP) == (SLAB_BOTTOM | SLAB_TOP) {
+                // Both halves - horizontal or vertical - make one solid block.
+                [Some(Aabb::FULL), None]
+            } else if data & SLAB_VERTICAL != 0 {
                 // Wall panel: thin half of the cell, material on the side opposite the
                 // facing so the flat face points out (facing = the hit normal it was
                 // placed against).
@@ -255,11 +240,10 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
                 let bottom = data & SLAB_BOTTOM != 0;
                 let top = data & SLAB_TOP != 0;
                 match (bottom, top) {
-                    (true, true) => [Some(Aabb::FULL), None],
                     (true, false) => [Some(Aabb::new([0.0, 0.0, 0.0], [1.0, 0.5, 1.0])), None],
                     (false, true) => [Some(Aabb::new([0.0, 0.5, 0.0], [1.0, 1.0, 1.0])), None],
                     // An empty slab cell behaves like a full cube for safety.
-                    (false, false) => [Some(Aabb::FULL), None],
+                    _ => [Some(Aabb::FULL), None],
                 }
             }
         }
@@ -363,7 +347,7 @@ pub fn placement_for(
     let existing_data = world.get_data(hit.block);
     let existing_proto = world.registry.get(existing);
 
-    match proto.shape {
+    let mut result = match proto.shape {
         BlockShape::Slab => {
             // Stacking: clicking the internal face of a half slab fills the other half
             // of the SAME cell (a "double slab").
@@ -383,21 +367,38 @@ pub fn placement_for(
                     return Some((hit.block, existing_data | SLAB_BOTTOM));
                 }
             }
+            // A vertical slab clicked on its open flat face takes the cell's other
+            // half: two halves make one solid block, exactly like the horizontal
+            // double slab above.
+            if existing_proto.shape == BlockShape::Slab && existing_data & SLAB_VERTICAL != 0 {
+                let delta = facing_delta(existing_data & 0b11);
+                let axis = if delta.x != 0 { 0 } else { 2 };
+                let positive = if axis == 0 { delta.x > 0 } else { delta.z > 0 };
+                let pointing_open = if positive {
+                    hit.normal[axis] == 1
+                } else {
+                    hit.normal[axis] == -1
+                };
+                if hit.normal[axis] != 0 && pointing_open {
+                    return Some((hit.block, SLAB_VERTICAL | SLAB_BOTTOM | SLAB_TOP));
+                }
+            }
             // Vertical slab: clicking a vertical face of a full block mounts one flush
             // against that wall, its flat face pointing out along the hit normal.
             if hit.normal.y == 0
                 && !(existing_proto.shape == BlockShape::Slab && existing_data & SLAB_VERTICAL == 0)
             {
                 let facing = facing_from_dir(hit.normal.as_vec3());
-                return Some((hit.block + hit.normal, SLAB_VERTICAL | facing));
-            }
-            let target = hit.block + hit.normal;
-            let data = if hit.normal == -IVec3::Y {
-                SLAB_TOP // hanging from the ceiling above
+                Some((hit.block + hit.normal, SLAB_VERTICAL | facing))
             } else {
-                SLAB_BOTTOM // resting on the block below
-            };
-            Some((target, data))
+                let target = hit.block + hit.normal;
+                let data = if hit.normal == -IVec3::Y {
+                    SLAB_TOP // hanging from the ceiling above
+                } else {
+                    SLAB_BOTTOM // resting on the block below
+                };
+                Some((target, data))
+            }
         }
         BlockShape::Stairs => {
             let target = hit.block + hit.normal;
@@ -425,7 +426,34 @@ pub fn placement_for(
             };
             Some((target, data))
         }
+    };
+    // Partial geometry in a fresh cell must never be destroyed: stack when
+    // the halves combine into one block, otherwise the placement is refused
+    // (clicking the ground through the empty half of a hanging slab used to
+    // overwrite the slab above). Full cubes are left alone — a real raycast
+    // only passes through cells their geometry does not cover.
+    if let Some((target, data)) = result {
+        if target != hit.block && world.is_loaded(target) {
+            let target_id = world.get_block(target);
+            if target_id != BlockId::Air {
+                let target_proto = world.registry.get(target_id);
+                if target_proto.shape != BlockShape::Cube {
+                    let stackable = proto.shape == BlockShape::Slab
+                        && target_proto.shape == BlockShape::Slab
+                        && data & SLAB_VERTICAL == 0
+                        && world.get_data(target) & SLAB_VERTICAL == 0;
+                    result = if stackable {
+                        let target_data = world.get_data(target);
+                        let merged = target_data | data;
+                        (merged != target_data).then_some((target, merged))
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
     }
+    result
 }
 
 /// What a break leaves behind: `(id, data)` after removing the piece the hit touched.
@@ -507,22 +535,42 @@ mod tests {
     }
 
     #[test]
-    fn hull_of_a_slab_is_its_own_single_box() {
+    fn outline_of_a_slab_is_its_own_single_box() {
         let slab = shape_boxes(BlockShape::Slab, SLAB_BOTTOM);
-        let edges = convex_hull_edges(slab.into_iter().flatten());
-        assert_eq!(edges.len(), 12, "a slab hull is exactly its box");
+        let edges = outline_edges(slab.into_iter().flatten());
+        assert_eq!(edges.len(), 12, "a slab outline is exactly its box");
+        for (a, b) in &edges {
+            let axes = (0..3).filter(|&i| (a[i] - b[i]).abs() > 1e-4).count();
+            assert_eq!(axes, 1, "outline edge must be axis-aligned");
+        }
     }
 
     #[test]
-    fn hull_of_a_stair_is_one_connected_object_not_two_boxes() {
+    fn outline_of_a_stair_is_a_connected_zigzag_not_a_smooth_ramp() {
         let stair = shape_boxes(BlockShape::Stairs, 0);
-        let edges = convex_hull_edges(stair.into_iter().flatten());
-        // Two separate box outlines would push 24 edges; the hull merges them
-        // into a single pentagon-prism wireframe.
+        let edges = outline_edges(stair.into_iter().flatten());
+        // A convex hull would cut a smooth diagonal across the steps; the real
+        // outline keeps the whole step profile and needs more segments.
         assert!(
-            (12..24).contains(&edges.len()),
-            "hull must merge the two stair boxes, got {} edges",
+            (16..30).contains(&edges.len()),
+            "zig-zag outline must keep the step edges, got {} segments",
             edges.len()
+        );
+        // Every segment runs along a single axis - a diagonal edge anywhere
+        // would mean the smooth ramp slipped back in.
+        for (a, b) in &edges {
+            let axes = (0..3).filter(|&i| (a[i] - b[i]).abs() > 1e-4).count();
+            assert_eq!(axes, 1, "outline edge must be axis-aligned");
+        }
+        // The riser: a vertical edge on the step's front face (z = 0.5).
+        assert!(
+            edges.iter().any(|(a, b)| {
+                (a[0] - b[0]).abs() < 1e-4
+                    && (a[2] - b[2]).abs() < 1e-4
+                    && (a[1] - b[1]).abs() > 1e-4
+                    && (a[2] - 0.5).abs() < 1e-4
+            }),
+            "missing the stair's vertical riser edge"
         );
         // Every vertex must be reachable by walking shared endpoints: one object.
         let key = |p: [f32; 3]| {
@@ -632,6 +680,68 @@ mod tests {
         assert_eq!(
             placement_for(&world, &mid, Vec3::new(2.5, 2.0, 5.0), BlockId::Slab),
             Some((IVec3::new(2, 1, 2), SLAB_BOTTOM | SLAB_TOP))
+        );
+    }
+
+    #[test]
+    fn vertical_slab_clicked_on_its_open_face_fills_the_cell() {
+        let mut world = world();
+        // Panel hugging x = 0 (facing +X): its open flat face is at x = 0.5.
+        let panel = SLAB_VERTICAL | 1;
+        world.set_block_data(IVec3::new(0, 1, 0), BlockId::Slab, panel, false);
+        let through = hit(
+            IVec3::new(0, 1, 0),
+            IVec3::X,
+            Vec3::new(0.5, 1.5, 0.5),
+            BlockId::Slab,
+        );
+        let eye = Vec3::new(3.0, 1.5, 0.5);
+        let placed = placement_for(&world, &through, eye, BlockId::Slab);
+        let (cell, data) = placed.expect("clicking the open face fills the cell's other half");
+        assert_eq!(cell, IVec3::new(0, 1, 0));
+        assert_eq!(data, SLAB_VERTICAL | SLAB_BOTTOM | SLAB_TOP);
+        // Two halves - vertical or horizontal - are one solid block.
+        assert_eq!(
+            shape_boxes(BlockShape::Slab, data),
+            [Some(Aabb::FULL), None]
+        );
+    }
+
+    #[test]
+    fn ground_under_a_hanging_top_slab_stacks_instead_of_erasing_it() {
+        let mut world = world();
+        world.set_block(IVec3::new(0, 0, 0), BlockId::Grass, false);
+        world.set_block_data(IVec3::new(0, 1, 0), BlockId::Slab, SLAB_TOP, false);
+        // The ray passes the empty lower half of the hanging slab's cell and
+        // hits the grass top with a +Y normal; the target cell holds the slab.
+        let through = hit(
+            IVec3::new(0, 0, 0),
+            IVec3::Y,
+            Vec3::new(0.5, 1.0, 0.5),
+            BlockId::Grass,
+        );
+        assert_eq!(
+            placement_for(&world, &through, Vec3::new(0.5, 0.0, 3.5), BlockId::Slab),
+            Some((IVec3::new(0, 1, 0), SLAB_BOTTOM | SLAB_TOP))
+        );
+    }
+
+    #[test]
+    fn placement_never_overwrites_a_slab_half_that_is_already_there() {
+        let mut world = world();
+        world.set_block(IVec3::new(0, 0, 0), BlockId::Grass, false);
+        world.set_block_data(IVec3::new(0, 1, 0), BlockId::Slab, SLAB_BOTTOM, false);
+        let through = hit(
+            IVec3::new(0, 0, 0),
+            IVec3::Y,
+            Vec3::new(0.5, 1.0, 0.5),
+            BlockId::Grass,
+        );
+        // The bottom half is already there: stacking again changes nothing and
+        // must not rewrite the cell (a rewrite used to wipe the top half).
+        assert_eq!(
+            placement_for(&world, &through, Vec3::new(0.5, 0.0, 3.5), BlockId::Slab),
+            None
         );
     }
 

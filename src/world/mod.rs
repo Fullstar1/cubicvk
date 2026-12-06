@@ -111,6 +111,12 @@ impl CubicWorld {
         }
     }
 
+    /// Whether the chunk holding `pos` is loaded. Unloaded cells never hold
+    /// placed geometry — `get_block` falls back to flat terrain for them.
+    pub fn is_loaded(&self, pos: IVec3) -> bool {
+        self.chunks.contains_key(&world_to_chunk(pos))
+    }
+
     /// The `data` byte of the cell at `pos` (0 for unloaded terrain).
     pub fn get_data(&self, pos: IVec3) -> u8 {
         let ccoord = world_to_chunk(pos);

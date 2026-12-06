@@ -154,9 +154,11 @@ with byte-identical mod folders.
 A mod block may declare `"shape": "slab"` or `"shape": "stairs"`; the default
 is `"cube"`. Slabs and stairs behave like the built-ins: you place them by
 clicking a face, a bottom slab stacks into a double slab when you click its
-top, stairs can be flipped upside down against a ceiling, and breaking removes
-only the half you aimed at. The per-block `data` byte that records which half
-and which way the block faces is chosen by the engine at placement time — mods
+top, a vertical slab fills the rest of its cell when you click its open face
+(both halves together are one solid block), stairs can be flipped upside down
+against a ceiling, and breaking removes only the half you aimed at. The
+per-block `data` byte that records which half and which way the block faces is
+chosen by the engine at placement time — mods
 do not set it, and there is no `shape`-independent `oriented` key yet (that
 stays engine-side for logs). `connect_group` still requires a cube shape.
 
