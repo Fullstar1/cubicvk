@@ -445,9 +445,10 @@ impl App {
             self.world
                 .set_shadow_quality(self.settings.shadow_quality as u8);
         }
+        let radius = self.effective_radius();
         if let Some(renderer) = &mut self.renderer {
             renderer.set_shadow_quality(self.settings.shadow_quality as u8);
-            renderer.set_render_distance(self.effective_radius());
+            renderer.set_render_distance(radius);
             if crate::settings::Settings::vsync_changed(old, &self.settings) {
                 renderer.set_vsync(self.settings.vsync);
             }

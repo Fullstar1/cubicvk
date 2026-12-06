@@ -402,6 +402,7 @@ where
                         &sample_world,
                         &mut light_cache,
                         sun,
+                        shadow_quality,
                         verts,
                         indices,
                     );
@@ -603,6 +604,7 @@ fn emit_partial_cell<F, O, S>(
     sample_world: &S,
     light_cache: &mut HashMap<IVec3, f32>,
     sun: Vec3,
+    shadow_quality: u8,
     verts: &mut Vec<VoxelVertex>,
     indices: &mut Vec<u32>,
 ) where
