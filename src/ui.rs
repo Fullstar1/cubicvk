@@ -265,8 +265,9 @@ impl Painter {
         let alpha = if transparent { 0.78 } else { 1.0 };
         let top = layers[0] as f32;
         let side = layers[2] as f32;
-        // Camera sees the top (+Y), west (-X) and north (-Z) faces. Block-local
-        // coordinates in [0, 1] project to slot pixels around (cx, cy).
+        // Camera sees the top (+Y), south (+Z, screen-left) and east (+X,
+        // screen-right) faces — the back faces would render behind the model.
+        // Block-local coordinates in [0, 1] project to slot pixels around (cx, cy).
         let project = |p: [f32; 3]| -> [f32; 2] {
             [
                 cx + (p[0] - p[2]) * 10.0,
@@ -276,8 +277,8 @@ impl Painter {
         // Painter has no depth buffer: draw far boxes first so near steps overlap.
         let mut boxes: Vec<_> = shape_boxes(shape, data).into_iter().flatten().collect();
         boxes.sort_by(|a, b| {
-            (b.min[0] + b.min[2])
-                .partial_cmp(&(a.min[0] + a.min[2]))
+            (a.min[0] + a.max[0] + a.min[2] + a.max[2])
+                .partial_cmp(&(b.min[0] + b.max[0] + b.min[2] + b.max[2]))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         for box_ in boxes {
@@ -292,21 +293,22 @@ impl Painter {
                 [1.0, 1.0, 1.0, alpha],
                 top,
             );
-            // West face: top-back, top-front, bottom-front, bottom-back.
+            // South (+Z) face, screen-left: top-left, top-right, bottom-right,
+            // bottom-left.
             self.parallelogram(
                 project([x0, y1, z1]),
-                project([x0, y1, z0]),
-                project([x0, y0, z0]),
+                project([x1, y1, z1]),
+                project([x1, y0, z1]),
                 project([x0, y0, z1]),
                 [0.72, 0.72, 0.72, alpha],
                 side,
             );
-            // North face: top-left, top-right, bottom-right, bottom-left.
+            // East (+X) face, screen-right.
             self.parallelogram(
-                project([x0, y1, z0]),
+                project([x1, y1, z1]),
                 project([x1, y1, z0]),
                 project([x1, y0, z0]),
-                project([x0, y0, z0]),
+                project([x1, y0, z1]),
                 [0.52, 0.52, 0.52, alpha],
                 side,
             );

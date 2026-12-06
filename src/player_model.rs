@@ -47,6 +47,9 @@ pub fn skin_layers(block_layers: u32, player_id: u8) -> SkinLayers {
 pub struct Pose {
     /// Same convention as `Player::yaw`: 0 looks towards -Z, growing towards +X.
     pub yaw: f32,
+    /// Torso and limb yaw. Trails `yaw` through a dead zone (see `lagged_body_yaw`)
+    /// so the body only turns once the head has led it far enough.
+    pub body_yaw: f32,
     /// Head tilt; positive looks up, like `Player::pitch`.
     pub pitch: f32,
     /// Leg swing angle in radians; the arms swing by the same amount the other way.
@@ -89,6 +92,18 @@ impl Part {
     }
 }
 
+/// Body yaw for a head at `head` given the body's previous angle: inside the dead
+/// zone the body holds still; past it the body trails the head by exactly the zone,
+/// so small look-arounds never twist the torso.
+pub fn lagged_body_yaw(body: f32, head: f32, dead_zone: f32) -> f32 {
+    let diff = crate::net::protocol::shortest_angle(head - body);
+    if diff.abs() <= dead_zone {
+        body
+    } else {
+        body + diff - dead_zone * diff.signum()
+    }
+}
+
 /// Appends the six boxes of a player standing with their feet at `feet`, facing `pose`.
 #[allow(clippy::cast_possible_truncation)] // face_index is 0-5, always fits in u32
 pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut Vec<VoxelVertex>) {
@@ -108,7 +123,7 @@ pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut V
         size: [8.0, 12.0, 4.0],
         pivot: [0.0, 12.0, 0.0],
         rot_x: 0.0,
-        rot_y: 0.0,
+        rot_y: -pose.body_yaw,
         layers: [skin.shirt; 6],
     };
     let arm = |x: f32, rot_x: f32| Part {
@@ -116,7 +131,7 @@ pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut V
         size: [4.0, 12.0, 4.0],
         pivot: [x + 2.0, 22.0, 0.0],
         rot_x,
-        rot_y: 0.0,
+        rot_y: -pose.body_yaw,
         layers: [skin.arm; 6],
     };
     let leg = |x: f32, rot_x: f32| Part {
@@ -124,7 +139,7 @@ pub fn build_player_mesh(feet: Vec3, pose: &Pose, skin: &SkinLayers, out: &mut V
         size: [4.0, 12.0, 4.0],
         pivot: [x + 2.0, 12.0, 0.0],
         rot_x,
-        rot_y: 0.0,
+        rot_y: -pose.body_yaw,
         layers: [skin.leg; 6],
     };
     for part in [
@@ -342,6 +357,7 @@ mod tests {
         let skin = skin_layers(35, 3);
         let pose = Pose {
             yaw: 0.0,
+            body_yaw: 0.0,
             pitch: 0.0,
             swing: 0.0,
         };
@@ -381,6 +397,26 @@ mod tests {
         assert!(
             mean_x > 0.2,
             "face should point towards +X, mean x = {mean_x}"
+        );
+    }
+
+    #[test]
+    fn body_yaw_lags_the_head_only_past_the_dead_zone() {
+        // Inside the zone (a 15-degree dead band) the body holds its angle.
+        let dead = std::f32::consts::PI / 12.0;
+        assert_eq!(lagged_body_yaw(1.0, 1.2, dead), 1.0);
+        // Past it the body trails the head by exactly the zone.
+        let head = 1.6;
+        let body = lagged_body_yaw(1.0, head, dead);
+        assert!((body - (head - dead)).abs() < 1e-6, "trail by the zone");
+        // Across the -pi/pi seam the turn takes the short way round.
+        let body0 = -std::f32::consts::PI + 0.05;
+        let head = std::f32::consts::PI - 0.5;
+        let wrapped = lagged_body_yaw(body0, head, dead);
+        let expect = body0 - 0.55 + dead;
+        assert!(
+            (wrapped - expect).abs() < 1e-4,
+            "short-way wrap, got {wrapped}, want {expect}"
         );
     }
 

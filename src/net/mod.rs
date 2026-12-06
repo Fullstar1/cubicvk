@@ -338,7 +338,7 @@ impl LanSession {
 
     /// Poses of every remote player, for rendering at `now`. The host sees its peers;
     /// a client sees everyone (including the host) from snapshots. Both sides
-    /// interpolate between the last two 20 Hz updates so avatars glide.
+    /// interpolate between the last two 60 Hz updates so avatars glide.
     pub fn remote_players(&self, now: Instant) -> Vec<protocol::PlayerInfo> {
         match &self.state {
             LanState::Hosting { host, .. } => host.remote_players(now),

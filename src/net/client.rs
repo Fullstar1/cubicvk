@@ -1,5 +1,5 @@
 //! LAN client half of the listen-server protocol. Runs on the game thread: connects to a
-//! host, performs the registry-hash handshake, receives the join snapshot, then sends 20 Hz
+//! host, performs the registry-hash handshake, receives the join snapshot, then sends 60 Hz
 //! player state and applies authoritative edits/chunks to the local world. No threads, no
 //! window, no Vulkan — reusable by a future headless client.
 
@@ -64,7 +64,7 @@ pub struct LanClient {
     /// id -> name of every player (including us).
     players: HashMap<u8, String>,
     /// id -> previous/latest pose from `Snapshot` / `PlayerState`, with arrival time.
-    /// Excludes us. Rendered through interpolation so 20 Hz updates do not step.
+    /// Excludes us. Rendered through interpolation so 60 Hz updates do not step.
     remote: HashMap<u8, RemotePose>,
     synced: bool,
     dirty_chunks: Vec<IVec3>,
@@ -145,7 +145,7 @@ impl LanClient {
                     Message::SyncDone => synced = true,
                     Message::Reject { reason } => bail!("host rejected us: {reason}"),
                     // Broadcasts the host may interleave around the handshake: a
-                    // 20 Hz snapshot or an edit racing Welcome would otherwise abort
+                    // 60 Hz snapshot or an edit racing Welcome would otherwise abort
                     // the join with a Debug dump of the frame. They carry no
                     // handshake state - skip them and let `tick` apply the rest.
                     Message::Snapshot { .. }
@@ -232,7 +232,7 @@ impl LanClient {
     }
 
     /// One client tick. Call at the game's fixed tick rate with our current state so we can
-    /// send 20 Hz snapshots. Returns events for the game to react to.
+    /// send 60 Hz snapshots. Returns events for the game to react to.
     pub fn tick(&mut self, world: &mut CubicWorld, local: &protocol::PlayerInfo) -> ClientEvents {
         let mut events = ClientEvents {
             joined: Vec::new(),
@@ -265,7 +265,7 @@ impl LanClient {
             }
         }
 
-        // 3. Send our 20 Hz position snapshot once the handshake finished.
+        // 3. Send our 60 Hz position snapshot once the handshake finished.
         if self.synced && self.last_state.elapsed().as_secs_f32() >= SNAPSHOT_INTERVAL {
             self.outbox
                 .extend_from_slice(&Message::PlayerState(*local).encode());

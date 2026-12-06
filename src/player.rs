@@ -358,7 +358,7 @@ impl Player {
             } else {
                 WALK_SPEED
             };
-            let accel = if self.grounded { 16.0 } else { 6.5 };
+            let accel = if self.grounded { 6.0 } else { 3.0 };
             let blend = (dt * accel).min(1.0);
             self.vel.x += (wish.x * speed - self.vel.x) * blend;
             self.vel.z += (wish.z * speed - self.vel.z) * blend;
@@ -525,6 +525,28 @@ mod tests {
         assert!(
             peak < 1.2,
             "must not teleport onto the wall, peak y = {peak}"
+        );
+    }
+
+    #[test]
+    fn walking_speed_builds_up_gradually_instead_of_snapping() {
+        let cells: Vec<IVec3> = (0..16).map(|x| IVec3::new(x, 0, 0)).collect();
+        let world = world_with_ground(&cells);
+        let (keys, mut player) = walking(std::f32::consts::FRAC_PI_2); // forward = +X
+        player.pos = Vec3::new(0.5, 1.0, 0.5);
+        player.step(1.0 / 60.0, &keys, &world);
+        assert!(
+            player.vel.x > 0.0 && player.vel.x < WALK_SPEED * 0.15,
+            "first tick must only start the ramp, got {}",
+            player.vel.x
+        );
+        for _ in 0..120 {
+            player.step(1.0 / 60.0, &keys, &world);
+        }
+        assert!(
+            player.vel.x > WALK_SPEED * 0.9,
+            "after two seconds the ramp must reach walking speed, got {}",
+            player.vel.x
         );
     }
 
