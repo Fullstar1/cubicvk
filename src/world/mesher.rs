@@ -107,7 +107,14 @@ where
 {
     const OPEN_STEPS: i32 = 8;
     const SUN_STEPS: i32 = 28;
-    let dirs = [IVec3::X, -IVec3::X, IVec3::Y, -IVec3::Y, IVec3::Z, -IVec3::Z];
+    let dirs = [
+        IVec3::X,
+        -IVec3::X,
+        IVec3::Y,
+        -IVec3::Y,
+        IVec3::Z,
+        -IVec3::Z,
+    ];
     let mut clearance = 0;
     for dir in dirs {
         for step in 1..=OPEN_STEPS {
