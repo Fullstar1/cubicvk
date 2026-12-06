@@ -561,7 +561,7 @@ mod tests {
         player.pitch = 0.0;
         let size = [1280.0, 720.0];
         let aspect = 16.0 / 9.0;
-        let eye_ahead = Vec3::new(0.0, 1.0, -5.0); // straight ahead at eye height
+        let eye_ahead = Vec3::new(0.0, 1.0 + EYE_HEIGHT, -5.0); // straight ahead at eye height
         let centre = player
             .project_to_screen(aspect, eye_ahead, size)
             .expect("in front of the camera");

@@ -363,6 +363,7 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         window: &Window,
