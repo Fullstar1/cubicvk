@@ -80,9 +80,9 @@ pub struct VulkanRenderer {
     needs_resize: bool,
     /// Present mode: `true` = V-Sync (FIFO), `false` = IMMEDIATE/MAILBOX.
     vsync: bool,
-    /// Graphics toggles: directional sun term and ambient occlusion.
-    shadows: bool,
-    soft_shadows: bool,
+    /// Shadow quality: 0 = none (no directional sun term), 1 = simple,
+    /// 2 = soft. The cast shadows themselves are baked into the vertex light.
+    shadow_quality: u8,
     sun_dir: Vec3,
     /// Texture-array layer of the procedural sun disc (push-constant `params.w`).
     sun_layer: u32,
@@ -258,8 +258,7 @@ impl VulkanRenderer {
             remote_ranges: Vec::new(),
             needs_resize,
             vsync: true,
-            shadows: true,
-            soft_shadows: true,
+            shadow_quality: 2,
             sun_dir: SUN_DIR,
             sun_layer: sun_layer(registry),
             render_distance: 5,
@@ -295,11 +294,11 @@ impl VulkanRenderer {
         }
     }
 
-    /// Applies the shadow toggles: `shadows` scales the directional sun term,
-    /// `soft_shadows` scales the ambient-occlusion darkening.
-    pub fn set_lighting(&mut self, shadows: bool, soft_shadows: bool) {
-        self.shadows = shadows;
-        self.soft_shadows = soft_shadows;
+    /// Applies the shadow quality stop (0 none / 1 simple / 2 soft): the
+    /// baked vertex light already carries the cast shadows; `params.y` gates
+    /// the shader's directional sun term and `params.z` reports the stop.
+    pub fn set_shadow_quality(&mut self, shadow_quality: u8) {
+        self.shadow_quality = shadow_quality.min(2);
     }
 
     /// Fog band `[start, end]` for the current render distance: the white
@@ -639,8 +638,8 @@ impl VulkanRenderer {
                 sun_dir_fog_end: [self.sun_dir.x, self.sun_dir.y, self.sun_dir.z, fog_end],
                 params: [
                     0.9,
-                    if self.shadows { 1.0 } else { 0.0 },
-                    if self.soft_shadows { 1.0 } else { 0.0 },
+                    if self.shadow_quality >= 1 { 1.0 } else { 0.0 },
+                    self.shadow_quality as f32,
                     self.sun_layer as f32,
                 ],
             };

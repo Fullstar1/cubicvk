@@ -225,11 +225,19 @@ pub fn build_hand_mesh(
     };
     let up = right.cross(forward);
     let back = -forward; // FACES' local +Z; (right, up, back) stays right-handed
-                         // Simple break/place swing: the hand pumps toward the block and dips.
+                         // Break/place swing: the held block lunges at the aimed spot —
+                         // a sharp 110° tilt about the view-right axis, pivoting on its
+                         // bottom edge, plus a short slide forward and toward the view
+                         // center; phase 0 and 1 rest, 0.5 is the peak, then it snaps
+                         // straight back.
     let pump = (swing.clamp(0.0, 1.0) * std::f32::consts::PI).sin();
-    let center =
-        cam_pos + forward * (0.55 + pump * 0.17) + right * 0.30 - up * (0.24 + pump * 0.10);
+    let angle = pump * 110.0_f32.to_radians();
     let h = 0.14; // 0.28 m cube
+    let pivot = -up * h; // bottom edge the tilt rotates around
+    let center = cam_pos
+        + forward * (0.55 + pump * 0.14)
+        + right * (0.30 * (1.0 - 0.35 * pump))
+        - up * (0.24 + pump * 0.05);
     let start = u32::try_from(out.len()).expect("vertex count fits in u32");
     for box_ in shape_boxes(shape, data).into_iter().flatten() {
         for face in FACES.iter() {
@@ -273,7 +281,13 @@ pub fn build_hand_mesh(
                 let lx = (unit(0) - 0.5) * 2.0 * h;
                 let ly = (unit(1) - 0.5) * 2.0 * h;
                 let lz = (unit(2) - 0.5) * 2.0 * h;
-                let world = center + right * lx + up * ly + back * lz;
+                // Tilt about the right axis through the bottom pivot: the top
+                // of the block swings toward the aim point.
+                let rel = right * lx + up * ly + back * lz - pivot;
+                let (sin_a, cos_a) = (angle.sin(), angle.cos());
+                let rotated =
+                    rel * cos_a - right.cross(rel) * sin_a + right * right.dot(rel) * (1.0 - cos_a);
+                let world = center + pivot + rotated;
                 out.push(VoxelVertex {
                     pos: [world.x, world.y, world.z],
                     uv: face_uv(face, index, corner, [unit(0), unit(1), unit(2)]),

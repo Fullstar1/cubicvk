@@ -21,10 +21,11 @@ impl BlockId {
     pub const Slab: Self = Self(10);
     pub const Stairs: Self = Self(11);
     pub const Door: Self = Self(12);
+    pub const VerticalSlab: Self = Self(13);
 }
 
 /// The original hotbar remains the first page; registry hotbar pages include mods.
-pub const BUILTIN_HOTBAR: [BlockId; 12] = [
+pub const BUILTIN_HOTBAR: [BlockId; 13] = [
     BlockId::Grass,
     BlockId::Dirt,
     BlockId::Stone,
@@ -35,6 +36,7 @@ pub const BUILTIN_HOTBAR: [BlockId; 12] = [
     BlockId::Glass,
     BlockId::Lamp,
     BlockId::Slab,
+    BlockId::VerticalSlab,
     BlockId::Stairs,
     BlockId::Door,
 ];

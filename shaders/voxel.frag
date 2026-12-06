@@ -6,7 +6,7 @@ layout(push_constant) uniform PushConstants {
     mat4 view_proj;
     vec4 cam_pos_fog_start;
     vec4 sun_dir_fog_end;
-    vec4 params; // x = alpha_cutoff, y = sun term, z = baked light, w = sun layer
+    vec4 params; // x = alpha_cutoff, y = directional sun, z = shadow quality, w = sun layer
 } pc;
 
 layout(location = 0) in vec2 in_uv;
@@ -48,11 +48,12 @@ void main() {
     float ndl = max(dot(n, sun_dir), 0.0);
     float hemi = n.y * 0.5 + 0.5;
     vec3 ambient = mix(vec3(0.42, 0.46, 0.54), vec3(0.66, 0.78, 0.94), hemi);
-    // params.y = shadows toggle: the directional sun term (the hard shadows).
+    // params.y = directional sun term, gated by shadow quality (off at "none").
     vec3 sun_light = vec3(1.06, 0.99, 0.88) * ndl * 0.62 * pc.params.y;
     float face_boost = (fi == 0) ? 1.04 : (fi == 1) ? 0.70 : (fi == 2 || fi == 3) ? 0.92 : 0.84;
-    // params.z = soft shadows toggle: the ambient-occlusion corner darkening.
-    float ao_shade = mix(1.0, in_ao, 0.92 * pc.params.z);
+    // The baked vertex light (room darkening, contact AO, cast shadows) always
+    // applies; the quality stop lives in the bake, not behind this mix.
+    float ao_shade = mix(1.0, in_ao, 0.90);
 
     vec3 lit = albedo.rgb * (ambient * 0.78 + sun_light) * face_boost * ao_shade;
     if (in_emissive > 0.5) {

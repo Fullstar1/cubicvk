@@ -163,6 +163,8 @@ pub struct UiLayerIds {
 
 pub struct UiModel<'a> {
     pub screen: UiScreen,
+    /// Game version shown in the bottom-left corner of every screen.
+    pub version: &'static str,
     pub player: &'a Player,
     pub registry: &'a BlockRegistry,
     pub target: Option<RaycastHit>,
@@ -1173,45 +1175,35 @@ pub fn build_ui(
                 painter.text(control_x - 96.0, y + 189.0, &scale_value, 1.35, INK);
                 let scale_t = model.settings.slider_t(SettingKind::UiScale);
                 painter.slider(scale_track, SettingKind::UiScale, scale_t);
-                let shadows_btn = Rect {
-                    x: control_x + control_w - 90.0,
+                // Three shadow stops on one track: none / simple / soft.
+                let quality_track = Rect {
+                    x: control_x,
                     y: y + 234.0,
-                    w: 90.0,
-                    h: 32.0,
+                    w: control_w,
+                    h: 24.0,
                 };
-                painter.text(x + pad, y + 243.0, "SHADOWS", 1.35, MUTED);
-                let shadows_label = if model.settings.shadows { "ON" } else { "OFF" };
-                painter.button(
-                    shadows_btn,
-                    shadows_label,
-                    UiAction::Setting(SettingKind::Shadows),
-                    model.settings.shadows,
+                painter.text(x + pad, y + 239.0, "SHADOWS", 1.35, MUTED);
+                let quality_label = match model.settings.shadow_quality {
+                    0 => "OFF",
+                    1 => "SIMPLE",
+                    _ => "SOFT",
+                };
+                painter.text(
+                    control_x - 96.0,
+                    y + 239.0,
+                    quality_label,
+                    1.35,
+                    INK,
                 );
-                let soft_btn = Rect {
+                let quality_t = model.settings.slider_t(SettingKind::ShadowQuality);
+                painter.slider(quality_track, SettingKind::ShadowQuality, quality_t);
+                let vsync_btn = Rect {
                     x: control_x + control_w - 90.0,
                     y: y + 278.0,
                     w: 90.0,
                     h: 32.0,
                 };
-                painter.text(x + pad, y + 287.0, "SOFT SHADOWS", 1.35, MUTED);
-                let soft_label = if model.settings.soft_shadows {
-                    "ON"
-                } else {
-                    "OFF"
-                };
-                painter.button(
-                    soft_btn,
-                    soft_label,
-                    UiAction::Setting(SettingKind::SoftShadows),
-                    model.settings.soft_shadows,
-                );
-                let vsync_btn = Rect {
-                    x: control_x + control_w - 90.0,
-                    y: y + 322.0,
-                    w: 90.0,
-                    h: 32.0,
-                };
-                painter.text(x + pad, y + 331.0, "V-SYNC", 1.35, MUTED);
+                painter.text(x + pad, y + 287.0, "V-SYNC", 1.35, MUTED);
                 let vsync_label = if model.settings.vsync { "ON" } else { "OFF" };
                 painter.button(
                     vsync_btn,
@@ -1341,6 +1333,16 @@ pub fn build_ui(
         }
     }
 
+    // Version stamp in the bottom-left corner of every screen.
+    let version_size = 1.15;
+    painter.text(
+        12.0,
+        painter.height - version_size * 12.0 - 8.0,
+        model.version,
+        version_size,
+        MUTED,
+    );
+
     painter.frame
 }
 
@@ -1359,6 +1361,7 @@ mod tests {
             None,
             &UiModel {
                 screen,
+                version: "test",
                 player: &player,
                 registry: &registry,
                 target: None,
@@ -1430,6 +1433,7 @@ mod tests {
             None,
             &UiModel {
                 screen: UiScreen::Worlds,
+                version: "test",
                 player: &player,
                 registry: &registry,
                 target: None,
@@ -1481,14 +1485,18 @@ mod tests {
             .iter()
             .filter(|b| b.slider.is_some())
             .collect();
-        assert_eq!(sliders.len(), 3, "distance, fps and ui-scale tracks");
+        assert_eq!(
+            sliders.len(),
+            4,
+            "distance, fps, ui-scale and shadow-quality tracks"
+        );
+        assert!(
+            sliders
+                .iter()
+                .any(|b| b.slider == Some(crate::settings::SettingKind::ShadowQuality)),
+            "the three-way shadow stop rides a slider"
+        );
         let has = |action: UiAction| frame.buttons.iter().any(|b| b.action == action);
-        assert!(has(UiAction::Setting(
-            crate::settings::SettingKind::Shadows
-        )));
-        assert!(has(UiAction::Setting(
-            crate::settings::SettingKind::SoftShadows
-        )));
         assert!(has(UiAction::Setting(crate::settings::SettingKind::VSync)));
         // A click at 3/4 across the render-distance track asks for that ratio.
         let want = crate::settings::SettingKind::RenderDistance;
@@ -1516,6 +1524,7 @@ mod tests {
                 None,
                 &UiModel {
                     screen: UiScreen::Playing,
+                    version: "test",
                     player: &player,
                     registry: &registry,
                     target: None,
@@ -1555,6 +1564,7 @@ mod tests {
             None,
             &UiModel {
                 screen: UiScreen::Playing,
+                version: "test",
                 player: &player,
                 registry: &registry,
                 target: None,
@@ -1649,6 +1659,7 @@ mod tests {
             None,
             &UiModel {
                 screen: UiScreen::Playing,
+                version: "test",
                 player: &player,
                 registry: &registry,
                 target: None,

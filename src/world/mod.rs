@@ -33,6 +33,10 @@ pub struct CubicWorld {
     /// Which generator rebuilds pristine chunks: flat (legacy/showcase) or
     /// seeded hills. Persisted in the save file and synced through LAN Welcome.
     pub terrain: Terrain,
+    /// Shadow quality stop baked into vertex light (0 none / 1 simple / 2
+    /// soft). Changing it re-meshes every loaded chunk so the new shadows
+    /// stream in through the usual dirty-chunk budget.
+    pub shadow_quality: u8,
     saved_edits: HashMap<IVec3, SavedChunk>,
     last_center: Option<IVec3>,
 }
@@ -49,6 +53,7 @@ impl CubicWorld {
             } else {
                 Terrain::random()
             },
+            shadow_quality: 2,
             saved_edits: HashMap::new(),
             last_center: None,
         };
@@ -359,6 +364,23 @@ impl CubicWorld {
     pub fn set_horiz_radius(&mut self, radius: i32) {
         self.horiz_radius = radius.clamp(2, 64);
         self.last_center = None;
+    }
+
+    /// Re-bakes vertex light at a new shadow quality: every loaded chunk
+    /// marks itself dirty and remeshes through the streaming budget.
+    pub fn set_shadow_quality(&mut self, quality: u8) {
+        let quality = quality.min(2);
+        if self.shadow_quality == quality {
+            return;
+        }
+        self.shadow_quality = quality;
+        let coords: Vec<IVec3> = self.chunks.keys().copied().collect();
+        for coord in coords {
+            if let Some(chunk) = self.chunks.get_mut(&coord) {
+                chunk.dirty = true;
+            }
+            self.dirty.insert(coord);
+        }
     }
 
     /// Whether `coord` lies inside the horizontal render distance around

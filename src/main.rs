@@ -51,6 +51,9 @@ const MESH_BUDGET_PER_FRAME: Duration = Duration::from_micros(3000);
 const BODY_DEAD_ZONE: f32 = std::f32::consts::PI / 12.0;
 /// Duration of the first-person hand swing after a break or place.
 const HAND_SWING_TIME: f32 = 0.26;
+/// Chunk render distance while the interface sits over the main-menu
+/// panorama: the showcase world never needs more than this on screen.
+const MENU_RADIUS_CAP: i32 = 8;
 /// Duration of the remote arm-swing played when another player edits.
 const REMOTE_SWING_TIME: f32 = 0.30;
 
@@ -118,6 +121,7 @@ impl App {
         let settings = crate::settings::Settings::load();
         let mut world = CubicWorld::new(true, Arc::clone(&registry));
         world.set_horiz_radius(settings.render_distance);
+        world.shadow_quality = settings.shadow_quality as u8;
         Ok(Self {
             renderer: None,
             window: None,
@@ -284,15 +288,14 @@ impl App {
             UiAction::Setting(kind) => {
                 let old = self.settings.clone();
                 match kind {
-                    crate::settings::SettingKind::Shadows
-                    | crate::settings::SettingKind::SoftShadows
-                    | crate::settings::SettingKind::VSync => {
+                    crate::settings::SettingKind::VSync => {
                         self.settings.apply_slider(kind, 0.0);
                     }
                     // Sliders only arrive as SettingValue with a real ratio.
                     crate::settings::SettingKind::RenderDistance
                     | crate::settings::SettingKind::MaxFps
-                    | crate::settings::SettingKind::UiScale => {}
+                    | crate::settings::SettingKind::UiScale
+                    | crate::settings::SettingKind::ShadowQuality => {}
                 }
                 self.on_settings_changed(&old);
             }
@@ -301,6 +304,31 @@ impl App {
                 self.settings.apply_slider(kind, t);
                 self.on_settings_changed(&old);
             }
+        }
+    }
+
+    /// True while the interface sits over the main-menu panorama (any
+    /// sub-screen opened from the menu counts): the orbit camera runs and the
+    /// chunk radius clamps to [`MENU_RADIUS_CAP`], so tweaking settings never
+    /// drops you into the showcase world from the player's eyes.
+    fn menu_camera(&self) -> bool {
+        self.screen == UiScreen::MainMenu
+            || (matches!(
+                self.screen,
+                UiScreen::Settings
+                    | UiScreen::Mods
+                    | UiScreen::Worlds
+                    | UiScreen::Host
+                    | UiScreen::Join
+            ) && self.ui_back == UiScreen::MainMenu)
+    }
+
+    /// Render distance actually in force: menu screens clamp to 8 chunks.
+    fn effective_radius(&self) -> i32 {
+        if self.menu_camera() {
+            self.settings.render_distance.min(MENU_RADIUS_CAP)
+        } else {
+            self.settings.render_distance
         }
     }
 
@@ -410,11 +438,16 @@ impl App {
     /// Applies a settings edit live and persists it.
     fn on_settings_changed(&mut self, old: &crate::settings::Settings) {
         if old.render_distance != self.settings.render_distance {
-            self.world.set_horiz_radius(self.settings.render_distance);
+            self.world.set_horiz_radius(self.effective_radius());
+        }
+        if old.shadow_quality != self.settings.shadow_quality {
+            // Re-bake vertex light everywhere; chunks remesh through dirty.
+            self.world
+                .set_shadow_quality(self.settings.shadow_quality as u8);
         }
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_lighting(self.settings.shadows, self.settings.soft_shadows);
-            renderer.set_render_distance(self.settings.render_distance);
+            renderer.set_shadow_quality(self.settings.shadow_quality as u8);
+            renderer.set_render_distance(self.effective_radius());
             if crate::settings::Settings::vsync_changed(old, &self.settings) {
                 renderer.set_vsync(self.settings.vsync);
             }
@@ -457,6 +490,7 @@ impl App {
         let mesh = mesh_cubic_chunk(
             &self.registry,
             chunk,
+            self.world.shadow_quality,
             |p| world.get_block(p),
             |n| world.is_chunk_fully_opaque(n),
         );
@@ -704,9 +738,19 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.05);
         self.last_frame = now;
-        if self.screen == UiScreen::MainMenu {
+        if self.menu_camera() {
             // Slow orbit over the starting terrain behind the menu.
             self.panorama_yaw += dt * 0.12;
+        }
+        // Keep the world's streaming radius on the menu cap (or back to the
+        // full setting in-game) whenever the screen context changes, and the
+        // fog band with it so the horizon still hides the chunk edge.
+        let want_radius = self.effective_radius();
+        if self.world.horiz_radius != want_radius {
+            self.world.set_horiz_radius(want_radius);
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_render_distance(want_radius);
         }
 
         self.accum += dt;
@@ -789,7 +833,7 @@ impl App {
         let alpha = (self.accum / FIXED_DT).clamp(0.0, 1.0);
         let mut view = self.player.clone();
         view.pos = self.prev_pos.lerp(self.player.pos, alpha);
-        if self.screen == UiScreen::MainMenu {
+        if self.menu_camera() {
             // The menu camera orbits the spawn instead of sitting in the player.
             let radius = 42.0;
             let eye = Vec3::new(
@@ -949,6 +993,7 @@ impl App {
                 self.cursor,
                 &UiModel {
                     screen: self.screen,
+                    version: env!("CARGO_PKG_VERSION"),
                     player: &self.player,
                     registry: &self.registry,
                     target: self.current_hit,
@@ -1182,8 +1227,8 @@ impl ApplicationHandler for App {
         let mut renderer = VulkanRenderer::new(&window, &self.registry)
             .expect("failed to initialize Vulkan renderer");
         renderer.set_vsync(self.settings.vsync);
-        renderer.set_lighting(self.settings.shadows, self.settings.soft_shadows);
-        renderer.set_render_distance(self.settings.render_distance);
+        renderer.set_shadow_quality(self.settings.shadow_quality as u8);
+        renderer.set_render_distance(self.effective_radius());
 
         self.window = Some(window);
         self.renderer = Some(renderer);

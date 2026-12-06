@@ -30,6 +30,9 @@ pub enum BlockShape {
     #[default]
     Cube,
     Slab,
+    /// A standing wall/floor panel: the vertical half of a slab, its own
+    /// hotbar item so building does not depend on which face you clicked.
+    VerticalSlab,
     Stairs,
     /// A thin leaf that swings open: `data` = facing bits + `DOOR_OPEN`.
     Door,
@@ -51,7 +54,8 @@ pub struct BlockPrototype {
     pub connected_start: Option<u32>,
     pub connect_group: Option<String>,
     pub pattern: Pattern,
-    /// Cube, slab, stairs or door geometry; built-in shapes only for now.
+    /// Cube, slab, vertical slab, stairs or door geometry; built-in shapes
+    /// only for now.
     pub shape: BlockShape,
     /// When true (logs), `data` stores the log axis: 0 = vertical, 1 = along X, 2 = along Z.
     pub oriented: bool,
@@ -253,6 +257,15 @@ impl BlockRegistry {
                 false,
                 false,
             ),
+            (
+                "vertical_slab",
+                "Vertical Slab",
+                [132, 139, 149],
+                [3, 3, 3],
+                true,
+                false,
+                false,
+            ),
         ];
         for (index, (key, name, color, layers, solid, transparent, emissive)) in
             builtins.into_iter().enumerate()
@@ -280,6 +293,7 @@ impl BlockRegistry {
         }
         registry.prototypes[BlockId::Log.0 as usize].oriented = true;
         registry.prototypes[BlockId::Slab.0 as usize].shape = BlockShape::Slab;
+        registry.prototypes[BlockId::VerticalSlab.0 as usize].shape = BlockShape::VerticalSlab;
         registry.prototypes[BlockId::Stairs.0 as usize].shape = BlockShape::Stairs;
         registry.prototypes[BlockId::Door.0 as usize].shape = BlockShape::Door;
         debug_assert_eq!(registry.id("cubicvk:air"), Some(BlockId::Air));
@@ -703,7 +717,8 @@ mod tests {
     fn builtins_keep_the_original_numeric_ids() {
         let reg = BlockRegistry::builtin();
         assert_eq!(reg.id("cubicvk:glass"), Some(BlockId::Glass));
-        assert_eq!(reg.hotbar.len(), 12);
+        assert_eq!(reg.hotbar.len(), 13);
+        assert_eq!(reg.id("cubicvk:vertical_slab"), Some(BlockId::VerticalSlab));
         assert_eq!(reg.texture_layer_count(), 35);
         assert!(reg.is_opaque(BlockId::Stone));
         assert!(!reg.is_opaque(BlockId::Glass));
@@ -724,9 +739,9 @@ mod tests {
         );
         let reg = BlockRegistry::load_from_dir(&dir.0).unwrap();
         assert_eq!(reg.mods[0].id, "coremod");
-        assert_eq!(reg.id("coremod:tile"), Some(BlockId(13)));
-        assert_eq!(reg.id("zinc:tile"), Some(BlockId(14)));
-        assert_eq!(reg.hotbar.len(), 14);
+        assert_eq!(reg.id("coremod:tile"), Some(BlockId(14)));
+        assert_eq!(reg.id("zinc:tile"), Some(BlockId(15)));
+        assert_eq!(reg.hotbar.len(), 15);
         assert_eq!(reg.texture_layer_count(), 37);
     }
 
@@ -766,8 +781,8 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods");
         let reg = BlockRegistry::load_from_dir(&path).unwrap();
         assert_eq!(reg.mods.len(), 1);
-        assert_eq!(reg.hotbar.len(), 14);
-        assert_eq!(reg.id("copperworks:copper_bricks"), Some(BlockId(13)));
+        assert_eq!(reg.hotbar.len(), 15);
+        assert_eq!(reg.id("copperworks:copper_bricks"), Some(BlockId(14)));
         let glass = reg.id("copperworks:smoked_glass").unwrap();
         assert!(reg.get(glass).transparent);
         assert!(reg.connects(glass, glass));
@@ -794,7 +809,7 @@ mod tests {
         chunk.set(5, 5, 5, id, 0, &reg);
         assert!(!chunk.is_empty());
         assert_eq!(
-            mesh_cubic_chunk(&reg, &chunk, |_| BlockId::Air, |_| false)
+            mesh_cubic_chunk(&reg, &chunk, 2, |_| BlockId::Air, |_| false)
                 .opaque_indices
                 .len(),
             36
