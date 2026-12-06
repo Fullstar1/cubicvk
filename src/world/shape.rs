@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(edges.len(), 12, "a slab outline is exactly its box");
         for (a, b) in &edges {
             let axes = (0..3).filter(|&i| (a[i] - b[i]).abs() > 1e-4).count();
-            assert_eq!(axes, 1, "outline edge {a:?}..{b:?} must be axis-aligned");
+            assert_eq!(axes, 1, "outline edge must be axis-aligned");
         }
     }
 
@@ -559,7 +559,7 @@ mod tests {
         // would mean the smooth ramp slipped back in.
         for (a, b) in &edges {
             let axes = (0..3).filter(|&i| (a[i] - b[i]).abs() > 1e-4).count();
-            assert_eq!(axes, 1, "outline edge {a:?}..{b:?} must be axis-aligned");
+            assert_eq!(axes, 1, "outline edge must be axis-aligned");
         }
         // The riser: a vertical edge on the step's front face (z = 0.5).
         assert!(
@@ -702,14 +702,14 @@ mod tests {
         // Two halves - vertical or horizontal - are one solid block.
         assert_eq!(
             shape_boxes(BlockShape::Slab, data),
-            vec![Some(Aabb::FULL), None]
+            [Some(Aabb::FULL), None]
         );
     }
 
     #[test]
     fn ground_under_a_hanging_top_slab_stacks_instead_of_erasing_it() {
         let mut world = world();
-        world.set_block(IVec3::new(0, 0, 0), BlockId::Grass);
+        world.set_block(IVec3::new(0, 0, 0), BlockId::Grass, false);
         world.set_block_data(IVec3::new(0, 1, 0), BlockId::Slab, SLAB_TOP, false);
         // The ray passes the empty lower half of the hanging slab's cell and
         // hits the grass top with a +Y normal; the target cell holds the slab.
@@ -728,7 +728,7 @@ mod tests {
     #[test]
     fn placement_never_overwrites_a_slab_half_that_is_already_there() {
         let mut world = world();
-        world.set_block(IVec3::new(0, 0, 0), BlockId::Grass);
+        world.set_block(IVec3::new(0, 0, 0), BlockId::Grass, false);
         world.set_block_data(IVec3::new(0, 1, 0), BlockId::Slab, SLAB_BOTTOM, false);
         let through = hit(
             IVec3::new(0, 0, 0),

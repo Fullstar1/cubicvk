@@ -586,9 +586,9 @@ mod tests {
         let mut along_v = Vec::new();
         for (i, &corner) in face.corners.iter().enumerate() {
             let coords = [
-                if corner[0] == 1 { bottom.max[0] } else { bottom.min[0] },
-                if corner[1] == 1 { bottom.max[1] } else { bottom.min[1] },
-                if corner[2] == 1 { bottom.max[2] } else { bottom.min[2] },
+                corner[0] as f32 * (bottom.max[0] - bottom.min[0]) + bottom.min[0],
+                corner[1] as f32 * (bottom.max[1] - bottom.min[1]) + bottom.min[1],
+                corner[2] as f32 * (bottom.max[2] - bottom.min[2]) + bottom.min[2],
             ];
             let uv = face_uv(face, i, corner, coords);
             along_u.push(uv[0]);
