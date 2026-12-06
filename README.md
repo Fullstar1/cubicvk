@@ -48,7 +48,7 @@ You do **not** need Rust or Vulkan installed locally:
    - `cubicvk-windows-x86_64.zip` (`cubicvk.exe`)
    - `cubicvk-linux-x86_64.tar.gz` (`cubicvk`)
    - `cubicvk-macos-arm64.tar.gz` (`cubicvk`)
-5. Tag a commit (e.g. `git tag v0.1.0 && git push --tags`) to automatically publish a **GitHub Release** with all 3 binaries attached!
+5. Tag a commit in the short two-part form (e.g. `git tag v0.16 && git push --tags`) to automatically publish a **GitHub Release** with all 3 binaries attached!
 
 > **Runtime requirement**: any GPU driver with Vulkan **1.0+** (Windows: `vulkan-1.dll`, Linux: `libvulkan1`, macOS: MoltenVK — the macOS archive ships `libMoltenVK.dylib` next to the binary, or `brew install molten-vk vulkan-loader`).
 
