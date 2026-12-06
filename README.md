@@ -1,10 +1,10 @@
-# CUBICVK — Rust + Vulkan Cubic-Chunk Voxel Engine
+# FACET — Rust + Vulkan Cubic-Chunk Voxel Engine
 
 A clean, modular Minecraft-inspired voxel game built from scratch in **Rust** using raw **Vulkan (`ash` 0.38)**, **`winit` 0.30**, and **true `16×16×16` cubic chunks** instead of pillar chunks.
 
 ## Why Cubic Chunks (`16×16×16`) Instead of Pillar Chunks (`16×384×16`)?
 
-| Metric | Pillar Chunk (Classic) | CubicVK (`16×16×16`) |
+| Metric | Pillar Chunk (Classic) | Facet (`16×16×16`) |
 | --- | --- | --- |
 | Voxels per chunk | `98,304` (16×384×16) | `4,096` (16×16×16) — **24× smaller** |
 | Single block edit remesh | Up to entire column | **1 cube** (plus face neighbor if on `0` or `15`) |
@@ -43,7 +43,7 @@ You do **not** need Rust or Vulkan installed locally:
 
 1. Create a new empty repository on GitHub.
 2. Upload/push this project folder (ensure `.github/workflows/build.yml` is at the root).
-3. Open the **Actions** tab on GitHub — the **Build CubicVK** workflow runs automatically on every push (or click **Run workflow** manually).
+3. Open the **Actions** tab on GitHub — the **Build Facet** workflow runs automatically on every push (or click **Run workflow** manually).
 4. Once green, scroll to **Artifacts** and download your ready-to-run binary:
    - `cubicvk-windows-x86_64.zip` (`cubicvk.exe`)
    - `cubicvk-linux-x86_64.tar.gz` (`cubicvk`)

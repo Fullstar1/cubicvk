@@ -110,6 +110,17 @@ impl LanHost {
             .collect()
     }
 
+    /// Name of the player with in-game `id`, once their first `PlayerState` arrived.
+    pub fn player_name(&self, id: u8) -> Option<String> {
+        self.peers.values().find_map(|peer| {
+            if peer.state.map(|state| state.id) == Some(id) {
+                Some(peer.name.clone())
+            } else {
+                None
+            }
+        })
+    }
+
     /// Apply an edit the host player made locally, then broadcast it to every peer.
     pub fn broadcast_local_edit(&mut self, pos: IVec3, id: BlockId, data: u8, flash: bool) {
         let frame = Message::BlockEdit {

@@ -1,4 +1,4 @@
-name: Build CubicVK (Rust + Vulkan)
+name: Build Facet (Rust + Vulkan)
 
 on:
   push:

@@ -1,4 +1,4 @@
-# CubicVK Mods: Data-Stage Foundation
+# Facet Mods: Data-Stage Foundation
 
 The native game loads JSON block prototypes **once at startup** before creating the
 world or Vulkan textures. It then freezes a `BlockRegistry`. The world, mesher,
@@ -87,11 +87,19 @@ Block fields:
   order.
 - `connect_group` — optional namespaced key for transparent blocks (below).
 - `texture` — optional PNG file in the mod folder (Custom Textures).
+- `shape` — `cube` (default), `slab` or `stairs`. The engine picks which half
+  of the cell a slab fills and which way stairs face when the block is placed,
+  and it drives collision, the selection outline, breaking one half at a time,
+  and the hotbar/hand models.
 
 Core prototypes occupy IDs 0-11 (Air through Stairs) and are always reserved;
 mod blocks start at ID 12 in dependency order. Registration stops with an
 actionable error on duplicate keys, invalid content, missing dependencies,
 dependency cycles or a u16 ID overflow.
+
+The game is called **Facet**, but the reserved namespace and every built-in
+symbolic key stay `cubicvk` (`cubicvk:grass`, `dependencies: ["cubicvk"]`) so
+existing mods keep working.
 
 ## Custom Textures
 
@@ -123,9 +131,10 @@ masks); a plain block reserves 1.
 
 ## Loading and limits
 
-You may set `CUBICVK_MODS_DIR` to load a different `mods/` directory. When
-unset, the game checks `mods/` beside the executable, then the current working
-directory (for `cargo run`). Every subdirectory must contain both JSON files;
+You may set `FACET_MODS_DIR` to load a different `mods/` directory
+(`CUBICVK_MODS_DIR` is still accepted as a legacy alias). When unset, the game
+checks `mods/` beside the executable, then the current working directory (for
+`cargo run`). Every subdirectory must contain both JSON files;
 a missing directory simply loads core-only gameplay. `dependencies` are sorted
 deterministically before registration, with clear errors for missing mods,
 cycles, duplicate block keys or invalid content — the `cubicvk` dependency is
@@ -140,13 +149,16 @@ version mismatch — rejects the peer with an explicit reason instead of letting
 the worlds desynchronise. In practice, LAN peers must run the same game build
 with byte-identical mod folders.
 
-## Shapes are engine-side (for now)
+## Shapes
 
-The built-in slabs and stairs, and logs that lay horizontal when placed against
-a wall, are selected by the engine from the block's `data` byte (which half of
-a slab, which way a stair faces, a log's axis). Mods cannot request shapes yet:
-a mod block is always a full cube, and the JSON has no `shape` or `oriented`
-keys — they would be rejected as unknown fields.
+A mod block may declare `"shape": "slab"` or `"shape": "stairs"`; the default
+is `"cube"`. Slabs and stairs behave like the built-ins: you place them by
+clicking a face, a bottom slab stacks into a double slab when you click its
+top, stairs can be flipped upside down against a ceiling, and breaking removes
+only the half you aimed at. The per-block `data` byte that records which half
+and which way the block faces is chosen by the engine at placement time — mods
+do not set it, and there is no `shape`-independent `oriented` key yet (that
+stays engine-side for logs). `connect_group` still requires a cube shape.
 
 ## Architecture and Future Mod APIs
 
@@ -154,11 +166,11 @@ keys — they would be rejected as unknown fields.
   dependency sorting, immutable registry, texture generation and hotbar
   placement. No runtime code executes from a mod; malformed packs fail fast
   with an actionable error.
-- **Later:** exposing `shape` and `oriented` to mods, a versioned prototype
-  schema, more content types (recipes, items, world generation, entities), a
-  deterministic and sandboxed data-stage scripting API, and separately
-  scheduled runtime event hooks. Do not run arbitrary native plugins or
-  unsandboxed scripts on the render thread.
+- **Later:** exposing `oriented` (horizontal logs) to mods, a versioned
+  prototype schema, more content types (recipes, items, world generation,
+  entities), a deterministic and sandboxed data-stage scripting API, and
+  separately scheduled runtime event hooks. Do not run arbitrary native
+  plugins or unsandboxed scripts on the render thread.
 - **Save compatibility:** runtime `BlockId(u16)` indices depend on the mod set
   and are *not* stable save IDs. A future save format must serialize the
   symbolic key palette per chunk — plus the per-block `data` byte that selects

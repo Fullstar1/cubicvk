@@ -192,6 +192,11 @@ impl LanClient {
         &self.players
     }
 
+    /// Name of the player with in-game `id` from the host's roster.
+    pub fn player_name(&self, id: u8) -> Option<String> {
+        self.players.get(&id).cloned()
+    }
+
     /// Poses of every remote player at render time `now`, interpolated between the
     /// last two snapshots. Excludes us.
     pub fn remote_players(&self, now: Instant) -> Vec<protocol::PlayerInfo> {

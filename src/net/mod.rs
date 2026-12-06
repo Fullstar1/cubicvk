@@ -360,6 +360,15 @@ impl LanSession {
         }
     }
 
+    /// Name of a remote player by in-game id (host peer list or client roster).
+    pub fn player_name(&self, id: u8) -> Option<String> {
+        match &self.state {
+            LanState::Hosting { host, .. } => host.player_name(id),
+            LanState::Playing { client } => client.player_name(id),
+            _ => None,
+        }
+    }
+
     /// Our own player id: 0 when hosting, the host-assigned id when connected as a client.
     pub fn your_id(&self) -> u8 {
         match &self.state {

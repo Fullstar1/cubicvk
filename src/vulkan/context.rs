@@ -49,9 +49,9 @@ impl VkContext {
 
         // Only Vulkan 1.0 core features are used, so request 1.0 for maximum driver support.
         let app_info = vk::ApplicationInfo::default()
-            .application_name(c"CubicVK")
+            .application_name(c"Facet")
             .application_version(vk::make_api_version(0, 0, 1, 0))
-            .engine_name(c"CubicVK")
+            .engine_name(c"Facet")
             .engine_version(vk::make_api_version(0, 0, 1, 0))
             .api_version(vk::API_VERSION_1_0);
 
