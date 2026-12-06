@@ -510,7 +510,7 @@ mod tests {
         };
         let mut bare = Vec::new();
         build_player_mesh(Vec3::ZERO, &pose, &skin, None, &mut bare);
-        assert_eq!(bare.len(), 6 * 6, "six boxes without a held block");
+        assert_eq!(bare.len(), 6 * 6 * 6, "six boxes without a held block");
         let mut held = Vec::new();
         build_player_mesh(
             Vec3::ZERO,
@@ -519,9 +519,9 @@ mod tests {
             Some([1, 2, 3, 3, 3, 3]),
             &mut held,
         );
-        assert_eq!(held.len(), 7 * 6, "one extra box, six faces");
+        assert_eq!(held.len(), 7 * 6 * 6, "one extra box, six faces");
         // The held block uses exactly the layers it was given.
-        for vertex in &held[6 * 6..] {
+        for vertex in &held[7 * 6 * 6 - 6 * 6..] {
             assert!((1..=3).contains(&(vertex.layer as u32)));
         }
     }
