@@ -582,13 +582,23 @@ mod tests {
     fn lone_slab_in_the_sky_stays_fully_lit() {
         let registry = BlockRegistry::builtin();
         let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
-        chunk.set(8, 7, 8, BlockId::Slab, crate::world::shape::SLAB_BOTTOM, &registry);
+        chunk.set(
+            8,
+            7,
+            8,
+            BlockId::Slab,
+            crate::world::shape::SLAB_BOTTOM,
+            &registry,
+        );
         let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
         assert!(!mesh.opaque_vertices.is_empty(), "the slab must mesh");
         assert!(
             mesh.opaque_vertices.iter().all(|v| v.ao == 1.0),
             "nothing occludes a lone slab, got {:?}",
-            mesh.opaque_vertices.iter().map(|v| v.ao).collect::<Vec<_>>()
+            mesh.opaque_vertices
+                .iter()
+                .map(|v| v.ao)
+                .collect::<Vec<_>>()
         );
     }
 
@@ -601,7 +611,14 @@ mod tests {
         // touches no corner of the ground block's top face, so the old cell-based
         // AO (which treated every opaque neighbour cell as a full cube) must not
         // darken it. World y of that top face is 33 in this sky chunk.
-        chunk.set(1, 1, 0, BlockId::Slab, crate::world::shape::SLAB_TOP, &registry);
+        chunk.set(
+            1,
+            1,
+            0,
+            BlockId::Slab,
+            crate::world::shape::SLAB_TOP,
+            &registry,
+        );
         let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
         let ground_top: Vec<_> = mesh
             .opaque_vertices

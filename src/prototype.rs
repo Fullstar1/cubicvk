@@ -517,8 +517,8 @@ impl BlockRegistry {
     /// The directory checked at startup, first beside the executable (release archives),
     /// then in the current working directory (`cargo run`), or via an explicit env override.
     pub fn discover_mods_dir() -> PathBuf {
-        let env_mods = std::env::var_os("FACET_MODS_DIR")
-            .or_else(|| std::env::var_os("CUBICVK_MODS_DIR"));
+        let env_mods =
+            std::env::var_os("FACET_MODS_DIR").or_else(|| std::env::var_os("CUBICVK_MODS_DIR"));
         if let Some(path) = env_mods {
             return PathBuf::from(path);
         }
@@ -895,7 +895,10 @@ mod tests {
                 "shape":"slab","connect_group":"shapes:pane"}]}"##,
         );
         let err = format!("{:#}", BlockRegistry::load_from_dir(&dir.0).err().unwrap());
-        assert!(err.contains("connect_group requires a cube shape"), "unexpected: {err}");
+        assert!(
+            err.contains("connect_group requires a cube shape"),
+            "unexpected: {err}"
+        );
     }
 
     #[test]

@@ -112,13 +112,10 @@ impl LanHost {
 
     /// Name of the player with in-game `id`, once their first `PlayerState` arrived.
     pub fn player_name(&self, id: u8) -> Option<String> {
-        self.peers.values().find_map(|peer| {
-            if peer.state.map(|state| state.id) == Some(id) {
-                Some(peer.name.clone())
-            } else {
-                None
-            }
-        })
+        self.peers
+            .values()
+            .find(|peer| peer.state.map(|state| state.id) == Some(id))
+            .and_then(|peer| peer.name.clone())
     }
 
     /// Apply an edit the host player made locally, then broadcast it to every peer.

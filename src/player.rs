@@ -199,7 +199,7 @@ impl Player {
         }
         const INCREMENTS: u32 = 8;
         for i in 1..=INCREMENTS {
-            let lift = f32::from(i) * (STEP_HEIGHT / INCREMENTS as f32);
+            let lift = i as f32 * (STEP_HEIGHT / INCREMENTS as f32);
             let candidate = Vec3::new(blocked.x, self.pos.y + lift, blocked.z);
             if !Self::collides_at(world, candidate) {
                 self.pos = candidate;
@@ -494,7 +494,11 @@ mod tests {
             player.step(1.0 / 60.0, &keys, &world);
             peak = peak.max(player.pos.y);
         }
-        assert!(player.pos.x > 1.2, "walked over the slab, x = {}", player.pos.x);
+        assert!(
+            player.pos.x > 1.2,
+            "walked over the slab, x = {}",
+            player.pos.x
+        );
         assert!(peak > 1.4, "stepped onto the slab, peak y = {peak}");
     }
 
@@ -518,7 +522,10 @@ mod tests {
             "must stay in front of the wall, x = {}",
             player.pos.x
         );
-        assert!(peak < 1.2, "must not teleport onto the wall, peak y = {peak}");
+        assert!(
+            peak < 1.2,
+            "must not teleport onto the wall, peak y = {peak}"
+        );
     }
 
     #[test]
@@ -538,7 +545,11 @@ mod tests {
             player.step(1.0 / 60.0, &keys, &world);
             peak = peak.max(player.pos.y);
         }
-        assert!(player.pos.z < 0.5, "walked up and past the stair, z = {}", player.pos.z);
+        assert!(
+            player.pos.z < 0.5,
+            "walked up and past the stair, z = {}",
+            player.pos.z
+        );
         assert!(peak > 1.9, "reached the upper tread, peak y = {peak}");
     }
 
@@ -564,8 +575,14 @@ mod tests {
         let below = player
             .project_to_screen(aspect, eye_ahead - Vec3::Y, size)
             .unwrap();
-        assert!(above[1] < centre[1], "higher world points draw higher on screen");
-        assert!(below[1] > centre[1], "lower world points draw lower on screen");
+        assert!(
+            above[1] < centre[1],
+            "higher world points draw higher on screen"
+        );
+        assert!(
+            below[1] > centre[1],
+            "lower world points draw lower on screen"
+        );
         let behind = player
             .project_to_screen(aspect, Vec3::new(0.0, 1.0, 5.0), size)
             .is_none();

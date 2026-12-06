@@ -751,7 +751,8 @@ fn build_overlay_lines(
         let target_proto = world.registry.get(target_id);
         for box_ in shape_boxes(target_proto.shape, world.get_data(h.block))
             .into_iter()
-            .flatten() {
+            .flatten()
+        {
             let min = origin + Vec3::from(box_.min) - Vec3::splat(0.004);
             let max = origin + Vec3::from(box_.max) + Vec3::splat(0.004);
             push_box(&mut lines, min, max, [0.06, 0.09, 0.14, 0.9]);

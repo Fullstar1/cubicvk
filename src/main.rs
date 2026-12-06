@@ -469,7 +469,11 @@ impl App {
         if self.screen == UiScreen::Playing {
             let selected = self.player.selected_block(&self.registry);
             let proto = self.registry.get(selected);
-            let layers = [proto.face_layer(0), proto.face_layer(1), proto.face_layer(2)];
+            let layers = [
+                proto.face_layer(0),
+                proto.face_layer(1),
+                proto.face_layer(2),
+            ];
             let (start, len) = build_hand_mesh(
                 view.eye_pos(),
                 view.look_dir(),
