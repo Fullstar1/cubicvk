@@ -532,8 +532,8 @@ mod tests {
                 (p[2] * 1000.0).round() as i32,
             )
         };
-        let mut adj: std::collections::HashMap<(i32, i32, i32), Vec<(i32, i32, i32)>> =
-            std::collections::HashMap::new();
+        type Key = (i32, i32, i32);
+        let mut adj: std::collections::HashMap<Key, Vec<Key>> = std::collections::HashMap::new();
         for (a, b) in &edges {
             let (ka, kb) = (key(*a), key(*b));
             adj.entry(ka).or_default().push(kb);
