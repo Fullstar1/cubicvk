@@ -312,13 +312,15 @@ mod tests {
         world.terrain = Terrain::Hills {
             seed: 0x1234_5678_9ABC_DEF0,
         };
-        world.set_block_data(IVec3::new(3, 5, 3), BlockId::Stone, 0, false);
+        // y = 40 is above every generated hill, so this cell is always air
+        // and the edit always counts as a modification.
+        world.set_block_data(IVec3::new(3, 40, 3), BlockId::Stone, 0, false);
         let bytes = encode_world(&world);
 
         let mut restored = CubicWorld::new(false, Arc::new(BlockRegistry::builtin()));
         decode_into_world(&mut restored, &bytes).expect("decodes");
         assert_eq!(restored.terrain, world.terrain, "seed and kind persist");
-        assert_eq!(restored.get_block(IVec3::new(3, 5, 3)), BlockId::Stone);
+        assert_eq!(restored.get_block(IVec3::new(3, 40, 3)), BlockId::Stone);
     }
 
     #[test]
