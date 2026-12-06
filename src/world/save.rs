@@ -1,5 +1,7 @@
 //! World persistence: seven numbered slots under `worlds/` (autosaved on
-//! leaving the world) hold every chunk — loaded plus stashed edits. The
+//! leaving the world) hold only the chunks that differ from freshly
+//! generated terrain — pristine chunks stream back from the generator, so a
+//! world saves its edits instead of gigabytes of untouched voxels. The
 //! format is a small versioned binary — magic, chunk count, then per chunk:
 //! coordinate, block ids and data bytes — so a future format change can bump
 //! the version instead of guessing.
@@ -64,13 +66,16 @@ fn format_time(time: SystemTime) -> String {
 const MAGIC: &[u8; 4] = b"CVKW";
 const VERSION: u32 = 1;
 
-/// Serialises every chunk the world holds (loaded chunks first, then stashed
-/// edits for chunks that streamed out) into `bytes`.
+/// Serialises only the chunks that differ from freshly generated terrain
+/// (loaded ones first, then stashed edits for chunks that streamed out)
+/// into `bytes`. Untouched chunks are omitted on purpose: the generator
+/// rebuilds them, which keeps saves small even at a render distance of 64.
 pub fn encode_world(world: &CubicWorld) -> Vec<u8> {
     // Loaded chunks win over stashed edits for the same coordinate.
     let mut entries: Vec<(IVec3, SavedChunk)> = world
         .chunks
         .values()
+        .filter(|chunk| chunk.modified)
         .map(|chunk| (chunk.coord, chunk.saved()))
         .collect();
     for (coord, saved) in world.stashed_edits() {
@@ -78,6 +83,8 @@ pub fn encode_world(world: &CubicWorld) -> Vec<u8> {
             entries.push((coord, saved));
         }
     }
+    // Coordinate order keeps the file bytes deterministic for a given world.
+    entries.sort_by_key(|(coord, _)| (coord.x, coord.y, coord.z));
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
@@ -190,6 +197,50 @@ mod tests {
         assert!(restored
             .dirty
             .contains(&world_to_chunk(IVec3::new(3, 1, -2))));
+    }
+
+    #[test]
+    fn only_modified_chunks_are_written() {
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut world = CubicWorld::new(false, registry);
+        // A pristine flat world stores nothing: regeneration rebuilds it.
+        let pristine = encode_world(&world);
+        let count = u32::from_le_bytes(pristine[8..12].try_into().expect("4 bytes"));
+        assert_eq!(count, 0, "untouched chunks are not written");
+
+        // One edit in the middle of a chunk writes exactly that chunk.
+        world.set_block_data(IVec3::new(3, 1, -2), BlockId::Stone, 0b101, false);
+        let bytes = encode_world(&world);
+        let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
+        assert_eq!(count, 1, "only the edited chunk is stored");
+
+        // And the edit survives the round trip into a fresh world.
+        let mut restored = CubicWorld::new(false, Arc::new(BlockRegistry::builtin()));
+        decode_into_world(&mut restored, &bytes).expect("decodes");
+        assert_eq!(restored.get_block(IVec3::new(3, 1, -2)), BlockId::Stone);
+        assert_eq!(restored.get_data(IVec3::new(3, 1, -2)), 0b101);
+    }
+
+    #[test]
+    fn pristine_chunks_from_old_full_dumps_stop_being_saved() {
+        use crate::world::chunk::CubicChunk;
+
+        // Old saves stored every chunk; re-loading one must not pin the
+        // untouched chunks as "modified" forever.
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut world = CubicWorld::new(false, registry);
+        let coord = IVec3::new(50, 0, 50);
+        let flat = CubicChunk::new_flat(coord);
+        world.insert_saved(
+            coord,
+            SavedChunk {
+                blocks: flat.blocks.clone(),
+                data: flat.data.clone(),
+            },
+        );
+        let bytes = encode_world(&world);
+        let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+        assert_eq!(count, 0, "a chunk identical to the generator is not stored");
     }
 
     #[test]

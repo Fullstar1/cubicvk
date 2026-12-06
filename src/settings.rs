@@ -110,8 +110,8 @@ impl Settings {
             SettingKind::RenderDistance => 62,
             // 30-240 FPS in steps of five.
             SettingKind::MaxFps => 42,
-            // 2.0-4.0 in steps of 0.1.
-            SettingKind::UiScale => 20,
+            // Whole units 2-4 (two intervals: 2, 3, 4).
+            SettingKind::UiScale => 2,
             SettingKind::Shadows | SettingKind::SoftShadows | SettingKind::VSync => 1,
         }
     }
@@ -129,8 +129,8 @@ impl Settings {
                 self.max_fps = 30 + (t * steps).round() as u32 * 5;
             }
             SettingKind::UiScale => {
-                // Exact tenths: (20 + k) / 10 never drifts like 2.0 + k * 0.1.
-                self.ui_scale = (20.0 + (t * steps).round()) / 10.0;
+                // Whole units only: 2, 3 or 4.
+                self.ui_scale = 2.0 + (t * steps).round();
             }
             SettingKind::Shadows => self.shadows = !self.shadows,
             SettingKind::SoftShadows => self.soft_shadows = !self.soft_shadows,
@@ -186,12 +186,14 @@ mod tests {
             SettingKind::MaxFps,
             SettingKind::UiScale,
         ] {
+            // Any click lands within half a division of where it round-trips.
+            let tolerance = 0.5 / Settings::steps(kind) as f32 + 1e-3;
             for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
                 s.apply_slider(kind, t);
                 let back = s.slider_t(kind);
                 assert!(
-                    (back - t).abs() < 0.02,
-                    "{kind:?} t={t} round-tripped to {back}"
+                    (back - t).abs() <= tolerance,
+                    "{kind:?} t={t} round-tripped to {back} (tol {tolerance})"
                 );
             }
         }

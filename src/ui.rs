@@ -61,6 +61,9 @@ pub enum UiAction {
     /// Open the world-slot list; `WorldSlot` enters slot 0-6.
     Singleplayer,
     WorldSlot(u8),
+    /// Delete slot 0-6's save file; a second click on the same slot
+    /// confirms (the label flips to SURE? while it is pending).
+    DeleteSlot(u8),
     /// Leave the world back to the main menu (stops hosting / disconnects).
     ExitWorld,
     /// Open the unified settings screen.
@@ -175,8 +178,11 @@ pub struct UiModel<'a> {
     pub ui_layers: Option<UiLayerIds>,
     /// Projected remote-player name tags: `(x, y, name)` in physical pixels.
     pub nametags: Vec<(f32, f32, String)>,
-    /// Seven world-slot captions for the worlds screen ("NEW WORLD" / "SAVED ...").
-    pub world_slots: [String; 7],
+    /// Seven world-slot captions with a save-exists flag for the worlds
+    /// screen ("NEW WORLD" / "SAVED ..." plus whether DELETE applies).
+    pub world_slots: [(String, bool); 7],
+    /// Slot waiting for a second DELETE click to confirm.
+    pub delete_pending: Option<u8>,
 }
 
 struct Painter {
@@ -1163,7 +1169,7 @@ pub fn build_ui(
                     h: 24.0,
                 };
                 painter.text(x + pad, y + 189.0, "UI SCALE", 1.35, MUTED);
-                let scale_value = format!("{:.2}X", model.settings.ui_scale);
+                let scale_value = format!("{:.0}X", model.settings.ui_scale);
                 painter.text(control_x - 96.0, y + 189.0, &scale_value, 1.35, INK);
                 let scale_t = model.settings.slider_t(SettingKind::UiScale);
                 painter.slider(scale_track, SettingKind::UiScale, scale_t);
@@ -1241,19 +1247,35 @@ pub fn build_ui(
                 painter.button(back, "BACK", UiAction::Back, false);
             }
             (UiScreen::Worlds, _) => {
-                for (index, label) in model.world_slots.iter().enumerate() {
-                    let row = Rect {
-                        x: x + pad,
-                        y: y + 84.0 + index as f32 * 44.0,
-                        w: w - pad * 2.0,
-                        h: 38.0,
-                    };
+                for (index, (label, has_save)) in model.world_slots.iter().enumerate() {
+                    let row_y = y + 84.0 + index as f32 * 44.0;
+                    let delete_w = if *has_save { 74.0 } else { 0.0 };
+                    let slot_w = w - pad * 2.0 - if *has_save { delete_w + 8.0 } else { 0.0 };
                     painter.button(
-                        row,
+                        Rect {
+                            x: x + pad,
+                            y: row_y,
+                            w: slot_w,
+                            h: 38.0,
+                        },
                         &format!("SLOT {} - {}", index + 1, label),
                         UiAction::WorldSlot(index as u8),
                         false,
                     );
+                    if *has_save {
+                        let confirm = model.delete_pending == Some(index as u8);
+                        painter.button(
+                            Rect {
+                                x: x + pad + slot_w + 8.0,
+                                y: row_y,
+                                w: delete_w,
+                                h: 38.0,
+                            },
+                            if confirm { "SURE?" } else { "DELETE" },
+                            UiAction::DeleteSlot(index as u8),
+                            confirm,
+                        );
+                    }
                 }
                 painter.button(
                     Rect {
@@ -1349,6 +1371,7 @@ mod tests {
                 ui_layers: None,
                 nametags: Vec::new(),
                 world_slots: Default::default(),
+                delete_pending: None,
             },
         )
     }
@@ -1394,6 +1417,49 @@ mod tests {
             .collect();
         assert_eq!(slots.len(), 7, "one button per save slot");
         assert!(frame.buttons.iter().any(|b| b.action == UiAction::Back));
+    }
+
+    #[test]
+    fn delete_buttons_only_appear_for_slots_that_exist() {
+        let registry = BlockRegistry::builtin();
+        let player = Player::new();
+        let frame = build_ui(
+            1280,
+            720,
+            1.0,
+            None,
+            &UiModel {
+                screen: UiScreen::Worlds,
+                player: &player,
+                registry: &registry,
+                target: None,
+                fps: 120,
+                chunk_count: 300,
+                gpu_chunks: 96,
+                show_grid: false,
+                lan: &LanSession::none(),
+                settings: &crate::settings::Settings::default(),
+                ui_layers: None,
+                nametags: Vec::new(),
+                // Only the first three slots hold a save.
+                world_slots: std::array::from_fn(|i| (format!("WORLD {i}"), i < 3)),
+                delete_pending: Some(1),
+            },
+        );
+        let deletes: Vec<_> = frame
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.action, UiAction::DeleteSlot(_)))
+            .collect();
+        assert_eq!(deletes.len(), 3, "one delete button per existing save");
+        assert!(
+            deletes.iter().any(|b| b.action == UiAction::DeleteSlot(1)),
+            "the pending slot keeps its button (label flips to SURE?)"
+        );
+        assert!(
+            !deletes.iter().any(|b| b.action == UiAction::DeleteSlot(3)),
+            "empty slots offer no delete"
+        );
     }
 
     #[test]
@@ -1462,6 +1528,7 @@ mod tests {
                     ui_layers: None,
                     nametags,
                     world_slots: Default::default(),
+                    delete_pending: None,
                 },
             )
         };
@@ -1500,6 +1567,7 @@ mod tests {
                 ui_layers: None,
                 nametags: Vec::new(),
                 world_slots: Default::default(),
+                delete_pending: None,
             },
         );
         let slots: Vec<_> = frame
@@ -1593,6 +1661,7 @@ mod tests {
                 ui_layers: None,
                 nametags: Vec::new(),
                 world_slots: Default::default(),
+                delete_pending: None,
             },
         );
         // Hotbar icons are the only textured HUD quads: three faces of six vertices each,
