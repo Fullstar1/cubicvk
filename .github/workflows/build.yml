@@ -12,6 +12,7 @@ env:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   # 1. Fast headless verification: formatting, Clippy lints, and cubic-chunk unit tests (no GPU needed)
@@ -46,12 +47,18 @@ jobs:
           set -o pipefail
           cargo fmt --all -- --check 2>&1 | tee fmt-check.txt
 
-      - name: Upload fmt diff
+      - name: Comment fmt diff on PR
         if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fmt-check
-          path: fmt-check.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "### rustfmt wants these changes (temp diagnostic):"
+            echo '```diff'
+            cat fmt-check.txt
+            echo '```'
+          } > fmt-comment.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file fmt-comment.md || true
 
       - name: Run Clippy lints
         run: cargo clippy --locked --all-targets -- -D warnings
