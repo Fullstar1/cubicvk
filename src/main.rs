@@ -556,6 +556,7 @@ impl App {
                     &view,
                     self.current_hit,
                     self.show_chunk_grid,
+                    self.player.selected_block(&self.registry),
                     &hud,
                 ) {
                     log::error!("Vulkan render error: {err:#}");
