@@ -10,10 +10,10 @@ overlay (`F2`) says it outright: restart to reload.
 ## Try the Included Mod
 
 The release archive includes `mods/copperworks/`. It adds **Copper Bricks** and
-**Smoked Glass**. The built-in hotbar now holds eleven blocks — the original
-nine plus Slab and Stairs. Scroll past them to page 2: Slab and Stairs take the
-first two slots there and copperworks the next two, so press `3` or `4` on that
-page to select Copper Bricks or Smoked Glass. Smoked Glass connects to other
+**Smoked Glass**. The built-in hotbar now holds twelve blocks — the original
+nine plus Slab, Stairs and Door. Scroll past them to page 2: Slab, Stairs and
+Door take the first three slots there and copperworks the next two, so press
+`4` or `5` on that page to select Copper Bricks or Smoked Glass. Smoked Glass connects to other
 Smoked Glass but not to ordinary glass. Press `F2` to see loaded mods with their
 versions and block counts. Moving `copperworks/` outside `mods/` disables it on
 the next launch.
@@ -87,13 +87,13 @@ Block fields:
   order.
 - `connect_group` — optional namespaced key for transparent blocks (below).
 - `texture` — optional PNG file in the mod folder (Custom Textures).
-- `shape` — `cube` (default), `slab` or `stairs`. The engine picks which half
-  of the cell a slab fills and which way stairs face when the block is placed,
-  and it drives collision, the selection outline, breaking one half at a time,
-  and the hotbar/hand models.
+- `shape` — `cube` (default), `slab`, `stairs` or `door`. The engine picks
+  which half of the cell a slab fills and which way stairs or a door face when
+  the block is placed, and it drives collision, the selection outline, breaking
+  one half at a time, and the hotbar/hand models.
 
-Core prototypes occupy IDs 0-11 (Air through Stairs) and are always reserved;
-mod blocks start at ID 12 in dependency order. Registration stops with an
+Core prototypes occupy IDs 0-12 (Air through Door) and are always reserved;
+mod blocks start at ID 13 in dependency order. Registration stops with an
 actionable error on duplicate keys, invalid content, missing dependencies,
 dependency cycles or a u16 ID overflow.
 
@@ -151,8 +151,9 @@ with byte-identical mod folders.
 
 ## Shapes
 
-A mod block may declare `"shape": "slab"` or `"shape": "stairs"`; the default
-is `"cube"`. Slabs and stairs behave like the built-ins: you place them by
+A mod block may declare `"shape": "slab"`, `"shape": "stairs"` or
+`"shape": "door"`; the default is `"cube"`. Slabs and stairs behave like the
+built-ins: you place them by
 clicking a face, a bottom slab stacks into a double slab when you click its
 top, a vertical slab fills the rest of its cell when you click its open face
 (both halves together are one solid block), stairs can be flipped upside down
@@ -164,6 +165,16 @@ at placement time — mods do not set it (the engine keeps a separate bit so a
 `-X`-facing wall panel is never mistaken for a horizontal double), and there is
 no `shape`-independent `oriented` key yet (that stays engine-side for logs).
 `connect_group` still requires a cube shape.
+
+A door is a thin leaf inside the cell: the low two bits of `data` hold the
+facing (0-3, picked by the engine from the face you click) and bit `0b100`
+swings the leaf open. Closed, it is a 1/8-cell panel across the middle of the
+cell on the facing axis; open, it lies against the edge of the other horizontal
+axis and the rest of the cell stays passable. Placement puts the door in the
+cell beyond the clicked face — against a wall the leaf takes the wall's
+facing, on a floor or ceiling it turns to face the player. Clicking a placed
+door with the place key toggles the swing (the same host broadcast as a
+placement), and breaking removes the whole door.
 
 ## Custom shaders
 
@@ -190,10 +201,20 @@ files keep the flat fills, so the game runs unchanged without them.
 
 `settings.cfg` (key=value, written next to the executable) stores the graphics
 choices: `render_distance` (2-64 chunks), `shadows` and `soft_shadows`,
-`max_fps` (30-240), `vsync` and `ui_scale` (2.0-4.0). The host's SAVE WORLD
-button writes every chunk — loaded plus stashed edits — to `world.dat`
-(versioned binary, magic `CVKW`), and LOAD WORLD swaps the world for that file
-and re-syncs connected clients. Both files are plain game data, not mod API.
+`max_fps` (30-240), `vsync` and `ui_scale` (2.0-4.0). One unified SETTINGS
+menu (pause menu, main menu or `F1`) stacks those graphics rows over the
+controls reference — the separate CONTROLS button is gone. Sliders snap to
+their divisions (one tick per chunk, five FPS per tick, 0.1 per UI-scale tick)
+and follow a press-and-drag from tick to tick. The interface keeps a constant
+share of the window height, so a given `ui_scale` looks the same at every
+resolution, and the fog range and far plane follow `render_distance` instead
+of a fixed radius.
+
+Local worlds autosave into `worlds/slot1.dat` .. `worlds/slot7.dat` when you
+leave the world or quit the game (versioned binary, magic `CVKW`); the
+seven-slot WORLDS menu loads the file on entry or starts a fresh world when
+the slot is empty. A client never writes the host's world. Both files are
+plain game data, not mod API.
 
 ## Architecture and Future Mod APIs
 
@@ -210,8 +231,9 @@ and re-syncs connected clients. Both files are plain game data, not mod API.
   and are *not* stable save IDs. A future save format must serialize the
   symbolic key palette per chunk — plus the per-block `data` byte that selects
   slab halves, stair facing and log axis — then remap it on load; missing mods
-  need an explicit placeholder/migration path. Worlds currently live in memory
-  only.
+  need an explicit placeholder/migration path. Worlds currently persist as raw
+  `BlockId` indices per chunk in the slot files above, so the same mod-set
+  caveat applies to every load.
 - **Texture limits:** one layer per plain block, 17 for a connected block, 1024
   layers in total — all enforced at registration. Custom shader injection is
   deliberately not part of this content API.

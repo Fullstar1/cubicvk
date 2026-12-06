@@ -102,19 +102,35 @@ impl Settings {
         }
     }
 
-    /// Applies one slider click: `t` in `[0, 1]` across the control's track.
+    /// Number of intervals a slider is divided into: the knob (and a drag)
+    /// jumps from tick to tick instead of sliding smoothly.
+    pub fn steps(kind: SettingKind) -> u32 {
+        match kind {
+            // 2-64 chunks, one tick per chunk.
+            SettingKind::RenderDistance => 62,
+            // 30-240 FPS in steps of five.
+            SettingKind::MaxFps => 42,
+            // 2.0-4.0 in steps of 0.1.
+            SettingKind::UiScale => 20,
+            SettingKind::Shadows | SettingKind::SoftShadows | SettingKind::VSync => 1,
+        }
+    }
+
+    /// Applies one slider interaction: `t` in `[0, 1]` across the control's
+    /// track, snapped to that slider's divisions.
     pub fn apply_slider(&mut self, kind: SettingKind, t: f32) {
         let t = t.clamp(0.0, 1.0);
+        let steps = Self::steps(kind) as f32;
         match kind {
             SettingKind::RenderDistance => {
-                self.render_distance = (2.0 + t * 62.0).round() as i32;
+                self.render_distance = 2 + (t * steps).round() as i32;
             }
             SettingKind::MaxFps => {
-                self.max_fps = (30.0 + t * 210.0).round() as u32;
+                self.max_fps = 30 + (t * steps).round() as u32 * 5;
             }
             SettingKind::UiScale => {
-                // Quarter steps across 2.0 - 4.0.
-                self.ui_scale = (8.0 + t * 8.0).round() / 4.0;
+                // Exact tenths: (20 + k) / 10 never drifts like 2.0 + k * 0.1.
+                self.ui_scale = (20.0 + (t * steps).round()) / 10.0;
             }
             SettingKind::Shadows => self.shadows = !self.shadows,
             SettingKind::SoftShadows => self.soft_shadows = !self.soft_shadows,

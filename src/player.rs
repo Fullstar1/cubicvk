@@ -70,7 +70,10 @@ impl Player {
     /// view-projection (the same convention the HUD shader uses: `0,0` top-left).
     /// `None` when the point sits behind the camera.
     pub fn project_to_screen(&self, aspect: f32, world: Vec3, size: [f32; 2]) -> Option<[f32; 2]> {
-        let clip = self.view_proj_vulkan(aspect) * Vec4::new(world.x, world.y, world.z, 1.0);
+        // The x/y projection is independent of the clip planes; only the
+        // behind-the-camera test through clip.w matters here.
+        let clip =
+            self.view_proj_vulkan(aspect, 4096.0) * Vec4::new(world.x, world.y, world.z, 1.0);
         if clip.w <= 1e-4 {
             return None;
         }
@@ -109,10 +112,13 @@ impl Player {
         self.selected_slot = (self.selected_slot as i32 + delta).rem_euclid(len) as usize;
     }
 
-    pub fn view_proj_vulkan(&self, aspect: f32) -> Mat4 {
+    /// `far` follows the render distance so distant chunks never clip into a
+    /// straight line at the horizon.
+    pub fn view_proj_vulkan(&self, aspect: f32, far: f32) -> Mat4 {
         let eye = self.eye_pos();
         let view = Mat4::look_at_rh(eye, eye + self.look_dir(), Vec3::Y);
-        let mut proj = Mat4::perspective_rh(72.0_f32.to_radians(), aspect.max(0.01), 0.08, 220.0);
+        let mut proj =
+            Mat4::perspective_rh(72.0_f32.to_radians(), aspect.max(0.01), 0.08, far.max(32.0));
         // Vulkan clip-space Y points downward; combined with VK_FRONT_FACE_COUNTER_CLOCKWISE
         // this preserves standard right-handed CCW winding.
         proj.y_axis.y *= -1.0;

@@ -84,6 +84,9 @@ pub struct VulkanRenderer {
     shadows: bool,
     soft_shadows: bool,
     sun_dir: Vec3,
+    /// Chunk render distance: stretches the fog band and the far plane so the
+    /// horizon always ends inside the fog instead of a clipped straight line.
+    render_distance: i32,
 }
 
 fn create_semaphores(ctx: &VkContext, count: usize) -> Result<Vec<vk::Semaphore>> {
@@ -256,6 +259,7 @@ impl VulkanRenderer {
             shadows: true,
             soft_shadows: true,
             sun_dir: Vec3::new(0.56, 0.72, 0.41).normalize(),
+            render_distance: 5,
         })
     }
 
@@ -293,6 +297,24 @@ impl VulkanRenderer {
     pub fn set_lighting(&mut self, shadows: bool, soft_shadows: bool) {
         self.shadows = shadows;
         self.soft_shadows = soft_shadows;
+    }
+
+    /// Fog band `[start, end]` for the current render distance: the white
+    /// wall sits exactly at the edge of the loaded chunks, never closer.
+    fn fog_range(&self) -> (f32, f32) {
+        let end = self.render_distance.max(2) as f32 * 16.0 * 0.98;
+        (end * 0.6, end)
+    }
+
+    /// Draw distance: just past the fog end, so geometry clipped by the far
+    /// plane is already fully fogged and the cut is invisible.
+    fn far_plane(&self) -> f32 {
+        self.fog_range().1 + 48.0
+    }
+
+    /// The chunk render distance (2-64) the fog and far plane follow.
+    pub fn set_render_distance(&mut self, render_distance: i32) {
+        self.render_distance = render_distance.clamp(2, 64);
     }
 
     /// Texture-array layers of the optional interface skins, or `None` when
@@ -487,7 +509,7 @@ impl VulkanRenderer {
         };
 
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
-        let view_proj = player.view_proj_vulkan(aspect);
+        let view_proj = player.view_proj_vulkan(aspect, self.far_plane());
         let frustum = Frustum::from_view_proj(view_proj);
         let eye = player.eye_pos();
 
@@ -601,10 +623,11 @@ impl VulkanRenderer {
                 &[self.desc_set],
                 &[],
             );
+            let (fog_start, fog_end) = self.fog_range();
             let mut pc = VoxelPushConstants {
                 view_proj: view_proj.to_cols_array_2d(),
-                cam_pos_fog_start: [eye.x, eye.y, eye.z, 54.0],
-                sun_dir_fog_end: [self.sun_dir.x, self.sun_dir.y, self.sun_dir.z, 86.0],
+                cam_pos_fog_start: [eye.x, eye.y, eye.z, fog_start],
+                sun_dir_fog_end: [self.sun_dir.x, self.sun_dir.y, self.sun_dir.z, fog_end],
                 params: [
                     0.9,
                     if self.shadows { 1.0 } else { 0.0 },

@@ -206,6 +206,7 @@ pub fn representative_data(shape: BlockShape) -> u8 {
         BlockShape::Slab => SLAB_BOTTOM,
         BlockShape::Stairs => 0,
         BlockShape::Cube => 0,
+        BlockShape::Door => 0,
     }
 }
 
@@ -219,12 +220,32 @@ pub const STAIR_UPSIDE_DOWN: u8 = 0b100;
 /// double slab (which is how a wall panel mounted against a -X face used to
 /// appear as a full "double" block on placement).
 pub const SLAB_SOLID: u8 = 0b1_0000;
+/// Door leaf swung open. The low two bits of a door's `data` hold the facing
+/// (shared with slabs/stairs); this bit flips the leaf against the cell edge.
+pub const DOOR_OPEN: u8 = 0b100;
 
 /// The boxes filling one cell for `shape` + `data`. `None` in the second slot means only
 /// one box is present. A double slab is a single full box so its faces mesh like a cube.
 pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
     match shape {
         BlockShape::Cube => [Some(Aabb::FULL), None],
+        BlockShape::Door => {
+            let delta = facing_delta(data & 0b11);
+            let axis = if delta.x != 0 { 0 } else { 2 };
+            let mut min = [0.0, 0.0, 0.0];
+            let mut max = [1.0, 1.0, 1.0];
+            if data & DOOR_OPEN != 0 {
+                // Swung against the hinge edge: a thin leaf along the cell's
+                // other horizontal axis, leaving the rest of the cell open.
+                let other = 2 - axis;
+                max[other] = 0.125;
+            } else {
+                // Closed: a thin leaf across the middle of the cell.
+                min[axis] = 0.4375;
+                max[axis] = 0.5625;
+            }
+            [Some(Aabb::new(min, max)), None]
+        }
         BlockShape::Slab => {
             // Only horizontal doubles are recognised by the material-bit pair:
             // a wall panel with facing 3 (0b11) is exactly that pair plus
@@ -426,6 +447,18 @@ pub fn placement_for(
             let upside = hit.normal == -IVec3::Y || (hit.normal.y == 0 && frac_y > 0.5);
             let data = facing | if upside { STAIR_UPSIDE_DOWN } else { 0 };
             Some((target, data))
+        }
+        BlockShape::Door => {
+            let target = hit.block + hit.normal;
+            // Against a wall the leaf takes that wall's facing; on a floor or
+            // ceiling it turns to face the player, blocking the approach.
+            let facing = if hit.normal.y == 0 {
+                facing_from_dir(hit.normal.as_vec3())
+            } else {
+                let to_player = player_pos + Vec3::new(0.5, 0.0, 0.5) - (target.as_vec3() + 0.5);
+                facing_from_dir(to_player)
+            };
+            Some((target, facing))
         }
         BlockShape::Cube => {
             let target = hit.block + hit.normal;
@@ -973,6 +1006,48 @@ mod tests {
                 Vec3::new(0.2, 0.5, 0.5),
                 IVec3::X,
             ),
+            (BlockId::Air, 0)
+        );
+    }
+
+    #[test]
+    fn door_leaf_is_a_thin_panel_that_swings_to_the_cell_edge() {
+        // Closed: a thin leaf across the middle, normal along the facing.
+        let closed = boxes(BlockShape::Door, 2);
+        assert_eq!(closed.len(), 1);
+        let leaf = closed[0];
+        assert!((leaf.min[2] - 0.4375).abs() < 1e-6, "thickness along Z");
+        assert!((leaf.max[2] - 0.5625).abs() < 1e-6, "thickness along Z");
+        assert_eq!(leaf.min[0], 0.0, "spans the cell in X");
+        assert_eq!(leaf.max[1], 1.0, "full height");
+        // Open: the leaf swings against the edge of the other horizontal axis,
+        // leaving the rest of the cell passable.
+        let open = boxes(BlockShape::Door, 2 | DOOR_OPEN);
+        let swung = open[0];
+        assert!((swung.max[0] - 0.125).abs() < 1e-6, "thin along X");
+        assert_eq!(swung.min[2], 0.0, "rests on the cell edge");
+        assert_eq!(swung.max[2], 1.0, "still spans Z");
+    }
+
+    #[test]
+    fn door_placed_on_the_floor_faces_the_player_and_breaks_whole() {
+        let w = world();
+        let h = hit(
+            IVec3::new(0, 0, 0),
+            IVec3::Y,
+            Vec3::new(0.5, 1.0, 0.5),
+            BlockId::Stone,
+        );
+        let (target, data) = placement_for(&w, &h, Vec3::new(0.5, 1.0, 2.5), BlockId::Door)
+            .expect("door places on the clicked face");
+        assert_eq!(target, IVec3::new(0, 1, 0));
+        // The player stands toward +Z, so the leaf normal points at them.
+        assert_eq!(data & 0b11, facing_from_dir(Vec3::new(0.0, 0.0, 1.0)));
+        assert_eq!(data & DOOR_OPEN, 0, "starts closed");
+        // Breaking removes the whole door; only slabs split into halves.
+        let registry = BlockRegistry::builtin();
+        assert_eq!(
+            break_result(&registry, BlockId::Door, data, Vec3::new(0.5, 1.5, 0.4375), IVec3::Z),
             (BlockId::Air, 0)
         );
     }
