@@ -6,6 +6,7 @@ use glam::{IVec3, Vec3};
 
 use crate::prototype::{BlockRegistry, BlockShape};
 use crate::world::block::BlockId;
+use crate::world::gen::Terrain;
 use crate::world::raycast::RaycastHit;
 use crate::world::CubicWorld;
 
@@ -226,6 +227,12 @@ pub const DOOR_OPEN: u8 = 0b100;
 /// Door hinged on the viewer's right edge; clear means the left edge (the
 /// side the player aimed at when placing, Minecraft-style).
 pub const DOOR_HINGE: u8 = 0b1000;
+/// Floor-placed door leaf hugs the cell edge nearest the player instead of
+/// the far edge (wall placements stay flush against their wall).
+pub const DOOR_NEAR: u8 = 0b1_0000;
+/// Upper half of a two-tall door: the cell above a floor placement holds the
+/// same leaf data plus this bit; breaking or toggling either half affects both.
+pub const DOOR_UPPER: u8 = 0b10_0000;
 /// Leaf thickness, Minecraft's 3/16 of a cell.
 const DOOR_THICKNESS: f32 = 0.1875;
 
@@ -265,10 +272,17 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
                 } else {
                     max[lateral_axis] = DOOR_THICKNESS;
                 }
+            } else if data & DOOR_NEAR != 0 {
+                // Closed floor door: flush against the cell edge nearest the
+                // player (toward the facing direction) — never centred.
+                if facing_sign > 0.0 {
+                    min[facing_axis] = 1.0 - DOOR_THICKNESS;
+                } else {
+                    max[facing_axis] = DOOR_THICKNESS;
+                }
             } else {
-                // Closed: flush against the cell edge opposite the facing
-                // direction (the face you clicked, or away from the player
-                // when placed on the floor) — never centred in the cell.
+                // Closed wall door: flush against the cell edge opposite the
+                // facing direction (the face you clicked) — against the wall.
                 if facing_sign > 0.0 {
                     max[facing_axis] = DOOR_THICKNESS;
                 } else {
@@ -513,7 +527,10 @@ pub fn placement_for(
                 offset.z
             };
             let hinge = u8::from(aim * right_sign > 0.0) * DOOR_HINGE;
-            Some((target, facing | hinge))
+            // On a floor/ceiling the leaf hugs the edge nearest the player;
+            // against a wall it stays flush with that wall (no DOOR_NEAR).
+            let near = if hit.normal.y != 0 { DOOR_NEAR } else { 0 };
+            Some((target, facing | hinge | near))
         }
         BlockShape::Cube => {
             let target = hit.block + hit.normal;
@@ -562,9 +579,24 @@ pub fn placement_for(
     result
 }
 
+/// The upper leaf of a two-tall door placed at `lower` with `data`: the same
+/// facing/hinge/near bits plus [`DOOR_UPPER`], or `None` when the cell above
+/// is occupied (the placement is refused as a whole).
+pub fn door_upper_pair(world: &CubicWorld, lower: IVec3, data: u8) -> Option<(IVec3, u8)> {
+    if data & DOOR_UPPER != 0 {
+        return None;
+    }
+    let upper = lower + IVec3::Y;
+    if world.get_block(upper) != BlockId::Air {
+        return None;
+    }
+    Some((upper, data | DOOR_UPPER))
+}
+
 /// What a break leaves behind: `(id, data)` after removing the piece the hit touched.
-/// `normal` is the hit's face normal: only a vertical double uses it to decide
-/// which half the player struck.
+/// `normal` is the hit's face normal: horizontal doubles use it (or the entry
+/// height on side faces) to decide which half the player struck; vertical
+/// slabs always break whole.
 pub fn break_result(
     registry: &BlockRegistry,
     id: BlockId,
@@ -577,45 +609,27 @@ pub fn break_result(
     }
     let proto = registry.get(id);
     if proto.shape == BlockShape::Slab && data & SLAB_VERTICAL != 0 {
-        // A solid vertical double splits into the panel you did not aim at;
-        // a lone panel breaks whole (there is no other half to keep).
-        if data & SLAB_SOLID == 0 {
-            return (BlockId::Air, 0);
-        }
-        let delta = facing_delta(data & 0b11);
-        let axis = if delta.x != 0 { 0 } else { 2 };
-        // Side faces say which half was struck directly; on the top/bottom face
-        // fall back to where along the axis the hit point lies.
-        let aimed_hi = if normal[axis] != 0 {
-            normal[axis] > 0
-        } else {
-            let local = point[axis] - point[axis].floor();
-            local >= 0.5
-        };
-        // Keep the opposite half as a panel: its material side (positive =
-        // facing 1/2 hugging the low side, negative = facing 3/0) decides the
-        // new facing.
-        let new_facing = if axis == 0 {
-            if aimed_hi {
-                1
-            } else {
-                3
-            }
-        } else if aimed_hi {
-            2
-        } else {
-            0
-        };
-        return (BlockId::Slab, SLAB_VERTICAL | new_facing);
+        // Vertical slabs (lone panel or solid double) break whole: no magic
+        // leftover panel ever stays behind in the cell (0.15.2 checklist).
+        return (BlockId::Air, 0);
     }
     if proto.shape == BlockShape::Slab && data & SLAB_VERTICAL == 0 {
         let both = data & SLAB_BOTTOM != 0 && data & SLAB_TOP != 0;
         if both {
-            let frac_y = point.y - point.y.floor();
-            let remaining = if frac_y < 0.5 {
+            // The face you aimed decides: hitting the top face removes the top
+            // half, the bottom face the bottom half, and a side face uses the
+            // height of the entry point (never "always the bottom half").
+            let remaining = if normal.y > 0 {
+                data & !SLAB_TOP
+            } else if normal.y < 0 {
                 data & !SLAB_BOTTOM
             } else {
-                data & !SLAB_TOP
+                let frac_y = point.y - point.y.floor();
+                if frac_y < 0.5 {
+                    data & !SLAB_BOTTOM
+                } else {
+                    data & !SLAB_TOP
+                }
             };
             if remaining == 0 {
                 return (BlockId::Air, 0);
@@ -635,7 +649,10 @@ mod tests {
     use std::sync::Arc;
 
     fn world() -> CubicWorld {
-        CubicWorld::new(false, Arc::new(BlockRegistry::builtin()))
+        // Placement tests aim at hand-built hits on a known flat surface.
+        let mut world = CubicWorld::new(false, Arc::new(BlockRegistry::builtin()));
+        world.reset_with_terrain(false, Terrain::Flat);
+        world
     }
 
     fn hit(block: IVec3, normal: IVec3, point: Vec3, id: BlockId) -> RaycastHit {
@@ -967,27 +984,52 @@ mod tests {
     fn breaking_a_double_slab_removes_only_the_hit_half() {
         let registry = BlockRegistry::builtin();
         let both = SLAB_BOTTOM | SLAB_TOP;
+        // The aimed face decides: the top face clears the top half...
         assert_eq!(
             break_result(
                 &registry,
                 BlockId::Slab,
                 both,
-                Vec3::new(0.5, 1.2, 0.5),
+                Vec3::new(0.5, 1.0, 0.5),
                 IVec3::Y,
             ),
+            (BlockId::Slab, SLAB_BOTTOM),
+            "striking the top face leaves the bottom half"
+        );
+        // ...the bottom face clears the bottom half, even at a low entry point.
+        assert_eq!(
+            break_result(
+                &registry,
+                BlockId::Slab,
+                both,
+                Vec3::new(0.5, 0.0, 0.5),
+                -IVec3::Y,
+            ),
             (BlockId::Slab, SLAB_TOP),
-            "aiming low (frac < 0.5) clears the bottom half"
+            "striking the bottom face leaves the top half"
+        );
+        // Side faces fall back to the height of the entry point.
+        assert_eq!(
+            break_result(
+                &registry,
+                BlockId::Slab,
+                both,
+                Vec3::new(0.0, 0.7, 0.5),
+                -IVec3::X,
+            ),
+            (BlockId::Slab, SLAB_BOTTOM),
+            "a high side hit clears the top half"
         );
         assert_eq!(
             break_result(
                 &registry,
                 BlockId::Slab,
                 both,
-                Vec3::new(0.5, 1.7, 0.5),
-                IVec3::Y,
+                Vec3::new(0.0, 0.3, 0.5),
+                -IVec3::X,
             ),
-            (BlockId::Slab, SLAB_BOTTOM),
-            "aiming high clears the top half"
+            (BlockId::Slab, SLAB_TOP),
+            "a low side hit clears the bottom half"
         );
         // A lone half disappears entirely.
         assert_eq!(
@@ -995,7 +1037,7 @@ mod tests {
                 &registry,
                 BlockId::Slab,
                 SLAB_BOTTOM,
-                Vec3::new(0.5, 1.2, 0.5),
+                Vec3::new(0.5, 1.0, 0.5),
                 IVec3::Y,
             ),
             (BlockId::Air, 0)
@@ -1006,7 +1048,7 @@ mod tests {
                 &registry,
                 BlockId::Stairs,
                 3,
-                Vec3::new(0.5, 1.7, 0.5),
+                Vec3::new(0.5, 0.7, 0.5),
                 IVec3::Y,
             ),
             (BlockId::Air, 0)
@@ -1016,7 +1058,7 @@ mod tests {
                 &registry,
                 BlockId::Stone,
                 0,
-                Vec3::new(0.5, 1.7, 0.5),
+                Vec3::new(0.5, 0.7, 0.5),
                 IVec3::Y,
             ),
             (BlockId::Air, 0)
@@ -1024,42 +1066,52 @@ mod tests {
     }
 
     #[test]
-    fn breaking_a_vertical_double_leaves_the_panel_you_did_not_aim_at() {
+    fn breaking_a_vertical_double_removes_it_entirely() {
         let registry = BlockRegistry::builtin();
         // Solid vertical slab facing +X (material hugs x = 0).
         let solid = SLAB_VERTICAL | SLAB_SOLID | 1;
-        // Striking the +X face destroys the high half; the low half remains as
-        // a +X-facing panel.
+        // Every aim removes the whole double: no stone panel is left behind.
         assert_eq!(
             break_result(
                 &registry,
                 BlockId::Slab,
                 solid,
                 Vec3::new(1.0, 0.5, 0.5),
-                IVec3::X,
+                IVec3::X
             ),
-            (BlockId::Slab, SLAB_VERTICAL | 1)
+            (BlockId::Air, 0),
+            "striking the +X face clears the cell"
         );
-        // Striking the -X face destroys the low half; the high half remains as
-        // a -X-facing panel (facing 3).
         assert_eq!(
             break_result(
                 &registry,
                 BlockId::Slab,
                 solid,
                 Vec3::new(0.0, 0.5, 0.5),
-                -IVec3::X,
+                -IVec3::X
             ),
-            (BlockId::Slab, SLAB_VERTICAL | 3)
+            (BlockId::Air, 0),
+            "striking the -X face clears the cell"
         );
-        // A lone panel breaks whole - there is no other half to keep.
+        assert_eq!(
+            break_result(
+                &registry,
+                BlockId::Slab,
+                solid,
+                Vec3::new(0.5, 1.0, 0.5),
+                IVec3::Y
+            ),
+            (BlockId::Air, 0),
+            "striking the top face clears the cell"
+        );
+        // A lone panel still breaks whole.
         assert_eq!(
             break_result(
                 &registry,
                 BlockId::Slab,
                 SLAB_VERTICAL | 1,
                 Vec3::new(0.2, 0.5, 0.5),
-                IVec3::X,
+                IVec3::X
             ),
             (BlockId::Air, 0)
         );
@@ -1112,6 +1164,7 @@ mod tests {
         assert_eq!(data & 0b11, 2, "wall facing");
         assert_ne!(data & DOOR_HINGE, 0, "aimed at the right half");
         assert_eq!(data & DOOR_OPEN, 0, "starts closed");
+        assert_eq!(data & DOOR_NEAR, 0, "wall doors stay flush with the wall");
         // The same face aimed on its left half hinges left.
         let left = hit(
             IVec3::new(0, 0, 0),
@@ -1140,6 +1193,24 @@ mod tests {
         assert_eq!(data & 0b11, facing_from_dir(Vec3::new(0.0, 0.0, 1.0)));
         assert_eq!(data & DOOR_OPEN, 0, "starts closed");
         assert_eq!(data & DOOR_HINGE, 0, "aim dead centre hinges left");
+        assert_ne!(data & DOOR_NEAR, 0, "floor doors hug the player's edge");
+        // The leaf sits on the near edge of the cell: z in [1 - T, 1].
+        let leaf = boxes(BlockShape::Door, data);
+        assert!(
+            (leaf[0].min[2] - (1.0 - DOOR_THICKNESS)).abs() < 1e-6,
+            "leaf hugs the near edge, min z = {}",
+            leaf[0].min[2]
+        );
+        // A floor door also claims the cell above: the upper leaf shares the
+        // facing and carries DOOR_UPPER.
+        let (upper, upper_data) = door_upper_pair(&w, target, data).expect("air above");
+        assert_eq!(upper, IVec3::new(0, 2, 0));
+        assert_eq!(upper_data & 0b11, data & 0b11, "same facing");
+        assert_eq!(upper_data & DOOR_UPPER, DOOR_UPPER);
+        // ...but only when the cell above is free.
+        let mut blocked = world();
+        blocked.set_block(IVec3::new(0, 2, 0), BlockId::Stone, false);
+        assert_eq!(door_upper_pair(&blocked, target, data), None);
         // Breaking removes the whole door; only slabs split into halves.
         let registry = BlockRegistry::builtin();
         assert_eq!(

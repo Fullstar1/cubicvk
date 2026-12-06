@@ -8,6 +8,7 @@ use glam::IVec3;
 
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
+use crate::world::gen::{surface_top, terrain_block, Terrain};
 
 pub const CHUNK_SIZE: usize = 16;
 pub const CHUNK_SIZE_I32: i32 = 16;
@@ -102,6 +103,66 @@ impl CubicChunk {
                 occupied_count += 256;
                 // All three built-in terrain layers are opaque.
                 opaque_count += 256;
+            }
+        }
+
+        Self {
+            coord,
+            blocks,
+            data: Box::new([0u8; CHUNK_VOLUME]),
+            occupied_count,
+            opaque_count,
+            dirty: true,
+            modified: false,
+            remesh_flash: 0.0,
+        }
+    }
+
+    /// The pristine generated contents of `coord` for `terrain` — what a save
+    /// file omits and what `insert_saved` compares against to detect edits.
+    pub fn generated(coord: IVec3, terrain: Terrain) -> Self {
+        if terrain == Terrain::Flat {
+            return Self::new_flat(coord);
+        }
+        let base_x = coord.x * CHUNK_SIZE_I32;
+        let base_y = coord.y * CHUNK_SIZE_I32;
+        let base_z = coord.z * CHUNK_SIZE_I32;
+        let mut blocks = Box::new([BlockId::Air; CHUNK_VOLUME]);
+        let mut occupied_count: u16 = 0;
+        let mut opaque_count: u16 = 0;
+
+        // Sky above every column, solid stone below every column: skip the cell loop.
+        let mut min_top = i32::MAX;
+        let mut max_top = i32::MIN;
+        for dz in 0..CHUNK_SIZE_I32 {
+            for dx in 0..CHUNK_SIZE_I32 {
+                let top = surface_top(terrain, base_x + dx, base_z + dz);
+                min_top = min_top.min(top);
+                max_top = max_top.max(top);
+            }
+        }
+        if base_y > max_top {
+            // Pure sky cube.
+        } else if base_y + CHUNK_SIZE_I32 - 1 <= min_top - 4 {
+            blocks.fill(BlockId::Stone);
+            occupied_count = CHUNK_VOLUME as u16;
+            opaque_count = CHUNK_VOLUME as u16;
+        } else {
+            for lz in 0..CHUNK_SIZE {
+                for lx in 0..CHUNK_SIZE {
+                    let wx = base_x + lx as i32;
+                    let wz = base_z + lz as i32;
+                    for ly in 0..CHUNK_SIZE {
+                        let id = terrain_block(terrain, wx, base_y + ly as i32, wz);
+                        if id == BlockId::Air {
+                            continue;
+                        }
+                        blocks[local_index(lx, ly, lz)] = id;
+                        occupied_count += 1;
+                        // Generated terrain is only grass/dirt/stone: all opaque.
+                        opaque_count += 1;
+                    }
+                }
             }
         }
 

@@ -23,6 +23,7 @@ use host::LanHost;
 
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
+use crate::world::gen::Terrain;
 use crate::world::CubicWorld;
 
 /// Reads whatever the non-blocking socket currently has into `inbox`. A clean EOF from the
@@ -338,6 +339,7 @@ impl LanSession {
                 disconnected: false,
                 host_left: false,
                 dirty_chunks: Vec::new(),
+                acted: Vec::new(),
             }
         }
     }
@@ -391,9 +393,18 @@ impl LanSession {
     }
 
     /// Tell every connected peer the world was reset.
-    pub fn broadcast_world_reset(&mut self, showcase: bool) {
+    pub fn broadcast_world_reset(&mut self, showcase: bool, terrain: Terrain) {
         if let LanState::Hosting { host, .. } = &mut self.state {
-            host.broadcast_world_reset(showcase);
+            host.broadcast_world_reset(showcase, terrain);
+        }
+    }
+
+    /// Player ids whose block edits arrived while hosting (arm-swing hooks).
+    pub fn drain_host_actions(&mut self) -> Vec<u8> {
+        if let LanState::Hosting { host, .. } = &mut self.state {
+            host.take_actions()
+        } else {
+            Vec::new()
         }
     }
 
@@ -488,6 +499,8 @@ mod tests {
                 your_id: 1,
                 showcase: false,
                 players: Vec::new(),
+                terrain: 0,
+                seed: 0,
             };
             let _ = stream.write_all(&welcome.encode());
             let _ = stream.write_all(&protocol::Message::SyncDone.encode());

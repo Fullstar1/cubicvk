@@ -1227,7 +1227,7 @@ pub fn build_ui(
                     ("PICK BLOCK", "MIDDLE OR Q"),
                     ("HOTBAR", "1-9 / SCROLL"),
                     ("JUMP / FLY", "SPACE / F"),
-                    ("SPRINT / DESCEND", "SHIFT"),
+                    ("CROUCH / SPRINT", "SHIFT / CTRL"),
                     ("CHUNK GRID", "G"),
                     ("MODS", "F2"),
                     ("PAUSE / RESUME", "ESC"),

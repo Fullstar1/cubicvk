@@ -14,6 +14,7 @@ use glam::{IVec3, Vec3};
 use super::flush_outbox;
 use crate::net::protocol::{self, FrameBuffer, Message, MAX_PLAYERS};
 use crate::world::block::BlockId;
+use crate::world::gen::Terrain;
 use crate::world::CubicWorld;
 
 /// Everything the LAN server owns: its listening socket and connected peers. The
@@ -66,6 +67,7 @@ impl LanHost {
             },
             last_snapshot: Instant::now(),
             showcase: false,
+            pending_actions: Vec::new(),
         })
     }
 
@@ -95,12 +97,25 @@ impl LanHost {
     }
 
     /// Tell every peer the world was reset (the game applies it locally itself).
-    pub fn broadcast_world_reset(&mut self, showcase: bool) {
+    /// `terrain` is the generator the local world reset into, so clients
+    /// regenerate identical pristine chunks.
+    pub fn broadcast_world_reset(&mut self, showcase: bool, terrain: Terrain) {
         self.showcase = showcase;
-        let frame = Message::WorldReset { showcase }.encode();
+        let frame = Message::WorldReset {
+            showcase,
+            terrain: terrain.kind(),
+            seed: terrain.seed_word(),
+        }
+        .encode();
         for peer in self.peers.values_mut() {
             peer.outbox.extend_from_slice(&frame);
         }
+    }
+
+    /// Player ids whose edits arrived since the last call: the game animates
+    /// their arm swing when rendering their avatar.
+    pub fn take_actions(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending_actions)
     }
 
     /// Names of every connected peer (newest insertion order is unspecified).
@@ -126,6 +141,7 @@ impl LanHost {
             id,
             data,
             flash,
+            player: 0,
         }
         .encode();
         for peer in self.peers.values_mut() {
@@ -302,6 +318,8 @@ impl LanHost {
                     your_id: id,
                     showcase: self.showcase,
                     players,
+                    terrain: world.terrain.kind(),
+                    seed: world.terrain.seed_word(),
                 };
                 {
                     let joining = self.peers.get_mut(&id).expect("the connecting peer");
@@ -350,16 +368,24 @@ impl LanHost {
                     id: block,
                     data,
                     flash: true,
+                    player: id,
                 }
                 .encode();
                 for peer in self.peers.values_mut() {
                     peer.outbox.extend_from_slice(&frame);
                 }
+                self.pending_actions.push(id);
             }
             Message::ResetRequest => {
                 world.reset(true);
                 self.showcase = true;
-                let frame = Message::WorldReset { showcase: true }.encode();
+                let terrain = world.terrain;
+                let frame = Message::WorldReset {
+                    showcase: true,
+                    terrain: terrain.kind(),
+                    seed: terrain.seed_word(),
+                }
+                .encode();
                 for peer in self.peers.values_mut() {
                     peer.outbox.extend_from_slice(&frame);
                 }
