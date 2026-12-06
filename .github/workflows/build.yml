@@ -12,7 +12,6 @@ env:
 
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
   # 1. Fast headless verification: formatting, Clippy lints, and cubic-chunk unit tests (no GPU needed)
@@ -43,22 +42,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: |
-          set -o pipefail
-          cargo fmt --all -- --check 2>&1 | tee fmt-check.txt
-
-      - name: Comment fmt diff on PR
-        if: failure()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          {
-            echo "### rustfmt wants these changes (temp diagnostic):"
-            echo '```diff'
-            cat fmt-check.txt
-            echo '```'
-          } > fmt-comment.md
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file fmt-comment.md || true
+        run: cargo fmt --all -- --check
 
       - name: Run Clippy lints
         run: cargo clippy --locked --all-targets -- -D warnings
