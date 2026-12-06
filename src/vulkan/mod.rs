@@ -783,8 +783,9 @@ fn build_overlay_lines(
             }
         }
         if !boxes.is_empty() {
-            for axis in 0..3 {
-                centre[axis] /= boxes.len() as f32;
+            let inv = 1.0 / boxes.len() as f32;
+            for c in centre.iter_mut() {
+                *c *= inv;
             }
         }
         for (a, b) in edges {

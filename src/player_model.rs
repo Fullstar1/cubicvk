@@ -402,8 +402,8 @@ mod tests {
 
     #[test]
     fn body_yaw_lags_the_head_only_past_the_dead_zone() {
-        let dead = std::f32::consts::PI / 12.0; // 15 degrees
-        // Inside the zone the body holds its angle.
+        // Inside the zone (a 15-degree dead band) the body holds its angle.
+        let dead = std::f32::consts::PI / 12.0;
         assert_eq!(lagged_body_yaw(1.0, 1.2, dead), 1.0);
         // Past it the body trails the head by exactly the zone.
         let head = 1.6;

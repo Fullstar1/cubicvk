@@ -95,7 +95,11 @@ pub fn convex_hull_edges(boxes: impl IntoIterator<Item = Aabb>) -> Vec<([f32; 3]
     let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let cross = |a: [f32; 3], b: [f32; 3]| {
-        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
     };
     const EPS: f32 = 1e-5;
     // Supporting planes: vertex triples whose plane leaves every point on one side.
@@ -522,11 +526,11 @@ mod tests {
         );
         // Every vertex must be reachable by walking shared endpoints: one object.
         let key = |p: [f32; 3]| {
-            [
+            (
                 (p[0] * 1000.0).round() as i32,
                 (p[1] * 1000.0).round() as i32,
                 (p[2] * 1000.0).round() as i32,
-            ]
+            )
         };
         let mut adj: std::collections::HashMap<(i32, i32, i32), Vec<(i32, i32, i32)>> =
             std::collections::HashMap::new();
