@@ -524,7 +524,10 @@ impl App {
         }
         let mut touched = Vec::new();
         for (pos, write_id, write_data) in &writes {
-            touched.extend(self.world.set_block_data(*pos, *write_id, *write_data, true));
+            touched.extend(
+                self.world
+                    .set_block_data(*pos, *write_id, *write_data, true),
+            );
         }
         if !touched.is_empty() {
             self.hand_swing = HAND_SWING_TIME;
@@ -535,7 +538,8 @@ impl App {
                     self.lan
                         .broadcast_local_edit(*pos, *write_id, *write_data, true);
                 } else if self.lan.is_connected() {
-                    self.lan.request_edit(&mut self.world, *pos, *write_id, *write_data);
+                    self.lan
+                        .request_edit(&mut self.world, *pos, *write_id, *write_data);
                 }
             }
         }
@@ -567,7 +571,10 @@ impl App {
             }
             let mut touched = Vec::new();
             for (pos, write_id, write_data) in &writes {
-                touched.extend(self.world.set_block_data(*pos, *write_id, *write_data, true));
+                touched.extend(
+                    self.world
+                        .set_block_data(*pos, *write_id, *write_data, true),
+                );
             }
             if !touched.is_empty() {
                 self.hand_swing = HAND_SWING_TIME;
@@ -601,12 +608,18 @@ impl App {
             };
             writes.push((upper, selected, upper_data));
         }
-        if writes.iter().any(|(pos, _, _)| self.player.overlaps_block(*pos)) {
+        if writes
+            .iter()
+            .any(|(pos, _, _)| self.player.overlaps_block(*pos))
+        {
             return;
         }
         let mut touched = Vec::new();
         for (pos, write_id, write_data) in &writes {
-            touched.extend(self.world.set_block_data(*pos, *write_id, *write_data, true));
+            touched.extend(
+                self.world
+                    .set_block_data(*pos, *write_id, *write_data, true),
+            );
         }
         if !touched.is_empty() {
             self.hand_swing = HAND_SWING_TIME;

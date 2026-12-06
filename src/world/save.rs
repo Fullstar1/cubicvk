@@ -309,7 +309,9 @@ mod tests {
     fn terrain_survives_the_round_trip() {
         let registry = Arc::new(BlockRegistry::builtin());
         let mut world = CubicWorld::new(false, registry);
-        world.terrain = Terrain::Hills { seed: 0x1234_5678_9ABC_DEF0 };
+        world.terrain = Terrain::Hills {
+            seed: 0x1234_5678_9ABC_DEF0,
+        };
         world.set_block_data(IVec3::new(3, 5, 3), BlockId::Stone, 0, false);
         let bytes = encode_world(&world);
 

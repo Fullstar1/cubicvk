@@ -16,8 +16,8 @@ use super::{flush_outbox, pump_reads};
 use crate::net::protocol::{self, FrameBuffer, Message, SNAPSHOT_INTERVAL};
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
-use crate::world::gen::Terrain;
 use crate::world::chunk::CHUNK_VOLUME;
+use crate::world::gen::Terrain;
 use crate::world::CubicWorld;
 
 /// Result of one client tick: what the UI/game should react to.

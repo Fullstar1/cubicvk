@@ -555,7 +555,10 @@ mod tests {
         // A far unloaded column falls back to exactly the generated surface rule.
         let (wx, wz) = (500, 500);
         let top = world.surface_top(wx, wz);
-        assert!(!world.is_loaded(IVec3::new(wx, 0, wz)), "column stays unloaded");
+        assert!(
+            !world.is_loaded(IVec3::new(wx, 0, wz)),
+            "column stays unloaded"
+        );
         assert_eq!(world.get_block(IVec3::new(wx, top, wz)), BlockId::Grass);
         assert_eq!(world.get_block(IVec3::new(wx, top + 1, wz)), BlockId::Air);
         assert_eq!(world.get_block(IVec3::new(wx, top - 4, wz)), BlockId::Stone);

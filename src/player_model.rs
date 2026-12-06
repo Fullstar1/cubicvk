@@ -225,12 +225,10 @@ pub fn build_hand_mesh(
     };
     let up = right.cross(forward);
     let back = -forward; // FACES' local +Z; (right, up, back) stays right-handed
-    // Simple break/place swing: the hand pumps toward the block and dips.
+                         // Simple break/place swing: the hand pumps toward the block and dips.
     let pump = (swing.clamp(0.0, 1.0) * std::f32::consts::PI).sin();
-    let center = cam_pos
-        + forward * (0.55 + pump * 0.17)
-        + right * 0.30
-        - up * (0.24 + pump * 0.10);
+    let center =
+        cam_pos + forward * (0.55 + pump * 0.17) + right * 0.30 - up * (0.24 + pump * 0.10);
     let h = 0.14; // 0.28 m cube
     let start = u32::try_from(out.len()).expect("vertex count fits in u32");
     for box_ in shape_boxes(shape, data).into_iter().flatten() {
