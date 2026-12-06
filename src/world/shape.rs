@@ -6,7 +6,6 @@ use glam::{IVec3, Vec3};
 
 use crate::prototype::{BlockRegistry, BlockShape};
 use crate::world::block::BlockId;
-use crate::world::gen::Terrain;
 use crate::world::raycast::RaycastHit;
 use crate::world::CubicWorld;
 
@@ -645,6 +644,7 @@ mod tests {
     use super::*;
     use crate::prototype::BlockRegistry;
     use crate::world::block::BlockId;
+    use crate::world::gen::Terrain;
     use glam::{IVec3, Vec3};
     use std::sync::Arc;
 
