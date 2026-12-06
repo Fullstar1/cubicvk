@@ -30,6 +30,8 @@ pub struct LanHost {
     self_info: protocol::PlayerInfo,
     last_snapshot: Instant,
     showcase: bool,
+    /// Player ids whose edits arrived since the last drain (arm-swing hooks).
+    pending_actions: Vec<u8>,
 }
 
 struct Peer {
