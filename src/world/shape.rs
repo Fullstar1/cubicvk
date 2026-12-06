@@ -213,6 +213,12 @@ pub const SLAB_BOTTOM: u8 = 0b001;
 pub const SLAB_TOP: u8 = 0b010;
 pub const SLAB_VERTICAL: u8 = 0b1000;
 pub const STAIR_UPSIDE_DOWN: u8 = 0b100;
+/// A vertical slab filling the whole cell: set together with `SLAB_VERTICAL` and
+/// the facing bits. Kept apart from the material bits because a facing of 3 is
+/// exactly `SLAB_BOTTOM | SLAB_TOP` and would otherwise read as a horizontal
+/// double slab (which is how a wall panel mounted against a -X face used to
+/// appear as a full "double" block on placement).
+pub const SLAB_SOLID: u8 = 0b1_0000;
 
 /// The boxes filling one cell for `shape` + `data`. `None` in the second slot means only
 /// one box is present. A double slab is a single full box so its faces mesh like a cube.
@@ -220,8 +226,13 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
     match shape {
         BlockShape::Cube => [Some(Aabb::FULL), None],
         BlockShape::Slab => {
-            if data & (SLAB_BOTTOM | SLAB_TOP) == (SLAB_BOTTOM | SLAB_TOP) {
-                // Both halves - horizontal or vertical - make one solid block.
+            // Only horizontal doubles are recognised by the material-bit pair:
+            // a wall panel with facing 3 (0b11) is exactly that pair plus
+            // SLAB_VERTICAL and must stay a panel. Vertical doubles carry
+            // SLAB_SOLID instead.
+            let horizontal_double = data & SLAB_VERTICAL == 0
+                && data & (SLAB_BOTTOM | SLAB_TOP) == (SLAB_BOTTOM | SLAB_TOP);
+            if data & SLAB_SOLID != 0 || horizontal_double {
                 [Some(Aabb::FULL), None]
             } else if data & SLAB_VERTICAL != 0 {
                 // Wall panel: thin half of the cell, material on the side opposite the
@@ -369,8 +380,12 @@ pub fn placement_for(
             }
             // A vertical slab clicked on its open flat face takes the cell's other
             // half: two halves make one solid block, exactly like the horizontal
-            // double slab above.
-            if existing_proto.shape == BlockShape::Slab && existing_data & SLAB_VERTICAL != 0 {
+            // double slab above. The facing survives so a later break can split
+            // the double back into the panel you did not aim at.
+            if existing_proto.shape == BlockShape::Slab
+                && existing_data & SLAB_VERTICAL != 0
+                && existing_data & SLAB_SOLID == 0
+            {
                 let delta = facing_delta(existing_data & 0b11);
                 let axis = if delta.x != 0 { 0 } else { 2 };
                 let positive = if axis == 0 { delta.x > 0 } else { delta.z > 0 };
@@ -380,7 +395,10 @@ pub fn placement_for(
                     hit.normal[axis] == -1
                 };
                 if hit.normal[axis] != 0 && pointing_open {
-                    return Some((hit.block, SLAB_VERTICAL | SLAB_BOTTOM | SLAB_TOP));
+                    return Some((
+                        hit.block,
+                        SLAB_VERTICAL | SLAB_SOLID | (existing_data & 0b11),
+                    ));
                 }
             }
             // Vertical slab: clicking a vertical face of a full block mounts one flush
@@ -457,11 +475,46 @@ pub fn placement_for(
 }
 
 /// What a break leaves behind: `(id, data)` after removing the piece the hit touched.
-pub fn break_result(registry: &BlockRegistry, id: BlockId, data: u8, point: Vec3) -> (BlockId, u8) {
+/// `normal` is the hit's face normal: only a vertical double uses it to decide
+/// which half the player struck.
+pub fn break_result(
+    registry: &BlockRegistry,
+    id: BlockId,
+    data: u8,
+    point: Vec3,
+    normal: IVec3,
+) -> (BlockId, u8) {
     if id == BlockId::Air {
         return (BlockId::Air, 0);
     }
     let proto = registry.get(id);
+    if proto.shape == BlockShape::Slab && data & SLAB_VERTICAL != 0 {
+        // A solid vertical double splits into the panel you did not aim at;
+        // a lone panel breaks whole (there is no other half to keep).
+        if data & SLAB_SOLID == 0 {
+            return (BlockId::Air, 0);
+        }
+        let delta = facing_delta(data & 0b11);
+        let axis = if delta.x != 0 { 0 } else { 2 };
+        // Side faces say which half was struck directly; on the top/bottom face
+        // fall back to where along the axis the hit point lies.
+        let aimed_hi = if normal[axis] != 0 {
+            normal[axis] > 0
+        } else {
+            let local = point[axis] - point[axis].floor();
+            local >= 0.5
+        };
+        // Keep the opposite half as a panel: its material side (positive =
+        // facing 1/2 hugging the low side, negative = facing 3/0) decides the
+        // new facing.
+        let new_facing = match (axis, aimed_hi) {
+            (0, true) => 1,
+            (0, false) => 3,
+            (2, true) => 2,
+            (2, false) => 0,
+        };
+        return (BlockId::Slab, SLAB_VERTICAL | new_facing);
+    }
     if proto.shape == BlockShape::Slab && data & SLAB_VERTICAL == 0 {
         let both = data & SLAB_BOTTOM != 0 && data & SLAB_TOP != 0;
         if both {
@@ -532,6 +585,18 @@ mod tests {
         let panel_n = boxes(BlockShape::Slab, SLAB_VERTICAL);
         assert_eq!(panel_n[0].min[2], 0.5);
         assert_eq!(panel_n[0].max[2], 1.0);
+
+        // Facing -X (3) is 0b11 - the horizontal-double material bits - but with
+        // SLAB_VERTICAL set it must still read as a thin panel, not a full block
+        // (mounting against a -X face used to pop out a "double slab").
+        let panel_w = boxes(BlockShape::Slab, SLAB_VERTICAL | 3);
+        assert_eq!(panel_w.len(), 1);
+        assert_eq!(panel_w[0].min[0], 0.5);
+        assert_eq!(panel_w[0].max[0], 1.0);
+
+        // A vertical double carries SLAB_SOLID and fills the cell.
+        let vsolid = boxes(BlockShape::Slab, SLAB_VERTICAL | SLAB_SOLID | 3);
+        assert_eq!(vsolid, vec![Aabb::FULL]);
     }
 
     #[test]
@@ -699,7 +764,7 @@ mod tests {
         let placed = placement_for(&world, &through, eye, BlockId::Slab);
         let (cell, data) = placed.expect("clicking the open face fills the cell's other half");
         assert_eq!(cell, IVec3::new(0, 1, 0));
-        assert_eq!(data, SLAB_VERTICAL | SLAB_BOTTOM | SLAB_TOP);
+        assert_eq!(data, SLAB_VERTICAL | SLAB_SOLID | 1);
         // Two halves - vertical or horizontal - are one solid block.
         assert_eq!(
             shape_boxes(BlockShape::Slab, data),
@@ -810,12 +875,24 @@ mod tests {
         let registry = BlockRegistry::builtin();
         let both = SLAB_BOTTOM | SLAB_TOP;
         assert_eq!(
-            break_result(&registry, BlockId::Slab, both, Vec3::new(0.5, 1.2, 0.5)),
+            break_result(
+                &registry,
+                BlockId::Slab,
+                both,
+                Vec3::new(0.5, 1.2, 0.5),
+                IVec3::Y,
+            ),
             (BlockId::Slab, SLAB_TOP),
             "aiming low (frac < 0.5) clears the bottom half"
         );
         assert_eq!(
-            break_result(&registry, BlockId::Slab, both, Vec3::new(0.5, 1.7, 0.5)),
+            break_result(
+                &registry,
+                BlockId::Slab,
+                both,
+                Vec3::new(0.5, 1.7, 0.5),
+                IVec3::Y,
+            ),
             (BlockId::Slab, SLAB_BOTTOM),
             "aiming high clears the top half"
         );
@@ -825,17 +902,72 @@ mod tests {
                 &registry,
                 BlockId::Slab,
                 SLAB_BOTTOM,
-                Vec3::new(0.5, 1.2, 0.5)
+                Vec3::new(0.5, 1.2, 0.5),
+                IVec3::Y,
             ),
             (BlockId::Air, 0)
         );
         // Stairs and full cubes break whole.
         assert_eq!(
-            break_result(&registry, BlockId::Stairs, 3, Vec3::new(0.5, 1.7, 0.5)),
+            break_result(
+                &registry,
+                BlockId::Stairs,
+                3,
+                Vec3::new(0.5, 1.7, 0.5),
+                IVec3::Y,
+            ),
             (BlockId::Air, 0)
         );
         assert_eq!(
-            break_result(&registry, BlockId::Stone, 0, Vec3::new(0.5, 1.7, 0.5)),
+            break_result(
+                &registry,
+                BlockId::Stone,
+                0,
+                Vec3::new(0.5, 1.7, 0.5),
+                IVec3::Y,
+            ),
+            (BlockId::Air, 0)
+        );
+    }
+
+    #[test]
+    fn breaking_a_vertical_double_leaves_the_panel_you_did_not_aim_at() {
+        let registry = BlockRegistry::builtin();
+        // Solid vertical slab facing +X (material hugs x = 0).
+        let solid = SLAB_VERTICAL | SLAB_SOLID | 1;
+        // Striking the +X face destroys the high half; the low half remains as
+        // a +X-facing panel.
+        assert_eq!(
+            break_result(
+                &registry,
+                BlockId::Slab,
+                solid,
+                Vec3::new(1.0, 0.5, 0.5),
+                IVec3::X,
+            ),
+            (BlockId::Slab, SLAB_VERTICAL | 1)
+        );
+        // Striking the -X face destroys the low half; the high half remains as
+        // a -X-facing panel (facing 3).
+        assert_eq!(
+            break_result(
+                &registry,
+                BlockId::Slab,
+                solid,
+                Vec3::new(0.0, 0.5, 0.5),
+                -IVec3::X,
+            ),
+            (BlockId::Slab, SLAB_VERTICAL | 3)
+        );
+        // A lone panel breaks whole - there is no other half to keep.
+        assert_eq!(
+            break_result(
+                &registry,
+                BlockId::Slab,
+                SLAB_VERTICAL | 1,
+                Vec3::new(0.2, 0.5, 0.5),
+                IVec3::X,
+            ),
             (BlockId::Air, 0)
         );
     }

@@ -18,6 +18,32 @@ const LINE_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/line.frag
 const HUD_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hud.vert.spv"));
 const HUD_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hud.frag.spv"));
 
+/// SPIR-V for `name` (`"voxel.frag"` and friends): a `shaders/<name>.spv`
+/// file next to the game overrides the embedded build-time module, so players
+/// can compile their own GLSL (`glslangValidator -V`) and drop it in without
+/// rebuilding. Files without the SPIR-V magic are ignored with a warning.
+fn spirv_bytes(name: &str, embedded: &[u8]) -> Vec<u8> {
+    let path = std::path::Path::new("shaders").join(format!("{name}.spv"));
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let valid = bytes.len() >= 4
+                && bytes.len() % 4 == 0
+                && bytes[0..4] == [0x03, 0x02, 0x23, 0x07];
+            if valid {
+                log::info!("Using custom shader {}", path.display());
+                bytes
+            } else {
+                log::warn!(
+                    "Ignoring invalid SPIR-V {}; using the built-in module",
+                    path.display()
+                );
+                embedded.to_vec()
+            }
+        }
+        Err(_) => embedded.to_vec(),
+    }
+}
+
 /// 112-byte push constant block (<= 128-byte guaranteed Vulkan minimum).
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -25,6 +51,8 @@ pub struct VoxelPushConstants {
     pub view_proj: [[f32; 4]; 4],
     pub cam_pos_fog_start: [f32; 4],
     pub sun_dir_fog_end: [f32; 4],
+    /// x = alpha cutoff, y = shadows (sun term), z = soft shadows (ambient
+    /// occlusion); toggled live from the graphics settings.
     pub params: [f32; 4],
 }
 
@@ -51,12 +79,12 @@ impl Pipelines {
         render_pass: vk::RenderPass,
         tex_set_layout: vk::DescriptorSetLayout,
     ) -> Result<Self> {
-        let v_vert = create_shader_module(ctx, VOXEL_VERT_SPV)?;
-        let v_frag = create_shader_module(ctx, VOXEL_FRAG_SPV)?;
-        let l_vert = create_shader_module(ctx, LINE_VERT_SPV)?;
-        let l_frag = create_shader_module(ctx, LINE_FRAG_SPV)?;
-        let h_vert = create_shader_module(ctx, HUD_VERT_SPV)?;
-        let h_frag = create_shader_module(ctx, HUD_FRAG_SPV)?;
+        let v_vert = create_shader_module(ctx, &spirv_bytes("voxel.vert", VOXEL_VERT_SPV))?;
+        let v_frag = create_shader_module(ctx, &spirv_bytes("voxel.frag", VOXEL_FRAG_SPV))?;
+        let l_vert = create_shader_module(ctx, &spirv_bytes("line.vert", LINE_VERT_SPV))?;
+        let l_frag = create_shader_module(ctx, &spirv_bytes("line.frag", LINE_FRAG_SPV))?;
+        let h_vert = create_shader_module(ctx, &spirv_bytes("hud.vert", HUD_VERT_SPV))?;
+        let h_frag = create_shader_module(ctx, &spirv_bytes("hud.frag", HUD_FRAG_SPV))?;
 
         let set_layouts = [tex_set_layout];
         let v_push = [vk::PushConstantRange::default()

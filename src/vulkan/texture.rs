@@ -17,12 +17,108 @@ pub struct TextureArray {
     pub memory: vk::DeviceMemory,
     pub view: vk::ImageView,
     pub sampler: vk::Sampler,
+    /// Array layer of `ui/panel.png`, when that optional file exists.
+    pub ui_panel: Option<u32>,
+    /// Array layer of `ui/button.png`, when that optional file exists.
+    pub ui_button: Option<u32>,
+}
+
+/// Optional interface textures: `ui/panel.png` and `ui/button.png` next to the
+/// game replace the flat fills of menu panels and buttons. Any PNG size works;
+/// it is sampled as one 16x16 array layer to match the pixel-art look.
+pub struct UiTextures {
+    pub panel: Option<[u8; 1024]>,
+    pub button: Option<[u8; 1024]>,
+}
+
+impl Default for UiTextures {
+    fn default() -> Self {
+        Self {
+            panel: None,
+            button: None,
+        }
+    }
+}
+
+impl UiTextures {
+    /// Loads both files from the `ui/` directory; missing files stay `None`.
+    pub fn load() -> Self {
+        Self {
+            panel: load_ui_png("ui/panel.png"),
+            button: load_ui_png("ui/button.png"),
+        }
+    }
+
+    fn layer_count(&self) -> u32 {
+        u32::from(self.panel.is_some()) + u32::from(self.button.is_some())
+    }
+}
+
+/// Decodes a UI PNG (any size, RGB/RGBA/gray) and nearest-scales it to 16x16.
+fn load_ui_png(path: &str) -> Option<[u8; 1024]> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let width = info.width as usize;
+    let height = info.height as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut rgba: Vec<u8> = Vec::with_capacity(width * height * 4);
+    match info.color_type {
+        png::ColorType::Rgba => rgba.extend_from_slice(&buf[..width * height * 4]),
+        png::ColorType::Rgb => {
+            for pixel in buf[..width * height * 3].chunks_exact(3) {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &luma in buf[..width * height].iter() {
+                rgba.extend_from_slice(&[luma, luma, luma, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for pixel in buf[..width * height * 2].chunks_exact(2) {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+        }
+        other => {
+            log::warn!("{path}: unsupported PNG color type {other:?}");
+            return None;
+        }
+    }
+    Some(resize_nearest_16(&rgba, width as u32, height as u32))
+}
+
+/// Nearest-neighbour scale of an RGBA buffer to exactly 16x16.
+fn resize_nearest_16(rgba: &[u8], width: u32, height: u32) -> [u8; 1024] {
+    let mut out = [0u8; 1024];
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let sx = x * width / 16;
+            let sy = y * height / 16;
+            let src = ((sy * width + sx) * 4) as usize;
+            let dst = ((y * 16 + x) * 4) as usize;
+            if src + 4 <= rgba.len() {
+                out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+    }
+    out
 }
 
 impl TextureArray {
-    pub fn create_procedural(ctx: &VkContext, registry: &BlockRegistry) -> Result<Self> {
-        // Block layers first, then the procedural player skins for LAN multiplayer.
-        let layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT;
+    pub fn create_procedural(
+        ctx: &VkContext,
+        registry: &BlockRegistry,
+        ui: &UiTextures,
+    ) -> Result<Self> {
+        // Block layers first, then the procedural player skins for LAN
+        // multiplayer, then the optional interface textures.
+        let layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT + ui.layer_count();
         let max_layers = unsafe {
             ctx.instance
                 .get_physical_device_properties(ctx.physical_device)
@@ -32,7 +128,10 @@ impl TextureArray {
         if layers > max_layers {
             bail!("{layers} block texture layers requested, GPU supports {max_layers}");
         }
-        let pixels = generate_pixels(registry);
+        let pixels = generate_pixels(registry, ui);
+        let base = registry.texture_layer_count() + PLAYER_LAYER_COUNT;
+        let ui_panel = ui.panel.map(|_| base);
+        let ui_button = ui.button.map(|_| base + u32::from(ui.panel.is_some()));
         let staging = GpuBuffer::new(
             ctx,
             pixels.len() as vk::DeviceSize,
@@ -165,6 +264,8 @@ impl TextureArray {
             memory,
             view,
             sampler,
+            ui_panel,
+            ui_button,
         })
     }
 
@@ -197,8 +298,8 @@ fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, r: f32, g: f32, b: f32, a: f3
     buf[i + 3] = a.clamp(0.0, 255.0) as u8;
 }
 
-fn generate_pixels(registry: &BlockRegistry) -> Vec<u8> {
-    let total_layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT;
+fn generate_pixels(registry: &BlockRegistry, ui: &UiTextures) -> Vec<u8> {
+    let total_layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT + ui.layer_count();
     let mut buf = vec![0u8; (TEX_SIZE * TEX_SIZE * total_layers * 4) as usize];
 
     // Layer 2: Dirt
@@ -511,6 +612,17 @@ fn generate_pixels(registry: &BlockRegistry) -> Vec<u8> {
 
     paint_skin_layers(&mut buf, registry.texture_layer_count());
 
+    // Optional interface textures: panel first, then button.
+    let base = registry.texture_layer_count() + PLAYER_LAYER_COUNT;
+    if let Some(px) = &ui.panel {
+        let at = base as usize * 1024;
+        buf[at..at + 1024].copy_from_slice(px);
+    }
+    if let Some(px) = &ui.button {
+        let at = (base + u32::from(ui.panel.is_some())) as usize * 1024;
+        buf[at..at + 1024].copy_from_slice(px);
+    }
+
     buf
 }
 
@@ -572,7 +684,7 @@ mod tests {
     #[test]
     fn texture_size_matches_registry_layers() {
         let registry = BlockRegistry::builtin();
-        let pixels = generate_pixels(&registry);
+        let pixels = generate_pixels(&registry, &UiTextures::default());
         assert_eq!(
             pixels.len(),
             (16 * 16 * (BUILTIN_TEX_LAYER_COUNT + PLAYER_LAYER_COUNT) * 4) as usize
@@ -584,7 +696,7 @@ mod tests {
     fn included_mod_gets_real_texture_layers_and_connected_glass_variants() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("mods");
         let registry = BlockRegistry::load_from_dir(&root).unwrap();
-        let pixels = generate_pixels(&registry);
+        let pixels = generate_pixels(&registry, &UiTextures::default());
         assert_eq!(
             pixels.len(),
             (16 * 16 * (registry.texture_layer_count() + PLAYER_LAYER_COUNT) * 4) as usize

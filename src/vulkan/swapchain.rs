@@ -70,6 +70,7 @@ impl SwapchainBundle {
         height: u32,
         render_pass: vk::RenderPass,
         formats: &SurfaceFormats,
+        vsync: bool,
     ) -> Result<Self> {
         let caps = unsafe {
             ctx.surface_loader
@@ -94,8 +95,14 @@ impl SwapchainBundle {
             ));
         }
 
-        // MAILBOX = low-latency vsync without tearing; FIFO is always available.
-        let present_mode = if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+        // V-Sync on: FIFO (true vertical sync, always available). Off:
+        // IMMEDIATE when the driver offers it (tearing, lowest latency), then
+        // MAILBOX, then FIFO as the last resort.
+        let present_mode = if vsync {
+            vk::PresentModeKHR::FIFO
+        } else if present_modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+            vk::PresentModeKHR::IMMEDIATE
+        } else if present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
             vk::PresentModeKHR::MAILBOX
         } else {
             vk::PresentModeKHR::FIFO

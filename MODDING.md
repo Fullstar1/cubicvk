@@ -156,11 +156,44 @@ is `"cube"`. Slabs and stairs behave like the built-ins: you place them by
 clicking a face, a bottom slab stacks into a double slab when you click its
 top, a vertical slab fills the rest of its cell when you click its open face
 (both halves together are one solid block), stairs can be flipped upside down
-against a ceiling, and breaking removes only the half you aimed at. The
-per-block `data` byte that records which half and which way the block faces is
-chosen by the engine at placement time — mods
-do not set it, and there is no `shape`-independent `oriented` key yet (that
-stays engine-side for logs). `connect_group` still requires a cube shape.
+against a ceiling, and breaking removes only the half you aimed at — a
+horizontal double splits top/bottom by aim height, and a vertical double
+splits back into the wall panel you did not aim at. The per-block `data` byte
+that records which half and which way the block faces is chosen by the engine
+at placement time — mods do not set it (the engine keeps a separate bit so a
+`-X`-facing wall panel is never mistaken for a horizontal double), and there is
+no `shape`-independent `oriented` key yet (that stays engine-side for logs).
+`connect_group` still requires a cube shape.
+
+## Custom shaders
+
+The six GLSL modules in `shaders/` are compiled to SPIR-V at build time, but
+the game loads them from disk first when present: drop a compiled module at
+`shaders/<name>.spv` next to the executable (`glslangValidator -V voxel.frag`
+or `glslc -o shaders/voxel.frag.spv shaders/voxel.frag`) and it replaces the
+embedded one on the next launch. Valid files carry the SPIR-V magic; anything
+else is ignored with a warning and the built-in module stays. The voxel
+fragment shader's push-constant `params` carries `x` = alpha cutoff,
+`y` = shadows (the directional sun term) and `z` = soft shadows (ambient
+occlusion) — keep that layout if you rewrite it, or the toggles and glass
+alpha-test break.
+
+## Interface textures
+
+Two optional PNGs skin the menus: `ui/panel.png` behind modal panels and
+`ui/button.png` behind buttons, both next to the executable. Any size is
+accepted and nearest-sampled down to the game's 16x16 pixel-art layer; the
+state colour tints the button skin so hover and accent still read. Missing
+files keep the flat fills, so the game runs unchanged without them.
+
+## Settings and world files
+
+`settings.cfg` (key=value, written next to the executable) stores the graphics
+choices: `render_distance` (2-64 chunks), `shadows` and `soft_shadows`,
+`max_fps` (30-240), `vsync` and `ui_scale` (2.0-4.0). The host's SAVE WORLD
+button writes every chunk — loaded plus stashed edits — to `world.dat`
+(versioned binary, magic `CVKW`), and LOAD WORLD swaps the world for that file
+and re-syncs connected clients. Both files are plain game data, not mod API.
 
 ## Architecture and Future Mod APIs
 

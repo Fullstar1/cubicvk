@@ -27,6 +27,8 @@ pub struct ClientEvents {
     pub reset: Option<bool>,
     /// The transport is dead; the game should return to the menu.
     pub disconnected: bool,
+    /// The host left the game: kick out to the main menu.
+    pub host_left: bool,
     /// Chunks the local world modified this tick (needs remesh/upload).
     pub dirty_chunks: Vec<IVec3>,
 }
@@ -143,6 +145,7 @@ impl LanClient {
                         dirty_chunks.push(coord);
                     }
                     Message::SyncDone => synced = true,
+                    Message::HostLeft => bail!("host left during the handshake"),
                     Message::Reject { reason } => bail!("host rejected us: {reason}"),
                     // Broadcasts the host may interleave around the handshake: a
                     // 60 Hz snapshot or an edit racing Welcome would otherwise abort
@@ -239,6 +242,7 @@ impl LanClient {
             left: Vec::new(),
             reset: None,
             disconnected: false,
+            host_left: false,
             dirty_chunks: Vec::new(),
         };
         std::mem::swap(&mut events.dirty_chunks, &mut self.dirty_chunks);
@@ -357,6 +361,7 @@ impl LanClient {
                 events.reset = Some(showcase);
             }
             Message::SyncDone => self.synced = true,
+            Message::HostLeft => events.host_left = true,
             Message::Reject { reason } => bail!("host rejected us: {reason}"),
             // Client-directed messages a host has no business sending back to us as
             // unsolicited commands; ignore rather than disconnect.
@@ -401,6 +406,7 @@ mod tests {
                     yaw: 0.0,
                     pitch: 0.0,
                     flags: 0,
+                    held: 0,
                 }],
             };
             let welcome = Message::Welcome {
@@ -430,6 +436,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             flags: 0,
+            held: 0,
         };
         let events = client.tick(&mut world, &local);
         assert!(!events.disconnected);

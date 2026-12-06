@@ -4,3 +4,10 @@
 .DS_Store
 .vscode/
 .idea/
+# Runtime files written next to the game (settings, world saves, optional
+# interface skins and hand-compiled shader overrides).
+settings.cfg
+world.dat
+*.dat.tmp
+/ui/
+shaders/*.spv

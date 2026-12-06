@@ -145,6 +145,10 @@ impl LanSession {
 
     /// Stop the listen server and drop every peer.
     pub fn stop_host(&mut self) {
+        if let LanState::Hosting { host, .. } = &mut self.state {
+            // Kick every client out of the world before the sockets drop.
+            host.announce_host_left();
+        }
         self.state = LanState::None;
         self.status = String::new();
     }
@@ -303,8 +307,8 @@ impl LanSession {
         host.tick(world)
     }
 
-    /// Refresh the host's own pose each tick.
-    pub fn set_host_pose(&mut self, pos: Vec3, yaw: f32, pitch: f32, moving: bool) {
+    /// Refresh the host's own pose each tick. `held` is the block id in hand.
+    pub fn set_host_pose(&mut self, pos: Vec3, yaw: f32, pitch: f32, moving: bool, held: u16) {
         if let LanState::Hosting { host, .. } = &mut self.state {
             let flags = if moving { protocol::FLAG_MOVING } else { 0 };
             host.set_host_state(protocol::PlayerInfo {
@@ -313,7 +317,15 @@ impl LanSession {
                 yaw,
                 pitch,
                 flags,
+                held,
             });
+        }
+    }
+
+    /// Re-send the whole world to every player (used after a host file load).
+    pub fn resync_world(&mut self, world: &CubicWorld) {
+        if let LanState::Hosting { host, .. } = &mut self.state {
+            host.resync_world(world);
         }
     }
 
@@ -513,6 +525,7 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
             flags: 0,
+            held: 0,
         };
 
         session.request_edit(&mut world, IVec3::new(1, 2, 3), BlockId(7), 0);
