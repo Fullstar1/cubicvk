@@ -225,16 +225,12 @@ pub fn build_hand_mesh(
             } else {
                 5.0
             };
-            // Full cubes keep the old single-layer look (the top layer everywhere);
-            // shape blocks pick the layer that matches each face.
-            let layer = if shape == BlockShape::Cube {
-                layers[0]
-            } else {
-                match face.normal[1] {
-                    1 => layers[0],
-                    -1 => layers[1],
-                    _ => layers[2],
-                }
+            // Every face samples the layer that matches its direction: grass gets
+            // dirt underneath, logs get end grain on the caps and bark on the sides.
+            let layer = match face.normal[1] {
+                1 => layers[0],
+                -1 => layers[1],
+                _ => layers[2],
             };
             for index in [0, 1, 2, 0, 2, 3] {
                 let corner = face.corners[index];
@@ -379,6 +375,36 @@ mod tests {
         for vertex in &mesh {
             let layer = vertex.layer as u32;
             assert!((skin.face..skin.leg + 1).contains(&layer));
+        }
+    }
+
+    #[test]
+    fn hand_mesh_samples_the_layer_that_matches_each_face() {
+        // Grass: top green, dirt underneath, grass-side around the middle.
+        let layers = [0, 2, 1];
+        let mut mesh = Vec::new();
+        build_hand_mesh(
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, -1.0),
+            layers,
+            BlockShape::Cube,
+            0,
+            &mut mesh,
+        );
+        // FACES order: +Y, -Y, +X, -X, +Z, -Z — six vertices per face.
+        assert_eq!(mesh.len(), 6 * 6);
+        for (face_index, face) in FACES.iter().enumerate() {
+            let want = match face.normal[1] {
+                1 => layers[0],
+                -1 => layers[1],
+                _ => layers[2],
+            };
+            for vertex in &mesh[face_index * 6..face_index * 6 + 6] {
+                assert_eq!(
+                    vertex.layer as u32, want,
+                    "face {face_index} must sample its own layer"
+                );
+            }
         }
     }
 
