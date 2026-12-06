@@ -170,7 +170,7 @@ jobs:
           path: ${{ matrix.archive }}
           retention-days: 30
 
-  # 3. Automatic GitHub Release when pushing a version tag (e.g. v0.1.0)
+  # 3. Automatic GitHub Release when pushing a version tag (e.g. v0.16)
   release:
     name: Publish GitHub Release
     needs: build
