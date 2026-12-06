@@ -10,10 +10,11 @@ overlay (`F2`) says it outright: restart to reload.
 ## Try the Included Mod
 
 The release archive includes `mods/copperworks/`. It adds **Copper Bricks** and
-**Smoked Glass**. The built-in hotbar now holds twelve blocks — the original
-nine plus Slab, Stairs and Door. Scroll past them to page 2: Slab, Stairs and
-Door take the first three slots there and copperworks the next two, so press
-`4` or `5` on that page to select Copper Bricks or Smoked Glass. Smoked Glass connects to other
+**Smoked Glass**. The built-in hotbar now holds thirteen blocks — the original
+nine plus Slab, Vertical Slab, Stairs and Door. Scroll past them to page 2:
+Vertical Slab, Stairs and Door take the first three slots there and copperworks
+the next two, so press `4` or `5` on that page to select Copper Bricks or
+Smoked Glass. Smoked Glass connects to other
 Smoked Glass but not to ordinary glass. Press `F2` to see loaded mods with their
 versions and block counts. Moving `copperworks/` outside `mods/` disables it on
 the next launch.
@@ -151,21 +152,24 @@ with byte-identical mod folders.
 
 ## Shapes
 
-A mod block may declare `"shape": "slab"`, `"shape": "stairs"` or
-`"shape": "door"`; the default is `"cube"`. Slabs and stairs behave like the
-built-ins: you place them by
-clicking a face, a bottom slab stacks into a double slab when you click its
-top, a vertical slab fills the rest of its cell when you click its open face
-(both halves together are one solid block), stairs can be flipped upside down
-against a ceiling. The per-block `data` byte
-that records which half and which way the block faces is chosen by the engine
-at placement time — mods do not set it (the engine keeps a separate bit so a
-`-X`-facing wall panel is never mistaken for a horizontal double), and there is
-no `shape`-independent `oriented` key yet (that stays engine-side for logs).
-`connect_group` still requires a cube shape. Breaking removes only the half
-you aimed at: a horizontal double takes the top or bottom half from the face
-you hit (side faces use the entry height), while a vertical double breaks
-whole and never leaves a leftover panel behind.
+A mod block may declare `"shape": "slab"`, `"shape": "vertical_slab"`,
+`"shape": "stairs"` or `"shape": "door"`; the default is `"cube"`. Slabs and
+stairs behave like the built-ins: you place them by clicking a face, a bottom
+slab stacks into a double slab when you click its top, and stairs can be
+flipped upside down against a ceiling. Plain slabs only ever lie flat (floor
+or ceiling); standing panels are the separate `vertical_slab` item — mounted
+flush against a wall you click, or standing on a floor/ceiling with its flat
+face turned toward you — and clicking the open face of a lone panel completes
+the solid double (both halves together are one solid block). The per-block
+`data` byte that records which half and which way the block faces is chosen by
+the engine at placement time — mods do not set it (the engine keeps a separate
+bit so a `-X`-facing wall panel is never mistaken for a horizontal double), and
+there is no `shape`-independent `oriented` key yet (that stays engine-side for
+logs). `connect_group` still requires a cube shape. Breaking removes only the
+half you aimed at: a horizontal double takes the top or bottom half from the
+face you hit (side faces use the entry height), while vertical panels — the
+dedicated shape or a legacy data-flagged cell — break whole and never leave a
+leftover panel behind.
 
 A door is a 3/16-thick leaf that lives on the edge of its cell, Minecraft
 style: the low two bits of `data` hold the facing (0-3, picked by the engine
@@ -194,11 +198,13 @@ or `glslc -o shaders/voxel.frag.spv shaders/voxel.frag`) and it replaces the
 embedded one on the next launch. Valid files carry the SPIR-V magic; anything
 else is ignored with a warning and the built-in module stays. The voxel
 fragment shader's push-constant `params` carries `x` = alpha cutoff,
-`y` = shadows (the directional sun term), `z` = soft shadows (the baked
-per-vertex light: room darkening and cast sun shadows ride in the `ao`
-attribute) and `w` = the texture layer of the sky sun billboard (drawn
-fullbright and fog-free) — keep that layout if you rewrite it, or the
-toggles, glass alpha-test and sun break.
+`y` = the directional sun term (zero at the "off" shadow stop), `z` = the
+shadow-quality stop (0 off / 1 simple / 2 soft — the baked per-vertex light
+already carries the room darkening, contact AO and cast shadows in the `ao`
+attribute; "soft" bakes a five-ray sun cone for penumbra edges) and `w` = the
+texture layer of the sky sun billboard (drawn fullbright and fog-free) — keep
+that layout if you rewrite it, or the quality stops, glass alpha-test and sun
+break.
 
 ## Interface textures
 
@@ -211,8 +217,11 @@ files keep the flat fills, so the game runs unchanged without them.
 ## Settings and world files
 
 `settings.cfg` (key=value, written next to the executable) stores the graphics
-choices: `render_distance` (2-64 chunks), `shadows` and `soft_shadows`,
-`max_fps` (30-240), `vsync` and `ui_scale` (2.0-4.0). One unified SETTINGS
+choices: `render_distance` (2-64 chunks), `shadow_quality` (0 = none,
+1 = simple, 2 = soft — the old `shadows`/`soft_shadows` toggles from earlier
+files map onto these stops automatically), `max_fps` (30-240), `vsync` and
+`ui_scale` (2.0-4.0). Over the main-menu panorama the streaming radius and
+fog clamp to 8 chunks no matter what the slider says. One unified SETTINGS
 menu (pause menu, main menu or `F1`) stacks those graphics rows over the
 controls reference — the separate CONTROLS button is gone. Sliders snap to
 their divisions (one tick per chunk, five FPS per tick, one whole UI-scale

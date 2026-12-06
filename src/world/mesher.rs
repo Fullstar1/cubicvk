@@ -91,7 +91,9 @@ pub(crate) const FACES: [FaceDef; 6] = [
     },
 ];
 
-const AO_CURVE: [f32; 4] = [0.46, 0.67, 0.84, 1.0];
+// Contact shading stays readable: seams between blocks darken by at most ~40%
+// instead of the old 54%, which read as an unnaturally black line.
+const AO_CURVE: [f32; 4] = [0.62, 0.78, 0.90, 1.0];
 
 /// Direction of the sun (unit length): baked into every vertex as a shadow
 /// test toward this vector, and drawn as the sky billboard's anchor. The
@@ -99,9 +101,11 @@ const AO_CURVE: [f32; 4] = [0.46, 0.67, 0.84, 1.0];
 pub const SUN_DIR: Vec3 = Vec3::new(0.56, 0.72, 0.41);
 
 /// Baked face light in `[0, 1]` for the air cell in front of a face: how open
-/// the cell is to the sky in six directions (rooms away from any opening go
-/// dark) multiplied by whether the sun reaches it (real cast shadows).
-fn baked_light<F>(registry: &BlockRegistry, sample: &F, sun: Vec3, cell: IVec3) -> f32
+/// the cell is to the sky in six directions (a sealed room goes properly dark)
+/// multiplied by whether the sun reaches it (real cast shadows). `quality`
+/// picks the shadow stop: 0 keeps the sun fully open, 1 uses the single hard
+/// ray, 2 averages a small cone for a soft penumbra.
+fn baked_light<F>(registry: &BlockRegistry, sample: &F, sun: Vec3, quality: u8, cell: IVec3) -> f32
 where
     F: Fn(IVec3) -> BlockId,
 {
@@ -125,22 +129,56 @@ where
         }
     }
     let open = clearance as f32 / OPEN_STEPS as f32;
-    let mut point = cell.as_vec3() + Vec3::splat(0.5);
-    let mut sunlit = true;
-    for _ in 0..SUN_STEPS {
-        point += sun;
-        let q = IVec3::new(
-            point.x.floor() as i32,
-            point.y.floor() as i32,
-            point.z.floor() as i32,
-        );
-        if registry.is_opaque(sample(q)) {
-            sunlit = false;
-            break;
-        }
+    // A sealed cell keeps only a faint floor so caves read as dark, not as a
+    // black void on unlit faces.
+    let ambient = 0.06 + 0.94 * open.powf(1.3);
+    if quality == 0 {
+        return ambient.clamp(0.0, 1.0);
     }
-    let ambient = 0.22 + 0.78 * open.powf(1.3);
-    (ambient * if sunlit { 1.0 } else { 0.35 }).clamp(0.0, 1.0)
+    let start = cell.as_vec3() + Vec3::splat(0.5);
+    let reaches = |dir: Vec3| -> bool {
+        let mut point = start;
+        for _ in 0..SUN_STEPS {
+            point += dir;
+            let q = IVec3::new(
+                point.x.floor() as i32,
+                point.y.floor() as i32,
+                point.z.floor() as i32,
+            );
+            if registry.is_opaque(sample(q)) {
+                return false;
+            }
+        }
+        true
+    };
+    let sun_factor = if quality == 1 {
+        if reaches(sun) {
+            1.0
+        } else {
+            0.35
+        }
+    } else {
+        // Soft: sample a small cone around the sun so the shadow edge
+        // graduates across vertices instead of flipping whole faces.
+        let guide = if sun.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let perp1 = guide.cross(sun).normalize();
+        let perp2 = sun.cross(perp1).normalize();
+        const SPREAD: f32 = 0.12;
+        let mut lit = 0;
+        for offset in [
+            Vec3::ZERO,
+            (perp1 + perp2) * SPREAD,
+            (perp1 - perp2) * SPREAD,
+            (perp2 - perp1) * SPREAD,
+            -(perp1 + perp2) * SPREAD,
+        ] {
+            if reaches((sun + offset).normalize()) {
+                lit += 1;
+            }
+        }
+        0.35 + 0.65 * lit as f32 / 5.0
+    };
+    (ambient * sun_factor).clamp(0.0, 1.0)
 }
 
 /// Memoised [`baked_light`] keyed by the sampled air cell (six faces of one
@@ -150,6 +188,7 @@ fn cached_light<F>(
     cache: &mut HashMap<IVec3, f32>,
     sample: &F,
     sun: Vec3,
+    quality: u8,
     cell: IVec3,
 ) -> f32
 where
@@ -158,7 +197,7 @@ where
     if let Some(&known) = cache.get(&cell) {
         return known;
     }
-    let light = baked_light(registry, sample, sun, cell);
+    let light = baked_light(registry, sample, sun, quality, cell);
     cache.insert(cell, light);
     light
 }
@@ -273,6 +312,7 @@ where
 pub fn mesh_cubic_chunk<F, O>(
     registry: &BlockRegistry,
     chunk: &CubicChunk,
+    shadow_quality: u8,
     sample_world: F,
     neighbor_opaque: O,
 ) -> ChunkMeshData
@@ -362,6 +402,7 @@ where
                         &sample_world,
                         &mut light_cache,
                         sun,
+                        shadow_quality,
                         verts,
                         indices,
                     );
@@ -416,7 +457,14 @@ where
                     let light = if is_emissive {
                         1.0
                     } else {
-                        cached_light(registry, &mut light_cache, &sample_world, sun, air_cell)
+                        cached_light(
+                            registry,
+                            &mut light_cache,
+                            &sample_world,
+                            sun,
+                            shadow_quality,
+                            air_cell,
+                        )
                     };
 
                     for c in 0..4 {
@@ -556,6 +604,7 @@ fn emit_partial_cell<F, O, S>(
     sample_world: &S,
     light_cache: &mut HashMap<IVec3, f32>,
     sun: Vec3,
+    shadow_quality: u8,
     verts: &mut Vec<VoxelVertex>,
     indices: &mut Vec<u32>,
 ) where
@@ -605,7 +654,14 @@ fn emit_partial_cell<F, O, S>(
             let light = if prototype.emissive {
                 1.0
             } else {
-                cached_light(registry, light_cache, sample_world, sun, air_cell)
+                cached_light(
+                    registry,
+                    light_cache,
+                    sample_world,
+                    sun,
+                    shadow_quality,
+                    air_cell,
+                )
             };
             for c in 0..4 {
                 let corner = face.corners[c];
@@ -682,7 +738,7 @@ mod tests {
         let sun = SUN_DIR.normalize();
 
         let open = |_p: IVec3| BlockId::Air;
-        let sky = baked_light(&registry, &open, sun, IVec3::ZERO);
+        let sky = baked_light(&registry, &open, sun, 2, IVec3::ZERO);
         assert!(sky > 0.9, "open sky stays bright: {sky}");
 
         // Sealed on all six sides at step one: a room far from any opening.
@@ -693,7 +749,7 @@ mod tests {
                 BlockId::Stone
             }
         };
-        let room = baked_light(&registry, &sealed, sun, IVec3::ZERO);
+        let room = baked_light(&registry, &sealed, sun, 2, IVec3::ZERO);
         assert!(room < 0.1, "a sealed cell goes dark: {room}");
 
         // Glass is transparent for both the openness and the sun test.
@@ -704,7 +760,7 @@ mod tests {
                 BlockId::Glass
             }
         };
-        let window = baked_light(&registry, &glazed, sun, IVec3::ZERO);
+        let window = baked_light(&registry, &glazed, sun, 2, IVec3::ZERO);
         assert!(window > 0.8, "glass does not block the light: {window}");
 
         // A roof one cell up shadows the ground without closing the sides.
@@ -715,8 +771,18 @@ mod tests {
                 BlockId::Air
             }
         };
-        let shade = baked_light(&registry, &roofed, sun, IVec3::ZERO);
+        let shade = baked_light(&registry, &roofed, sun, 2, IVec3::ZERO);
         assert!(shade < sky * 0.6, "the roof casts a shadow: {shade}");
+
+        // Quality 0 keeps the sun fully open: the sealed room keeps only the
+        // faint ambient floor, no cast shadow multiplies it further.
+        let unlit = baked_light(&registry, &sealed, sun, 0, IVec3::ZERO);
+        assert!(
+            (unlit - 0.06).abs() < 0.01,
+            "no-shadow stop keeps the sealed floor: {unlit}"
+        );
+        let open0 = baked_light(&registry, &open, sun, 0, IVec3::ZERO);
+        assert!((open0 - 1.0).abs() < 0.01, "open sky at stop 0: {open0}");
     }
 
     #[test]
@@ -752,11 +818,12 @@ mod tests {
     fn sky_and_sealed_stone_chunks_produce_zero_triangles() {
         let registry = BlockRegistry::builtin();
         let sky = CubicChunk::new_flat(IVec3::new(0, 2, 0));
-        let sky_mesh = mesh_cubic_chunk(&registry, &sky, |p| flat_terrain_block(p.y), |_| false);
+        let sky_mesh = mesh_cubic_chunk(&registry, &sky, 2, |p| flat_terrain_block(p.y), |_| false);
         assert!(sky_mesh.is_empty());
 
         let deep = CubicChunk::new_flat(IVec3::new(0, -3, 0));
-        let deep_mesh = mesh_cubic_chunk(&registry, &deep, |p| flat_terrain_block(p.y), |_| true);
+        let deep_mesh =
+            mesh_cubic_chunk(&registry, &deep, 2, |p| flat_terrain_block(p.y), |_| true);
         assert!(deep_mesh.is_empty());
     }
 
@@ -766,7 +833,7 @@ mod tests {
         let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
         chunk.set(8, 7, 8, BlockId::Glass, 0, &registry);
         chunk.set(8, 8, 8, BlockId::Glass, 0, &registry);
-        let mesh = mesh_cubic_chunk(&registry, &chunk, |_| BlockId::Air, |_| false);
+        let mesh = mesh_cubic_chunk(&registry, &chunk, 2, |_| BlockId::Air, |_| false);
 
         // 2 panes x 4 sides + top + bottom = 10 quads; the shared glass face is culled.
         assert_eq!(mesh.trans_indices.len(), 10 * 6);
@@ -797,7 +864,7 @@ mod tests {
             crate::world::shape::SLAB_BOTTOM,
             &registry,
         );
-        let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
+        let mesh = mesh_cubic_chunk(&registry, &chunk, 2, |p| flat_terrain_block(p.y), |_| false);
         assert!(!mesh.opaque_vertices.is_empty(), "the slab must mesh");
         assert!(
             mesh.opaque_vertices.iter().all(|v| v.ao == 1.0),
@@ -826,7 +893,7 @@ mod tests {
             crate::world::shape::SLAB_TOP,
             &registry,
         );
-        let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
+        let mesh = mesh_cubic_chunk(&registry, &chunk, 2, |p| flat_terrain_block(p.y), |_| false);
         let ground_top: Vec<_> = mesh
             .opaque_vertices
             .iter()
@@ -847,6 +914,7 @@ mod tests {
         let mesh = mesh_cubic_chunk(
             &registry,
             &surface,
+            2,
             |p| flat_terrain_block(p.y),
             |c| c.y < 0,
         );

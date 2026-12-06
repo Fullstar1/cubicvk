@@ -4,7 +4,7 @@
 
 use glam::{IVec3, Vec3};
 
-use crate::prototype::{BlockRegistry, BlockShape};
+use crate::prototype::{BlockPrototype, BlockRegistry, BlockShape};
 use crate::world::block::BlockId;
 use crate::world::raycast::RaycastHit;
 use crate::world::CubicWorld;
@@ -204,10 +204,18 @@ pub fn outline_edges(boxes: impl IntoIterator<Item = Aabb>) -> Vec<([f32; 3], [f
 pub fn representative_data(shape: BlockShape) -> u8 {
     match shape {
         BlockShape::Slab => SLAB_BOTTOM,
+        BlockShape::VerticalSlab => SLAB_VERTICAL,
         BlockShape::Stairs => 0,
         BlockShape::Cube => 0,
         BlockShape::Door => 0,
     }
+}
+
+/// Does this stored cell hold a vertical panel? Legacy saves carry them as
+/// `Slab` + `SLAB_VERTICAL`; new placements use the dedicated shape.
+fn is_vertical_slab(proto: &BlockPrototype, data: u8) -> bool {
+    proto.shape == BlockShape::VerticalSlab
+        || (proto.shape == BlockShape::Slab && data & SLAB_VERTICAL != 0)
 }
 
 pub const SLAB_BOTTOM: u8 = 0b001;
@@ -234,6 +242,21 @@ pub const DOOR_NEAR: u8 = 0b1_0000;
 pub const DOOR_UPPER: u8 = 0b10_0000;
 /// Leaf thickness, Minecraft's 3/16 of a cell.
 const DOOR_THICKNESS: f32 = 0.1875;
+
+/// Boxes of a lone vertical panel: a thin half of the cell with the material
+/// on the side opposite the facing, so the flat face points out along the
+/// facing bits (facing = the hit normal it was placed against).
+fn vertical_panel_boxes(data: u8) -> [Option<Aabb>; 2] {
+    let delta = facing_delta(data & 0b11);
+    let axis = if delta.x != 0 { 0 } else { 2 };
+    let positive = if axis == 0 { delta.x > 0 } else { delta.z > 0 };
+    let (lo, hi) = if positive { (0.0, 0.5) } else { (0.5, 1.0) };
+    let mut min = [0.0, 0.0, 0.0];
+    let mut max = [1.0, 1.0, 1.0];
+    min[axis] = lo;
+    max[axis] = hi;
+    [Some(Aabb::new(min, max)), None]
+}
 
 /// The boxes filling one cell for `shape` + `data`. `None` in the second slot means only
 /// one box is present. A double slab is a single full box so its faces mesh like a cube.
@@ -300,18 +323,7 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
             if data & SLAB_SOLID != 0 || horizontal_double {
                 [Some(Aabb::FULL), None]
             } else if data & SLAB_VERTICAL != 0 {
-                // Wall panel: thin half of the cell, material on the side opposite the
-                // facing so the flat face points out (facing = the hit normal it was
-                // placed against).
-                let delta = facing_delta(data & 0b11);
-                let axis = if delta.x != 0 { 0 } else { 2 };
-                let positive = if axis == 0 { delta.x > 0 } else { delta.z > 0 };
-                let (lo, hi) = if positive { (0.0, 0.5) } else { (0.5, 1.0) };
-                let mut min = [0.0, 0.0, 0.0];
-                let mut max = [1.0, 1.0, 1.0];
-                min[axis] = lo;
-                max[axis] = hi;
-                [Some(Aabb::new(min, max)), None]
+                vertical_panel_boxes(data)
             } else {
                 let bottom = data & SLAB_BOTTOM != 0;
                 let top = data & SLAB_TOP != 0;
@@ -321,6 +333,15 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
                     // An empty slab cell behaves like a full cube for safety.
                     _ => [Some(Aabb::FULL), None],
                 }
+            }
+        }
+        BlockShape::VerticalSlab => {
+            // The dedicated vertical-slab item: same geometry as a legacy
+            // `Slab` + `SLAB_VERTICAL` cell, keyed by shape instead of data.
+            if data & SLAB_SOLID != 0 {
+                [Some(Aabb::FULL), None]
+            } else {
+                vertical_panel_boxes(data)
             }
         }
         BlockShape::Stairs => {
@@ -443,14 +464,23 @@ pub fn placement_for(
                     return Some((hit.block, existing_data | SLAB_BOTTOM));
                 }
             }
-            // A vertical slab clicked on its open flat face takes the cell's other
-            // half: two halves make one solid block, exactly like the horizontal
-            // double slab above. The facing survives so a later break can split
-            // the double back into the panel you did not aim at.
-            if existing_proto.shape == BlockShape::Slab
-                && existing_data & SLAB_VERTICAL != 0
-                && existing_data & SLAB_SOLID == 0
-            {
+            // Plain slabs only ever lie flat: on the floor, hanging from the
+            // ceiling, or (for a side face) in the cell beyond it. The old
+            // context-sensitive wall mount moved to the VerticalSlab item.
+            let target = hit.block + hit.normal;
+            let data = if hit.normal == -IVec3::Y {
+                SLAB_TOP // hanging from the ceiling above
+            } else {
+                SLAB_BOTTOM // resting on the block below
+            };
+            Some((target, data))
+        }
+        BlockShape::VerticalSlab => {
+            // Clicking the open flat face of an existing lone panel takes the
+            // cell's other half: two halves make one solid block. The facing
+            // survives so a later break can split the double back into the
+            // panel you did not aim at.
+            if is_vertical_slab(existing_proto, existing_data) && existing_data & SLAB_SOLID == 0 {
                 let delta = facing_delta(existing_data & 0b11);
                 let axis = if delta.x != 0 { 0 } else { 2 };
                 let positive = if axis == 0 { delta.x > 0 } else { delta.z > 0 };
@@ -466,21 +496,23 @@ pub fn placement_for(
                     ));
                 }
             }
-            // Vertical slab: clicking a vertical face of a full block mounts one flush
-            // against that wall, its flat face pointing out along the hit normal.
-            if hit.normal.y == 0
-                && !(existing_proto.shape == BlockShape::Slab && existing_data & SLAB_VERTICAL == 0)
-            {
+            // Clicking a vertical face of a full block mounts one flush against
+            // that wall, its flat face pointing out along the hit normal.
+            if hit.normal.y == 0 {
                 let facing = facing_from_dir(hit.normal.as_vec3());
                 Some((hit.block + hit.normal, SLAB_VERTICAL | facing))
             } else {
-                let target = hit.block + hit.normal;
-                let data = if hit.normal == -IVec3::Y {
-                    SLAB_TOP // hanging from the ceiling above
+                // Floor or ceiling: stand the panel up with its flat face
+                // turned toward the player.
+                let to_player = player_pos + Vec3::new(0.5, 0.0, 0.5)
+                    - (hit.block.as_vec3() + Vec3::splat(0.5));
+                let flat = Vec3::new(to_player.x, 0.0, to_player.z);
+                let facing = if flat.length_squared() < 1e-6 {
+                    0
                 } else {
-                    SLAB_BOTTOM // resting on the block below
+                    facing_from_dir(flat)
                 };
-                Some((target, data))
+                Some((hit.block + hit.normal, SLAB_VERTICAL | facing))
             }
         }
         BlockShape::Stairs => {
@@ -607,9 +639,12 @@ pub fn break_result(
         return (BlockId::Air, 0);
     }
     let proto = registry.get(id);
-    if proto.shape == BlockShape::Slab && data & SLAB_VERTICAL != 0 {
-        // Vertical slabs (lone panel or solid double) break whole: no magic
-        // leftover panel ever stays behind in the cell (0.15.2 checklist).
+    if proto.shape == BlockShape::VerticalSlab
+        || (proto.shape == BlockShape::Slab && data & SLAB_VERTICAL != 0)
+    {
+        // Vertical slabs (lone panel or solid double, current shape or the
+        // legacy data flag) break whole: no magic leftover panel ever stays
+        // behind in the cell (0.15.2 checklist).
         return (BlockId::Air, 0);
     }
     if proto.shape == BlockShape::Slab && data & SLAB_VERTICAL == 0 {
@@ -706,6 +741,16 @@ mod tests {
 
         // A vertical double carries SLAB_SOLID and fills the cell.
         let vsolid = boxes(BlockShape::Slab, SLAB_VERTICAL | SLAB_SOLID | 3);
+
+        // The dedicated VerticalSlab shape reads the same bytes.
+        assert_eq!(
+            boxes(BlockShape::VerticalSlab, SLAB_VERTICAL | 1),
+            boxes(BlockShape::Slab, SLAB_VERTICAL | 1)
+        );
+        assert_eq!(
+            boxes(BlockShape::VerticalSlab, SLAB_VERTICAL | SLAB_SOLID | 3),
+            boxes(BlockShape::Slab, SLAB_VERTICAL | SLAB_SOLID | 3)
+        );
         assert_eq!(vsolid, vec![Aabb::FULL]);
     }
 
@@ -827,7 +872,8 @@ mod tests {
         assert_eq!(cell, IVec3::new(0, 1, 0));
         assert_eq!(data, SLAB_BOTTOM | SLAB_TOP);
 
-        // Clicking a full block's side mounts a vertical panel facing outwards.
+        // The plain slab never mounts on a wall any more: a side face just
+        // aims at the cell beyond, flat on the floor (0.15.3 split).
         world.set_block(IVec3::new(4, 0, 4), BlockId::Stone, false);
         let side = hit(
             IVec3::new(4, 0, 4),
@@ -837,8 +883,43 @@ mod tests {
         );
         assert_eq!(
             placement_for(&world, &side, Vec3::new(8.0, 1.0, 4.5), BlockId::Slab),
+            Some((IVec3::new(5, 0, 4), SLAB_BOTTOM))
+        );
+        // The dedicated vertical-slab item mounts flush against the same wall.
+        assert_eq!(
+            placement_for(
+                &world,
+                &side,
+                Vec3::new(8.0, 1.0, 4.5),
+                BlockId::VerticalSlab
+            ),
             Some((IVec3::new(5, 0, 4), SLAB_VERTICAL | 1))
         );
+    }
+
+    #[test]
+    fn vertical_slab_stands_on_the_floor_facing_the_player() {
+        let world = world();
+        let top = hit(
+            IVec3::new(0, 0, 0),
+            IVec3::Y,
+            Vec3::new(0.5, 1.0, 0.5),
+            BlockId::Grass,
+        );
+        // Player to the +Z side: the flat face turns toward them (facing 2).
+        let placed = placement_for(
+            &world,
+            &top,
+            Vec3::new(0.5, 1.0, 3.5),
+            BlockId::VerticalSlab,
+        )
+        .expect("stands on the floor");
+        assert_eq!(placed, (IVec3::new(0, 1, 0), SLAB_VERTICAL | 2));
+        let panel = shape_boxes(BlockShape::VerticalSlab, placed.1);
+        // Facing +Z: material hugs z = 0, the flat face looks out at z = 0.5.
+        let leaf = panel[0].expect("panel box");
+        assert_eq!(leaf.min[2], 0.0, "material against the far side");
+        assert!((leaf.max[2] - 0.5).abs() < 1e-6, "flat face at mid-cell");
     }
 
     #[test]
@@ -871,7 +952,7 @@ mod tests {
             BlockId::Slab,
         );
         let eye = Vec3::new(3.0, 1.5, 0.5);
-        let placed = placement_for(&world, &through, eye, BlockId::Slab);
+        let placed = placement_for(&world, &through, eye, BlockId::VerticalSlab);
         let (cell, data) = placed.expect("clicking the open face fills the cell's other half");
         assert_eq!(cell, IVec3::new(0, 1, 0));
         assert_eq!(data, SLAB_VERTICAL | SLAB_SOLID | 1);
@@ -1112,6 +1193,27 @@ mod tests {
                 SLAB_VERTICAL | 1,
                 Vec3::new(0.2, 0.5, 0.5),
                 IVec3::X
+            ),
+            (BlockId::Air, 0)
+        );
+        // The dedicated shape breaks whole as well, solid or lone.
+        assert_eq!(
+            break_result(
+                &registry,
+                BlockId::VerticalSlab,
+                SLAB_VERTICAL | SLAB_SOLID | 1,
+                Vec3::new(0.5, 0.5, 1.0),
+                IVec3::Z
+            ),
+            (BlockId::Air, 0)
+        );
+        assert_eq!(
+            break_result(
+                &registry,
+                BlockId::VerticalSlab,
+                SLAB_VERTICAL | 2,
+                Vec3::new(0.5, 0.5, 0.0),
+                -IVec3::Z
             ),
             (BlockId::Air, 0)
         );
