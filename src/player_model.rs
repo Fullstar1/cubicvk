@@ -508,19 +508,20 @@ mod tests {
             pitch: 0.0,
             swing: 0.0,
         };
-        let mut mesh = Vec::new();
-        build_player_mesh(Vec3::ZERO, &pose, &skin, None, &mut mesh);
-        let bare = mesh.len();
+        let mut bare = Vec::new();
+        build_player_mesh(Vec3::ZERO, &pose, &skin, None, &mut bare);
+        assert_eq!(bare.len(), 6 * 6, "six boxes without a held block");
+        let mut held = Vec::new();
         build_player_mesh(
             Vec3::ZERO,
             &pose,
             &skin,
             Some([1, 2, 3, 3, 3, 3]),
-            &mut mesh,
+            &mut held,
         );
-        assert_eq!(mesh.len() - bare, 6 * 6, "one extra box, six faces");
+        assert_eq!(held.len(), 7 * 6, "one extra box, six faces");
         // The held block uses exactly the layers it was given.
-        for vertex in &mesh[bare..] {
+        for vertex in &held[6 * 6..] {
             assert!((1..=3).contains(&(vertex.layer as u32)));
         }
     }

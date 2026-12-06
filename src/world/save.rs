@@ -63,7 +63,7 @@ pub fn decode_into_world(world: &mut CubicWorld, bytes: &[u8]) -> Result<Vec<IVe
         return Err(format!("unsupported world file version {version}"));
     }
     let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
-    let mut offset = 12;
+    let offset = 12;
     let chunk_bytes = 12 + CHUNK_VOLUME * 2 + CHUNK_VOLUME;
     let expected = 12 + count * chunk_bytes;
     if bytes.len() < expected {

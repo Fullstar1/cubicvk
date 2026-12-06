@@ -203,13 +203,14 @@ mod tests {
 
     #[test]
     fn file_round_trip_restores_every_value() {
-        let mut s = Settings::default();
-        s.render_distance = 42;
-        s.shadows = false;
-        s.soft_shadows = false;
-        s.max_fps = 60;
-        s.vsync = false;
-        s.ui_scale = 3.5;
+        let s = Settings {
+            render_distance: 42,
+            shadows: false,
+            soft_shadows: false,
+            max_fps: 60,
+            vsync: false,
+            ui_scale: 3.5,
+        };
         let text = format!(
             "render_distance={}\nshadows={}\nsoft_shadows={}\nmax_fps={}\nvsync={}\nui_scale={}\n",
             s.render_distance, s.shadows, s.soft_shadows, s.max_fps, s.vsync, s.ui_scale

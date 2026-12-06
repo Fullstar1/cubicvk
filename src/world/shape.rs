@@ -508,7 +508,11 @@ pub fn break_result(
         // facing 1/2 hugging the low side, negative = facing 3/0) decides the
         // new facing.
         let new_facing = if axis == 0 {
-            if aimed_hi { 1 } else { 3 }
+            if aimed_hi {
+                1
+            } else {
+                3
+            }
         } else if aimed_hi {
             2
         } else {

@@ -26,18 +26,10 @@ pub struct TextureArray {
 /// Optional interface textures: `ui/panel.png` and `ui/button.png` next to the
 /// game replace the flat fills of menu panels and buttons. Any PNG size works;
 /// it is sampled as one 16x16 array layer to match the pixel-art look.
+#[derive(Default)]
 pub struct UiTextures {
     pub panel: Option<[u8; 1024]>,
     pub button: Option<[u8; 1024]>,
-}
-
-impl Default for UiTextures {
-    fn default() -> Self {
-        Self {
-            panel: None,
-            button: None,
-        }
-    }
 }
 
 impl UiTextures {

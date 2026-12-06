@@ -1182,7 +1182,10 @@ mod tests {
             .find(|b| b.action == UiAction::Resume)
             .unwrap();
         assert_eq!(
-            frame.action_at(resume.rect.x + 5.0, resume.rect.y + 5.0),
+            frame.action_at(
+                (resume.rect.x + 5.0) * frame.scale,
+                (resume.rect.y + 5.0) * frame.scale
+            ),
             Some(UiAction::Resume)
         );
     }
@@ -1264,7 +1267,9 @@ mod tests {
             )
         };
         let base = build(Vec::new());
-        let tagged = build(vec![(640.0, 120.0, "Steve".to_owned())]);
+        // Painter coordinates are physical / ui_scale; the default ui_scale
+        // is 2, so place the tag well inside the 640-wide painter space.
+        let tagged = build(vec![(320.0, 60.0, "Steve".to_owned())]);
         // Five glyphs of "Steve", two triangles each, on top of the base HUD.
         assert_eq!(
             tagged.vertices.len() - base.vertices.len(),
