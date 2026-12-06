@@ -31,7 +31,7 @@ A clean, modular Minecraft-inspired voxel game built from scratch in **Rust** us
 - `Left Click` — Break targeted block
 - `Right Click` or `E` — Place selected block
 - `Middle Click` or `Q` — Pick targeted block
-- `1`–`9` or `Scroll` — Select hotbar block (scroll beyond the core nine to reach mod blocks on page 2; number keys select within the current page)
+- `1`–`9` or `Scroll` — Select hotbar block (scroll beyond the eleven built-in blocks to reach mod blocks on page 2; number keys select within the current page)
 - `G` — Toggle `16×16×16` cubic chunk boundary wireframe visualizer (remeshed cubes flash orange!)
 - `Esc` — Pause/resume (releases/locks cursor). The pause menu has clickable Resume, Reset Flat, Controls, Mods and Quit buttons.
 - `F1` — Controls; `F2` — Loaded mods (restart to reload)
