@@ -505,8 +505,7 @@ pub fn placement_for(
                 -facing_sign
             };
             let lateral_axis = 2 - facing_axis;
-            let face_center =
-                hit.block.as_vec3() + Vec3::splat(0.5) + hit.normal.as_vec3() * 0.5;
+            let face_center = hit.block.as_vec3() + Vec3::splat(0.5) + hit.normal.as_vec3() * 0.5;
             let offset = hit.point - face_center;
             let aim = if lateral_axis == 0 {
                 offset.x
