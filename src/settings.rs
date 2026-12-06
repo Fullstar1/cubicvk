@@ -106,11 +106,7 @@ impl Settings {
     pub fn save(&self) {
         let text = format!(
             "render_distance={}\nshadow_quality={}\nmax_fps={}\nvsync={}\nui_scale={}\n",
-            self.render_distance,
-            self.shadow_quality,
-            self.max_fps,
-            self.vsync,
-            self.ui_scale,
+            self.render_distance, self.shadow_quality, self.max_fps, self.vsync, self.ui_scale,
         );
         let tmp = format!("{}.tmp", Self::PATH);
         if fs::write(&tmp, text).is_ok() {

@@ -480,9 +480,7 @@ pub fn placement_for(
             // cell's other half: two halves make one solid block. The facing
             // survives so a later break can split the double back into the
             // panel you did not aim at.
-            if is_vertical_slab(existing_proto, existing_data)
-                && existing_data & SLAB_SOLID == 0
-            {
+            if is_vertical_slab(existing_proto, existing_data) && existing_data & SLAB_SOLID == 0 {
                 let delta = facing_delta(existing_data & 0b11);
                 let axis = if delta.x != 0 { 0 } else { 2 };
                 let positive = if axis == 0 { delta.x > 0 } else { delta.z > 0 };
@@ -889,7 +887,12 @@ mod tests {
         );
         // The dedicated vertical-slab item mounts flush against the same wall.
         assert_eq!(
-            placement_for(&world, &side, Vec3::new(8.0, 1.0, 4.5), BlockId::VerticalSlab),
+            placement_for(
+                &world,
+                &side,
+                Vec3::new(8.0, 1.0, 4.5),
+                BlockId::VerticalSlab
+            ),
             Some((IVec3::new(5, 0, 4), SLAB_VERTICAL | 1))
         );
     }

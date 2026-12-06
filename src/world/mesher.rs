@@ -105,13 +105,7 @@ pub const SUN_DIR: Vec3 = Vec3::new(0.56, 0.72, 0.41);
 /// multiplied by whether the sun reaches it (real cast shadows). `quality`
 /// picks the shadow stop: 0 keeps the sun fully open, 1 uses the single hard
 /// ray, 2 averages a small cone for a soft penumbra.
-fn baked_light<F>(
-    registry: &BlockRegistry,
-    sample: &F,
-    sun: Vec3,
-    quality: u8,
-    cell: IVec3,
-) -> f32
+fn baked_light<F>(registry: &BlockRegistry, sample: &F, sun: Vec3, quality: u8, cell: IVec3) -> f32
 where
     F: Fn(IVec3) -> BlockId,
 {
@@ -166,11 +160,7 @@ where
     } else {
         // Soft: sample a small cone around the sun so the shadow edge
         // graduates across vertices instead of flipping whole faces.
-        let guide = if sun.x.abs() < 0.9 {
-            Vec3::X
-        } else {
-            Vec3::Y
-        };
+        let guide = if sun.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
         let perp1 = guide.cross(sun).normalize();
         let perp2 = sun.cross(perp1).normalize();
         const SPREAD: f32 = 0.12;
@@ -830,7 +820,8 @@ mod tests {
         assert!(sky_mesh.is_empty());
 
         let deep = CubicChunk::new_flat(IVec3::new(0, -3, 0));
-        let deep_mesh = mesh_cubic_chunk(&registry, &deep, 2, |p| flat_terrain_block(p.y), |_| true);
+        let deep_mesh =
+            mesh_cubic_chunk(&registry, &deep, 2, |p| flat_terrain_block(p.y), |_| true);
         assert!(deep_mesh.is_empty());
     }
 

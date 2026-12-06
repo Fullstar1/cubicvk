@@ -1188,13 +1188,7 @@ pub fn build_ui(
                     1 => "SIMPLE",
                     _ => "SOFT",
                 };
-                painter.text(
-                    control_x - 96.0,
-                    y + 239.0,
-                    quality_label,
-                    1.35,
-                    INK,
-                );
+                painter.text(control_x - 96.0, y + 239.0, quality_label, 1.35, INK);
                 let quality_t = model.settings.slider_t(SettingKind::ShadowQuality);
                 painter.slider(quality_track, SettingKind::ShadowQuality, quality_t);
                 let vsync_btn = Rect {

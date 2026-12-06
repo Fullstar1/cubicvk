@@ -234,9 +234,7 @@ pub fn build_hand_mesh(
     let angle = pump * 110.0_f32.to_radians();
     let h = 0.14; // 0.28 m cube
     let pivot = -up * h; // bottom edge the tilt rotates around
-    let center = cam_pos
-        + forward * (0.55 + pump * 0.14)
-        + right * (0.30 * (1.0 - 0.35 * pump))
+    let center = cam_pos + forward * (0.55 + pump * 0.14) + right * (0.30 * (1.0 - 0.35 * pump))
         - up * (0.24 + pump * 0.05);
     let start = u32::try_from(out.len()).expect("vertex count fits in u32");
     for box_ in shape_boxes(shape, data).into_iter().flatten() {
