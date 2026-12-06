@@ -68,6 +68,151 @@ pub fn facing_from_dir(dir: Vec3) -> u8 {
     }
 }
 
+/// Edges of the convex hull of a shape's boxes: one connected wireframe for any
+/// geometry. A slab's hull is the slab itself; a stair's hull is a single wedge
+/// instead of two stacked box outlines.
+pub fn convex_hull_edges(boxes: impl IntoIterator<Item = Aabb>) -> Vec<([f32; 3], [f32; 3])> {
+    let mut verts: Vec<[f32; 3]> = Vec::new();
+    for b in boxes {
+        for corner in [
+            [b.min[0], b.min[1], b.min[2]],
+            [b.max[0], b.min[1], b.min[2]],
+            [b.min[0], b.max[1], b.min[2]],
+            [b.max[0], b.max[1], b.min[2]],
+            [b.min[0], b.min[1], b.max[2]],
+            [b.max[0], b.min[1], b.max[2]],
+            [b.min[0], b.max[1], b.max[2]],
+            [b.max[0], b.max[1], b.max[2]],
+        ] {
+            if !verts.contains(&corner) {
+                verts.push(corner);
+            }
+        }
+    }
+    if verts.len() < 4 {
+        return Vec::new();
+    }
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    const EPS: f32 = 1e-5;
+    // Supporting planes: vertex triples whose plane leaves every point on one side.
+    // Each plane's coplanar points are reduced to their 2D convex hull so interior
+    // corners never join the outline.
+    let mut faces: Vec<Vec<usize>> = Vec::new();
+    let mut seen: Vec<Vec<usize>> = Vec::new();
+    let n = verts.len();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            for k in (j + 1)..n {
+                let normal = cross(sub(verts[j], verts[i]), sub(verts[k], verts[i]));
+                if dot(normal, normal) < 1e-12 {
+                    continue;
+                }
+                let mut all_pos = true;
+                let mut all_neg = true;
+                let mut on_plane = Vec::new();
+                for (l, v) in verts.iter().enumerate() {
+                    let d = dot(normal, sub(*v, verts[i]));
+                    all_pos &= d >= -EPS;
+                    all_neg &= d <= EPS;
+                    if d.abs() <= EPS {
+                        on_plane.push(l);
+                    }
+                }
+                if !(all_pos || all_neg) || on_plane.len() < 3 {
+                    continue;
+                }
+                let mut key = on_plane.clone();
+                key.sort_unstable();
+                if seen.contains(&key) {
+                    continue;
+                }
+                seen.push(key);
+                // Orthonormal in-plane basis for the 2D hull below.
+                let mut centre = [0.0f32; 3];
+                for &l in &on_plane {
+                    for axis in 0..3 {
+                        centre[axis] += verts[l][axis] / on_plane.len() as f32;
+                    }
+                }
+                let u_raw = sub(verts[on_plane[0]], centre);
+                let u_len = dot(u_raw, u_raw).sqrt();
+                if u_len <= EPS {
+                    continue;
+                }
+                let u = [u_raw[0] / u_len, u_raw[1] / u_len, u_raw[2] / u_len];
+                let w = {
+                    let nlen = dot(normal, normal).sqrt();
+                    let n = [normal[0] / nlen, normal[1] / nlen, normal[2] / nlen];
+                    cross(n, u)
+                };
+                // Monotone chain over the projected points (drops interior corners
+                // and collinear midpoints).
+                let mut pts: Vec<(f32, f32, usize)> = on_plane
+                    .iter()
+                    .map(|&l| {
+                        let v = sub(verts[l], centre);
+                        (dot(v, u), dot(v, w), l)
+                    })
+                    .collect();
+                pts.sort_by(|a, b| {
+                    a.0.partial_cmp(&b.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                });
+                let orient = |a: usize, b: usize, c: usize| {
+                    (pts[b].0 - pts[a].0) * (pts[c].1 - pts[a].1)
+                        - (pts[b].1 - pts[a].1) * (pts[c].0 - pts[a].0)
+                };
+                // Andrew's monotone chain over `pts` positions; collinear and
+                // interior points fall out of the ring.
+                let mut ring: Vec<usize> = Vec::new();
+                for p in 0..pts.len() {
+                    while ring.len() >= 2 {
+                        let (a, b) = (ring[ring.len() - 2], ring[ring.len() - 1]);
+                        if orient(a, b, p) > 0.0 {
+                            break;
+                        }
+                        ring.pop();
+                    }
+                    ring.push(p);
+                }
+                let lower_len = ring.len() + 1;
+                for p in (0..pts.len()).rev() {
+                    while ring.len() >= lower_len {
+                        let (a, b) = (ring[ring.len() - 2], ring[ring.len() - 1]);
+                        if orient(a, b, p) > 0.0 {
+                            break;
+                        }
+                        ring.pop();
+                    }
+                    ring.push(p);
+                }
+                ring.pop(); // closing point repeats the start
+                let ring: Vec<usize> = ring.iter().map(|&p| pts[p].2).collect();
+                if ring.len() >= 3 {
+                    faces.push(ring);
+                }
+            }
+        }
+    }
+    let mut edges: std::collections::BTreeSet<(usize, usize)> = std::collections::BTreeSet::new();
+    for face in &faces {
+        for t in 0..face.len() {
+            let a = face[t];
+            let b = face[(t + 1) % face.len()];
+            edges.insert((a.min(b), a.max(b)));
+        }
+    }
+    edges
+        .into_iter()
+        .map(|(a, b)| (verts[a], verts[b]))
+        .collect()
+}
+
 /// The `data` byte an icon or first-person viewmodel shows for `shape`: the resting
 /// bottom slab, a normal stair, `0` for cubes. Placement still picks the real value.
 pub fn representative_data(shape: BlockShape) -> u8 {
@@ -355,6 +500,55 @@ mod tests {
         let panel_n = boxes(BlockShape::Slab, SLAB_VERTICAL);
         assert_eq!(panel_n[0].min[2], 0.5);
         assert_eq!(panel_n[0].max[2], 1.0);
+    }
+
+    #[test]
+    fn hull_of_a_slab_is_its_own_single_box() {
+        let slab = shape_boxes(BlockShape::Slab, SLAB_BOTTOM);
+        let edges = convex_hull_edges(slab.into_iter().flatten());
+        assert_eq!(edges.len(), 12, "a slab hull is exactly its box");
+    }
+
+    #[test]
+    fn hull_of_a_stair_is_one_connected_object_not_two_boxes() {
+        let stair = shape_boxes(BlockShape::Stairs, 0);
+        let edges = convex_hull_edges(stair.into_iter().flatten());
+        // Two separate box outlines would push 24 edges; the hull merges them
+        // into a single pentagon-prism wireframe.
+        assert!(
+            (12..24).contains(&edges.len()),
+            "hull must merge the two stair boxes, got {} edges",
+            edges.len()
+        );
+        // Every vertex must be reachable by walking shared endpoints: one object.
+        let key = |p: [f32; 3]| {
+            [
+                (p[0] * 1000.0).round() as i32,
+                (p[1] * 1000.0).round() as i32,
+                (p[2] * 1000.0).round() as i32,
+            ]
+        };
+        let mut adj: std::collections::HashMap<(i32, i32, i32), Vec<(i32, i32, i32)>> =
+            std::collections::HashMap::new();
+        for (a, b) in &edges {
+            let (ka, kb) = (key(*a), key(*b));
+            adj.entry(ka).or_default().push(kb);
+            adj.entry(kb).or_default().push(ka);
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut stack = vec![key(edges[0].0)];
+        while let Some(k) = stack.pop() {
+            if seen.insert(k) {
+                for next in adj.get(&k).into_iter().flatten() {
+                    stack.push(*next);
+                }
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            adj.len(),
+            "outline must be a single connected wireframe"
+        );
     }
 
     #[test]

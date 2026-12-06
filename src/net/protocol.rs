@@ -22,7 +22,7 @@ pub const DISCOVERY_PORT: u16 = 7778;
 pub const MAX_NAME_LEN: usize = 16;
 pub const MAX_PLAYERS: usize = 8;
 /// Position snapshots are sent 20 times per second.
-pub const SNAPSHOT_INTERVAL: f32 = 1.0 / 20.0;
+pub const SNAPSHOT_INTERVAL: f32 = 1.0 / 60.0;
 /// Largest accepted frame; a `ChunkData` is ~12 KiB (blocks + data), so this leaves ample
 /// headroom.
 pub const MAX_FRAME_LEN: u32 = 1 << 20;
@@ -109,9 +109,9 @@ pub enum Message {
     PlayerLeave {
         id: u8,
     },
-    /// Client -> host at 20 Hz.
+    /// Client -> host at 60 Hz.
     PlayerState(PlayerInfo),
-    /// Host -> everyone at 20 Hz; the host itself is always id 0.
+    /// Host -> everyone at 60 Hz; the host itself is always id 0.
     Snapshot {
         players: Vec<PlayerInfo>,
     },

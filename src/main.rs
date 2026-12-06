@@ -6,7 +6,7 @@ mod ui;
 mod vulkan;
 mod world;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::net::protocol::{PlayerInfo, FLAG_MOVING};
 use crate::net::{LanSession, LanState};
 use crate::player::{Player, REACH_DISTANCE};
-use crate::player_model::{build_hand_mesh, build_player_mesh, skin_layers, Pose};
+use crate::player_model::{build_hand_mesh, build_player_mesh, lagged_body_yaw, skin_layers, Pose};
 use crate::prototype::BlockRegistry;
 use crate::ui::{build_ui, UiAction, UiFrame, UiModel, UiScreen};
 use crate::vulkan::VulkanRenderer;
@@ -38,6 +38,8 @@ use crate::world::CubicWorld;
 const FIXED_DT: f32 = 1.0 / 60.0;
 /// Per-frame CPU budget for background chunk meshing, so streaming never causes hitches.
 const MESH_BUDGET_PER_FRAME: Duration = Duration::from_micros(3000);
+/// Remote bodies only start turning once the head leads them by this much (15°).
+const BODY_DEAD_ZONE: f32 = std::f32::consts::PI / 12.0;
 
 struct App {
     // Declared BEFORE `window` so Vulkan destroys the swapchain & surface while the window is alive.
@@ -59,6 +61,8 @@ struct App {
     lan: LanSession,
     /// Seconds of simulated LAN time, drives the remote walk animation cycle.
     lan_time: f32,
+    /// Remote players' body yaw; the head leads, the body follows past a dead zone.
+    remote_body_yaw: HashMap<u8, f32>,
     last_frame: Instant,
     accum: f32,
     fps_frames: u32,
@@ -96,6 +100,7 @@ impl App {
             current_hit: None,
             lan: LanSession::none(),
             lan_time: 0.0,
+            remote_body_yaw: HashMap::new(),
             last_frame: Instant::now(),
             accum: 0.0,
             fps_frames: 0,
@@ -442,12 +447,15 @@ impl App {
         view.pos = self.prev_pos.lerp(self.player.pos, alpha);
 
         // Remote players are rigs built from VoxelVertex quads, rendered through the voxel
-        // pipeline straight from world space. Poses are interpolated between 20 Hz
+        // pipeline straight from world space. Poses are interpolated between 60 Hz
         // snapshots so avatars glide instead of stepping.
         let block_layers = self.registry.texture_layer_count();
         let mut remote_vertices: Vec<VoxelVertex> = Vec::new();
         let mut remote_ranges: Vec<(u32, u32)> = Vec::new();
-        for info in self.lan.remote_players(Instant::now()) {
+        let remotes = self.lan.remote_players(Instant::now());
+        self.remote_body_yaw
+            .retain(|id, _| remotes.iter().any(|info| info.id == *id));
+        for info in remotes {
             let start = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
             let skin = skin_layers(block_layers, info.id);
             let swing = if info.moving() {
@@ -455,8 +463,12 @@ impl App {
             } else {
                 0.0
             };
+            // The head turns first; the body only follows past the dead zone.
+            let body = self.remote_body_yaw.entry(info.id).or_insert(info.yaw);
+            *body = lagged_body_yaw(*body, info.yaw, BODY_DEAD_ZONE);
             let pose = Pose {
                 yaw: info.yaw,
+                body_yaw: *body,
                 pitch: info.pitch,
                 swing,
             };
@@ -544,7 +556,6 @@ impl App {
                     &view,
                     self.current_hit,
                     self.show_chunk_grid,
-                    self.player.selected_block(&self.registry),
                     &hud,
                 ) {
                     log::error!("Vulkan render error: {err:#}");

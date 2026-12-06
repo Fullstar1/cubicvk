@@ -20,16 +20,16 @@ use crate::vulkan::context::VkContext;
 use crate::vulkan::pipeline::{LineVertex, Pipelines, VoxelPushConstants};
 use crate::vulkan::swapchain::{create_render_pass, SurfaceFormats, SwapchainBundle};
 use crate::vulkan::texture::TextureArray;
-use crate::world::block::BlockId;
 use crate::world::chunk::{world_to_chunk, CHUNK_SIZE_I32};
 use crate::world::mesher::{ChunkMeshData, VoxelVertex};
 use crate::world::raycast::RaycastHit;
-use crate::world::shape::{placement_for, shape_boxes};
+use crate::world::shape::{convex_hull_edges, shape_boxes};
 use crate::world::CubicWorld;
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const INITIAL_LINE_CAPACITY: usize = 8192;
 const INITIAL_HUD_CAPACITY: usize = 4096;
+const INITIAL_REMOTE_CAPACITY: usize = 4096;
 
 /// Vertex buffer, index buffer, index count.
 type MeshBuffers = (GpuBuffer, GpuBuffer, u32);
@@ -47,6 +47,10 @@ struct FrameSync {
     line_cap: usize,
     hud_buf: GpuBuffer,
     hud_cap: usize,
+    /// This slot's remote-rig + hand-viewmodel vertices; written only after the
+    /// slot's fence, so a frame still in flight never reads a buffer being rewritten.
+    remote_buf: GpuBuffer,
+    remote_cap: usize,
     /// Buffers the GPU may still read until this slot's fence signals.
     deferred_free: Vec<GpuBuffer>,
 }
@@ -67,10 +71,11 @@ pub struct VulkanRenderer {
     frames: Vec<FrameSync>,
     frame_idx: usize,
     chunk_meshes: HashMap<IVec3, ChunkGpuMesh>,
-    /// One growable host-coherent vertex buffer holding every remote player's rig this
-    /// frame; `remote_ranges` is the per-player `[first, count)` slice into it.
-    remote_buf: Option<GpuBuffer>,
-    remote_cap: usize,
+    /// Staged by `update_remote_players` each tick, copied into the render's frame
+    /// slot after that slot's fence; `remote_ranges` is the per-player
+    /// `[first, count)` slice into the slot's buffer.
+    pending_remote: Vec<VoxelVertex>,
+    pending_remote_ranges: Vec<(u32, u32)>,
     remote_ranges: Vec<(u32, u32)>,
     needs_resize: bool,
     sun_dir: Vec3,
@@ -202,6 +207,12 @@ impl VulkanRenderer {
                 vk::BufferUsageFlags::VERTEX_BUFFER,
                 &[host_coherent()],
             )?;
+            let remote_buf = GpuBuffer::new(
+                &ctx,
+                (INITIAL_REMOTE_CAPACITY * size_of::<VoxelVertex>()) as vk::DeviceSize,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                &[host_coherent()],
+            )?;
             frames.push(FrameSync {
                 cmd,
                 image_available,
@@ -210,6 +221,8 @@ impl VulkanRenderer {
                 line_cap: INITIAL_LINE_CAPACITY,
                 hud_buf,
                 hud_cap: INITIAL_HUD_CAPACITY,
+                remote_buf,
+                remote_cap: INITIAL_REMOTE_CAPACITY,
                 deferred_free: Vec::new(),
             });
         }
@@ -228,39 +241,27 @@ impl VulkanRenderer {
             frames,
             frame_idx: 0,
             chunk_meshes: HashMap::new(),
-            remote_buf: None,
-            remote_cap: 0,
+            pending_remote: Vec::new(),
+            pending_remote_ranges: Vec::new(),
             remote_ranges: Vec::new(),
             needs_resize,
             sun_dir: Vec3::new(0.56, 0.72, 0.41).normalize(),
         })
     }
 
-    /// Upload this frame's remote-player rigs (world-space quads, no index buffer) into a
-    /// growable host-coherent buffer. Called by the game each fixed tick.
+    /// Stage this frame's remote-player rigs and hand viewmodel (world-space quads,
+    /// no index buffer). The render copies them into its own frame slot's buffer
+    /// after waiting that slot's fence, so frames in flight never race the CPU.
+    /// Called by the game each fixed tick.
     pub fn update_remote_players(
         &mut self,
         vertices: &[VoxelVertex],
         ranges: &[(u32, u32)],
     ) -> Result<()> {
-        let needed = vertices.len();
-        if needed > self.remote_cap {
-            let capacity = needed.next_power_of_two().max(256);
-            let buffer = GpuBuffer::new(
-                &self.ctx,
-                (capacity * size_of::<VoxelVertex>()) as vk::DeviceSize,
-                vk::BufferUsageFlags::VERTEX_BUFFER,
-                &[host_coherent()],
-            )?;
-            if let Some(old) = self.remote_buf.replace(buffer) {
-                old.destroy(&self.ctx);
-            }
-            self.remote_cap = capacity;
-        }
-        if let Some(buf) = &self.remote_buf {
-            buf.write_host(&self.ctx, bytemuck::cast_slice(vertices))?;
-        }
-        self.remote_ranges = ranges.to_vec();
+        self.pending_remote.clear();
+        self.pending_remote.extend_from_slice(vertices);
+        self.pending_remote_ranges.clear();
+        self.pending_remote_ranges.extend_from_slice(ranges);
         Ok(())
     }
 
@@ -363,6 +364,24 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    fn ensure_remote_capacity(&mut self, frame: usize, needed: usize) -> Result<()> {
+        if needed <= self.frames[frame].remote_cap {
+            return Ok(());
+        }
+        let capacity = needed.next_power_of_two().max(INITIAL_REMOTE_CAPACITY);
+        let buffer = GpuBuffer::new(
+            &self.ctx,
+            (capacity * size_of::<VoxelVertex>()) as vk::DeviceSize,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+            &[host_coherent()],
+        )?;
+        // The frame-slot fence was waited on before this method is called.
+        let old = std::mem::replace(&mut self.frames[frame].remote_buf, buffer);
+        old.destroy(&self.ctx);
+        self.frames[frame].remote_cap = capacity;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -371,7 +390,6 @@ impl VulkanRenderer {
         player: &Player,
         hit: Option<RaycastHit>,
         show_chunk_grid: bool,
-        selected: BlockId,
         hud: &UiFrame,
     ) -> Result<()> {
         let size = window.inner_size();
@@ -428,14 +446,7 @@ impl VulkanRenderer {
         let frustum = Frustum::from_view_proj(view_proj);
         let eye = player.eye_pos();
 
-        let lines = build_overlay_lines(
-            world,
-            &self.chunk_meshes,
-            player,
-            hit,
-            show_chunk_grid,
-            selected,
-        );
+        let lines = build_overlay_lines(world, &self.chunk_meshes, player, hit, show_chunk_grid);
         self.ensure_line_capacity(frame, lines.len())?;
         if !lines.is_empty() {
             self.frames[frame]
@@ -448,6 +459,16 @@ impl VulkanRenderer {
                 .hud_buf
                 .write_host(&self.ctx, bytemuck::cast_slice(&hud.vertices))?;
         }
+        // Remote rigs + hand viewmodel go into this slot's own buffer, after the
+        // fence wait above: a previous frame still in flight never sees a rewrite.
+        let remote_len = self.pending_remote.len();
+        self.ensure_remote_capacity(frame, remote_len)?;
+        if remote_len > 0 {
+            self.frames[frame]
+                .remote_buf
+                .write_host(&self.ctx, bytemuck::cast_slice(&self.pending_remote))?;
+        }
+        self.remote_ranges = std::mem::take(&mut self.pending_remote_ranges);
 
         // 3D frustum-culled cubic chunks, nearest first (front-to-back helps early-Z).
         let mut visible: Vec<(IVec3, f32)> = self
@@ -552,7 +573,8 @@ impl VulkanRenderer {
 
             // Remote players: world-space rig quads through the same opaque voxel
             // pipeline (their vertices already carry the world position).
-            if let Some(buf) = &self.remote_buf {
+            if !self.remote_ranges.is_empty() {
+                let buf = &self.frames[frame].remote_buf;
                 device.cmd_bind_vertex_buffers(cmd, 0, &[buf.buffer], &[0]);
                 for (first, count) in &self.remote_ranges {
                     device.cmd_draw(cmd, *count, 1, *first, 0);
@@ -662,15 +684,13 @@ impl Drop for VulkanRenderer {
                 ib.destroy(&self.ctx);
             }
         }
-        if let Some(buf) = self.remote_buf.take() {
-            buf.destroy(&self.ctx);
-        }
         for frame in self.frames.drain(..) {
             for buf in frame.deferred_free {
                 buf.destroy(&self.ctx);
             }
             frame.line_buf.destroy(&self.ctx);
             frame.hud_buf.destroy(&self.ctx);
+            frame.remote_buf.destroy(&self.ctx);
             unsafe {
                 self.ctx
                     .device
@@ -739,44 +759,49 @@ fn build_overlay_lines(
     player: &Player,
     hit: Option<RaycastHit>,
     show_grid: bool,
-    selected: BlockId,
 ) -> Vec<LineVertex> {
     let mut lines = Vec::with_capacity(256);
 
-    // Targeted block wireframe: one box per shape box so slabs and stairs show their
-    // real silhouette instead of a full cube. Orange placement preview: the boxes of
-    // the block that would actually be placed in the target cell.
+    // Targeted block wireframe: the convex hull of the shape's boxes — one
+    // connected outline for any geometry (a stair reads as a single wedge, not two
+    // stacked boxes). The orange "ghost block" preview is gone by request.
     if let Some(h) = hit {
         let origin = h.block.as_vec3();
         let target_id = world.get_block(h.block);
         let target_proto = world.registry.get(target_id);
-        for box_ in shape_boxes(target_proto.shape, world.get_data(h.block))
+        let boxes: Vec<_> = shape_boxes(target_proto.shape, world.get_data(h.block))
             .into_iter()
             .flatten()
-        {
-            let min = origin + Vec3::from(box_.min) - Vec3::splat(0.004);
-            let max = origin + Vec3::from(box_.max) + Vec3::splat(0.004);
-            push_box(&mut lines, min, max, [0.06, 0.09, 0.14, 0.9]);
-        }
-        let placement = placement_for(world, &h, player.pos, selected);
-        let (cell, data) = placement.unwrap_or((h.block + h.normal, 0));
-        let preview_proto = world.registry.get(selected);
-        let boxes = if placement.is_some() {
-            shape_boxes(preview_proto.shape, data)
-        } else {
-            [Some(crate::world::shape::Aabb::FULL), None]
-        };
-        for box_ in boxes.into_iter().flatten() {
-            let mut min = cell.as_vec3() + Vec3::from(box_.min);
-            let mut max = cell.as_vec3() + Vec3::from(box_.max);
-            // Keep the preview slightly inside the shape, like the old full-cell box.
+            .collect();
+        let edges = convex_hull_edges(boxes.iter().copied());
+        // Outset every hull vertex away from the shape's centre so the lines never
+        // z-fight the faces they outline.
+        let mut centre = [0.0f32; 3];
+        for b in &boxes {
             for axis in 0..3 {
-                if max[axis] - min[axis] > 0.1 {
-                    min[axis] += 0.04;
-                    max[axis] -= 0.04;
-                }
+                centre[axis] += (b.min[axis] + b.max[axis]) * 0.5;
             }
-            push_box(&mut lines, min, max, [1.0, 0.54, 0.18, 0.36]);
+        }
+        if !boxes.is_empty() {
+            for axis in 0..3 {
+                centre[axis] /= boxes.len() as f32;
+            }
+        }
+        for (a, b) in edges {
+            for p in [a, b] {
+                let d = [p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]];
+                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
+                let pos = origin
+                    + Vec3::new(
+                        p[0] + d[0] / len * 0.004,
+                        p[1] + d[1] / len * 0.004,
+                        p[2] + d[2] / len * 0.004,
+                    );
+                lines.push(LineVertex {
+                    pos: pos.to_array(),
+                    color: [0.06, 0.09, 0.14, 0.9],
+                });
+            }
         }
     }
 

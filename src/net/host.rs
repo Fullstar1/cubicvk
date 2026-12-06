@@ -79,7 +79,7 @@ impl LanHost {
     }
 
     /// Poses of every connected peer, for rendering remote players. Each pose is
-    /// interpolated from the previous snapshot to the latest one so 20 Hz updates
+    /// interpolated from the previous snapshot to the latest one so 60 Hz updates
     /// render smoothly instead of stepping.
     pub fn remote_players(&self, now: Instant) -> Vec<protocol::PlayerInfo> {
         self.peers
@@ -218,7 +218,7 @@ impl LanHost {
             self.drop_peer(*id);
         }
 
-        // 3. Broadcast a 20 Hz position snapshot including the host itself.
+        // 3. Broadcast a 60 Hz position snapshot including the host itself.
         if self.last_snapshot.elapsed().as_secs_f32() >= protocol::SNAPSHOT_INTERVAL {
             let mut players = Vec::with_capacity(self.peers.len() + 1);
             players.push(self.self_info);
