@@ -26,9 +26,8 @@ fn spirv_bytes(name: &str, embedded: &[u8]) -> Vec<u8> {
     let path = std::path::Path::new("shaders").join(format!("{name}.spv"));
     match std::fs::read(&path) {
         Ok(bytes) => {
-            let valid = bytes.len() >= 4
-                && bytes.len() % 4 == 0
-                && bytes[0..4] == [0x03, 0x02, 0x23, 0x07];
+            let valid =
+                bytes.len() >= 4 && bytes.len() % 4 == 0 && bytes[0..4] == [0x03, 0x02, 0x23, 0x07];
             if valid {
                 log::info!("Using custom shader {}", path.display());
                 bytes

@@ -236,7 +236,12 @@ mod tests {
     #[test]
     fn garbage_lines_fall_back_to_defaults() {
         let mut settings = Settings::default();
-        for line in ["nonsense", "render_distance=9999", "ui_scale=abc", "# comment"] {
+        for line in [
+            "nonsense",
+            "render_distance=9999",
+            "ui_scale=abc",
+            "# comment",
+        ] {
             if let Some((key, value)) = line.split_once('=') {
                 match (key.trim(), value.trim()) {
                     ("render_distance", v) => {

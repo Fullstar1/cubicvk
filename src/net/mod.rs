@@ -343,6 +343,7 @@ impl LanSession {
                 left: Vec::new(),
                 reset: None,
                 disconnected: false,
+                host_left: false,
                 dirty_chunks: Vec::new(),
             }
         }

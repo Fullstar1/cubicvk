@@ -507,11 +507,12 @@ pub fn break_result(
         // Keep the opposite half as a panel: its material side (positive =
         // facing 1/2 hugging the low side, negative = facing 3/0) decides the
         // new facing.
-        let new_facing = match (axis, aimed_hi) {
-            (0, true) => 1,
-            (0, false) => 3,
-            (2, true) => 2,
-            (2, false) => 0,
+        let new_facing = if axis == 0 {
+            if aimed_hi { 1 } else { 3 }
+        } else if aimed_hi {
+            2
+        } else {
+            0
         };
         return (BlockId::Slab, SLAB_VERTICAL | new_facing);
     }

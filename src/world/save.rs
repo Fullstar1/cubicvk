@@ -48,7 +48,7 @@ fn write_chunk(out: &mut Vec<u8>, coord: IVec3, saved: &SavedChunk) {
     for block in saved.blocks.iter() {
         out.extend_from_slice(&block.0.to_le_bytes());
     }
-    out.extend_from_slice(&saved.data);
+    out.extend_from_slice(&saved.data[..]);
 }
 
 /// Decodes `bytes` produced by [`encode_world`] into a fresh chunk set on
@@ -134,7 +134,9 @@ mod tests {
         assert_eq!(restored.get_block(IVec3::new(-9, 0, 4)), BlockId::Slab);
         assert_eq!(restored.get_data(IVec3::new(-9, 0, 4)), 0b001);
         // Everything the load created is dirty so the renderer rebuilds it.
-        assert!(restored.dirty.contains(&world_to_chunk(IVec3::new(3, 1, -2))));
+        assert!(restored
+            .dirty
+            .contains(&world_to_chunk(IVec3::new(3, 1, -2))));
     }
 
     #[test]

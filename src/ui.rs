@@ -38,7 +38,7 @@ pub enum UiScreen {
     Graphics,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiAction {
     Resume,
     Reset,
@@ -1031,7 +1031,11 @@ pub fn build_ui(
                     h: 32.0,
                 };
                 painter.text(x + pad, y + 287.0, "SOFT SHADOWS", 1.35, MUTED);
-                let soft_label = if model.settings.soft_shadows { "ON" } else { "OFF" };
+                let soft_label = if model.settings.soft_shadows {
+                    "ON"
+                } else {
+                    "OFF"
+                };
                 painter.button(
                     soft_btn,
                     soft_label,
@@ -1212,8 +1216,12 @@ mod tests {
             .collect();
         assert_eq!(sliders.len(), 3, "distance, fps and ui-scale tracks");
         let has = |action: UiAction| frame.buttons.iter().any(|b| b.action == action);
-        assert!(has(UiAction::Setting(crate::settings::SettingKind::Shadows)));
-        assert!(has(UiAction::Setting(crate::settings::SettingKind::SoftShadows)));
+        assert!(has(UiAction::Setting(
+            crate::settings::SettingKind::Shadows
+        )));
+        assert!(has(UiAction::Setting(
+            crate::settings::SettingKind::SoftShadows
+        )));
         assert!(has(UiAction::Setting(crate::settings::SettingKind::VSync)));
         // A click at 3/4 across the render-distance track asks for that ratio.
         let want = crate::settings::SettingKind::RenderDistance;

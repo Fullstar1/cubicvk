@@ -303,8 +303,8 @@ impl VulkanRenderer {
             return None;
         }
         Some(crate::ui::UiLayerIds {
-            panel: tex.ui_panel.map(f32::from),
-            button: tex.ui_button.map(f32::from),
+            panel: tex.ui_panel.map(|layer| layer as f32),
+            button: tex.ui_button.map(|layer| layer as f32),
         })
     }
 
