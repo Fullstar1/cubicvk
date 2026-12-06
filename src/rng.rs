@@ -74,8 +74,9 @@ mod tests {
         let mut b = Rng::new(7);
         let mut c = Rng::new(8);
         for _ in 0..16 {
-            assert_eq!(a.next_u64(), b.next_u64());
-            assert_ne!(a.next_u64(), c.next_u64());
+            let (from_a, from_b, from_c) = (a.next_u64(), b.next_u64(), c.next_u64());
+            assert_eq!(from_a, from_b);
+            assert_ne!(from_a, from_c);
         }
     }
 

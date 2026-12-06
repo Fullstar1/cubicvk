@@ -505,7 +505,8 @@ pub fn placement_for(
                 -facing_sign
             };
             let lateral_axis = 2 - facing_axis;
-            let face_center = hit.block.as_vec3() + hit.normal.as_vec3() * 0.5;
+            let face_center =
+                hit.block.as_vec3() + Vec3::splat(0.5) + hit.normal.as_vec3() * 0.5;
             let offset = hit.point - face_center;
             let aim = if lateral_axis == 0 {
                 offset.x
@@ -1103,7 +1104,7 @@ mod tests {
         let right = hit(
             IVec3::new(0, 0, 0),
             IVec3::new(0, 0, 1),
-            Vec3::new(0.8, 0.3, 0.5),
+            Vec3::new(0.8, 0.3, 1.0),
             BlockId::Stone,
         );
         let (target, data) =
@@ -1116,7 +1117,7 @@ mod tests {
         let left = hit(
             IVec3::new(0, 0, 0),
             IVec3::new(0, 0, 1),
-            Vec3::new(0.2, 0.3, 0.5),
+            Vec3::new(0.2, 0.3, 1.0),
             BlockId::Stone,
         );
         let (_, data_left) =
