@@ -432,7 +432,7 @@ pub fn placement_for(
     // placement is refused (clicking the ground through the empty half of a
     // hanging slab used to overwrite the slab above).
     if let Some((target, data)) = result {
-        if target != hit.block {
+        if target != hit.block && world.is_loaded(target) {
             let target_id = world.get_block(target);
             if target_id != BlockId::Air {
                 let stackable = {
