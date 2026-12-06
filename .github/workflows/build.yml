@@ -42,7 +42,16 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          set -o pipefail
+          cargo fmt --all -- --check 2>&1 | tee fmt-check.txt
+
+      - name: Upload fmt diff
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fmt-check
+          path: fmt-check.txt
 
       - name: Run Clippy lints
         run: cargo clippy --locked --all-targets -- -D warnings
