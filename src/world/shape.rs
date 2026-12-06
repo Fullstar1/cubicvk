@@ -427,28 +427,29 @@ pub fn placement_for(
             Some((target, data))
         }
     };
-    // Writing into a fresh cell that still holds partial geometry must never
-    // destroy it: stack when the halves combine into one block, otherwise the
-    // placement is refused (clicking the ground through the empty half of a
-    // hanging slab used to overwrite the slab above).
+    // Partial geometry in a fresh cell must never be destroyed: stack when
+    // the halves combine into one block, otherwise the placement is refused
+    // (clicking the ground through the empty half of a hanging slab used to
+    // overwrite the slab above). Full cubes are left alone — a real raycast
+    // only passes through cells their geometry does not cover.
     if let Some((target, data)) = result {
         if target != hit.block && world.is_loaded(target) {
             let target_id = world.get_block(target);
             if target_id != BlockId::Air {
-                let stackable = {
-                    let target_proto = world.registry.get(target_id);
-                    proto.shape == BlockShape::Slab
+                let target_proto = world.registry.get(target_id);
+                if target_proto.shape != BlockShape::Cube {
+                    let stackable = proto.shape == BlockShape::Slab
                         && target_proto.shape == BlockShape::Slab
                         && data & SLAB_VERTICAL == 0
-                        && world.get_data(target) & SLAB_VERTICAL == 0
-                };
-                result = if stackable {
-                    let target_data = world.get_data(target);
-                    let merged = target_data | data;
-                    (merged != target_data).then_some((target, merged))
-                } else {
-                    None
-                };
+                        && world.get_data(target) & SLAB_VERTICAL == 0;
+                    result = if stackable {
+                        let target_data = world.get_data(target);
+                        let merged = target_data | data;
+                        (merged != target_data).then_some((target, merged))
+                    } else {
+                        None
+                    };
+                }
             }
         }
     }
