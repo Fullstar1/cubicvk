@@ -1047,7 +1047,13 @@ mod tests {
         // Breaking removes the whole door; only slabs split into halves.
         let registry = BlockRegistry::builtin();
         assert_eq!(
-            break_result(&registry, BlockId::Door, data, Vec3::new(0.5, 1.5, 0.4375), IVec3::Z),
+            break_result(
+                &registry,
+                BlockId::Door,
+                data,
+                Vec3::new(0.5, 1.5, 0.4375),
+                IVec3::Z
+            ),
             (BlockId::Air, 0)
         );
     }

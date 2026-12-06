@@ -304,6 +304,7 @@ impl Painter {
     /// Word-wraps `text` inside `max_w` for at most `max_lines` lines; the
     /// last line ends with "..." when the text was clipped. Returns the y
     /// coordinate below the drawn lines.
+    #[allow(clippy::too_many_arguments)]
     fn text_wrapped(
         &mut self,
         x: f32,
@@ -433,11 +434,17 @@ impl Painter {
         // Division ticks: the knob jumps from tick to tick, and the marks show
         // where those stops are.
         let steps = crate::settings::Settings::steps(kind);
-        let stride = ((steps + 20) / 21).max(1);
+        let stride = steps.div_ceil(21).max(1);
         let mut step = 0;
         while step <= steps {
             let tick_x = track.x + track.w * (step as f32 / steps as f32);
-            self.rect(tick_x - 0.5, track.y, 1.0, track.h, [0.45, 0.55, 0.65, 0.95]);
+            self.rect(
+                tick_x - 0.5,
+                track.y,
+                1.0,
+                track.h,
+                [0.45, 0.55, 0.65, 0.95],
+            );
             step += stride;
         }
         self.rect(
@@ -978,7 +985,12 @@ pub fn build_ui(
                     UiAction::ExitWorld,
                     false,
                 );
-                painter.button(button_rect(1, y + 294.0), "QUIT GAME", UiAction::Quit, false);
+                painter.button(
+                    button_rect(1, y + 294.0),
+                    "QUIT GAME",
+                    UiAction::Quit,
+                    false,
+                );
                 painter.center_text(x + w * 0.5, y + 346.0, "ESC TO RESUME", 1.1, MUTED);
             }
             (UiScreen::Host, _) => {
@@ -1498,7 +1510,10 @@ mod tests {
         assert_eq!(slots.len(), 9);
         let last = slots[8];
         assert_eq!(
-            frame.action_at((last.rect.x + 8.0) * 2.0, (last.rect.y + 8.0) * 2.0),
+            frame.action_at(
+                (last.rect.x + 8.0) * frame.scale,
+                (last.rect.y + 8.0) * frame.scale
+            ),
             Some(UiAction::SelectSlot(8))
         );
     }

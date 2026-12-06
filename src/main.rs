@@ -256,7 +256,11 @@ impl App {
     fn open_sub(&mut self, target: UiScreen) {
         if !matches!(
             self.screen,
-            UiScreen::Mods | UiScreen::Settings | UiScreen::Host | UiScreen::Join | UiScreen::Worlds
+            UiScreen::Mods
+                | UiScreen::Settings
+                | UiScreen::Host
+                | UiScreen::Join
+                | UiScreen::Worlds
         ) {
             self.ui_back = self.screen;
         }
@@ -310,9 +314,7 @@ impl App {
     /// Quitting from inside a world saves it first (the menu path already
     /// saved on exit, and client worlds belong to the host).
     fn save_before_quit(&mut self) {
-        if self.screen == UiScreen::MainMenu
-            || matches!(self.lan.state, LanState::Playing { .. })
-        {
+        if self.screen == UiScreen::MainMenu || matches!(self.lan.state, LanState::Playing { .. }) {
             return;
         }
         if self.active_slot.is_some() {
@@ -484,7 +486,8 @@ impl App {
                 if self.lan.is_hosting() {
                     self.lan.broadcast_local_edit(hit.block, current, new, true);
                 } else if self.lan.is_connected() {
-                    self.lan.request_edit(&mut self.world, hit.block, current, new);
+                    self.lan
+                        .request_edit(&mut self.world, hit.block, current, new);
                 }
             }
             return;
