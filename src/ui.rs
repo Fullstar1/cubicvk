@@ -263,54 +263,15 @@ impl Painter {
         data: u8,
     ) {
         let alpha = if transparent { 0.78 } else { 1.0 };
-        let top = layers[0] as f32;
-        let side = layers[2] as f32;
-        // Camera sees the top (+Y), south (+Z, screen-left) and east (+X,
-        // screen-right) faces — the back faces would render behind the model.
-        // Block-local coordinates in [0, 1] project to slot pixels around (cx, cy).
-        let project = |p: [f32; 3]| -> [f32; 2] {
-            [
-                cx + (p[0] - p[2]) * 10.0,
-                cy + (p[0] + p[2]) * 5.0 - p[1] * 10.0,
-            ]
-        };
-        // Painter has no depth buffer: draw far boxes first so near steps overlap.
-        let mut boxes: Vec<_> = shape_boxes(shape, data).into_iter().flatten().collect();
-        boxes.sort_by(|a, b| {
-            (a.min[0] + a.max[0] + a.min[2] + a.max[2])
-                .partial_cmp(&(b.min[0] + b.max[0] + b.min[2] + b.max[2]))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        for box_ in boxes {
-            let (x0, y0, z0) = (box_.min[0], box_.min[1], box_.min[2]);
-            let (x1, y1, z1) = (box_.max[0], box_.max[1], box_.max[2]);
-            // Top face: far, right, near, left corners (same uv winding as before).
+        for face in icon_faces(shape, data, layers) {
+            let color = [face.rgb[0], face.rgb[1], face.rgb[2], alpha];
             self.parallelogram(
-                project([x0, y1, z0]),
-                project([x1, y1, z0]),
-                project([x1, y1, z1]),
-                project([x0, y1, z1]),
-                [1.0, 1.0, 1.0, alpha],
-                top,
-            );
-            // South (+Z) face, screen-left: top-left, top-right, bottom-right,
-            // bottom-left.
-            self.parallelogram(
-                project([x0, y1, z1]),
-                project([x1, y1, z1]),
-                project([x1, y0, z1]),
-                project([x0, y0, z1]),
-                [0.72, 0.72, 0.72, alpha],
-                side,
-            );
-            // East (+X) face, screen-right.
-            self.parallelogram(
-                project([x1, y1, z1]),
-                project([x1, y1, z0]),
-                project([x1, y0, z0]),
-                project([x1, y0, z1]),
-                [0.52, 0.52, 0.52, alpha],
-                side,
+                icon_project(cx, cy, face.corners[0]),
+                icon_project(cx, cy, face.corners[1]),
+                icon_project(cx, cy, face.corners[2]),
+                icon_project(cx, cy, face.corners[3]),
+                color,
+                face.layer,
             );
         }
     }
@@ -362,6 +323,77 @@ impl Painter {
         self.center_text(x + panel_w * 0.5, y + 45.0, subtitle, 1.2, MUTED);
         (x, y, panel_w)
     }
+}
+
+/// One quad of a hotbar icon model before projection: four block-local corners,
+/// the outward normal used to order faces far-to-near, the tint and the layer.
+struct IconFace {
+    corners: [[f32; 3]; 4],
+    normal: [f32; 3],
+    rgb: [f32; 3],
+    layer: f32,
+}
+
+/// True-isometric projection of block-local coordinates into slot pixels around
+/// `(cx, cy)`. The diamond runs at tan(30°) and heights scale by 1/cos(30°), so
+/// a unit cube's silhouette is ~15% taller than wide instead of squashed flat.
+fn icon_project(cx: f32, cy: f32, p: [f32; 3]) -> [f32; 2] {
+    const H: f32 = 10.0; // half the silhouette width in pixels
+    const SLOPE: f32 = 0.577_350_26; // tan 30°
+    const LIFT: f32 = 1.154_700_5; // 1 / cos 30°
+    [
+        cx + (p[0] - p[2]) * H,
+        cy + (p[0] + p[2]) * H * SLOPE - p[1] * H * LIFT,
+    ]
+}
+
+/// Visible faces of the icon model — top (+Y), south (+Z, screen-left) and
+/// east (+X, screen-right) of every box; the back faces would render behind the
+/// model — in painter order. There is no depth buffer, so faces go far-to-near
+/// along the view axis, ties broken by the face's plane offset: a nearer
+/// parallel face still paints last, which keeps the stair's step front covering
+/// the lower box's top instead of being seen through it.
+fn icon_faces(shape: BlockShape, data: u8, layers: [u32; 3]) -> Vec<IconFace> {
+    let mut faces = Vec::new();
+    for box_ in shape_boxes(shape, data).into_iter().flatten() {
+        let (x0, y0, z0) = (box_.min[0], box_.min[1], box_.min[2]);
+        let (x1, y1, z1) = (box_.max[0], box_.max[1], box_.max[2]);
+        faces.push(IconFace {
+            corners: [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]],
+            normal: [0.0, 1.0, 0.0],
+            rgb: [1.0, 1.0, 1.0],
+            layer: layers[0] as f32,
+        });
+        faces.push(IconFace {
+            corners: [[x0, y1, z1], [x1, y1, z1], [x1, y0, z1], [x0, y0, z1]],
+            normal: [0.0, 0.0, 1.0],
+            rgb: [0.72, 0.72, 0.72],
+            layer: layers[2] as f32,
+        });
+        faces.push(IconFace {
+            corners: [[x1, y1, z1], [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]],
+            normal: [1.0, 0.0, 0.0],
+            rgb: [0.52, 0.52, 0.52],
+            layer: layers[2] as f32,
+        });
+    }
+    let depth = |f: &IconFace| {
+        let mut mid = [0.0f32; 3];
+        for corner in f.corners {
+            for (axis, m) in mid.iter_mut().enumerate() {
+                *m += corner[axis] * 0.25;
+            }
+        }
+        let sum = mid[0] + mid[1] + mid[2];
+        let plane = mid[0] * f.normal[0] + mid[1] * f.normal[1] + mid[2] * f.normal[2];
+        (sum, plane)
+    };
+    faces.sort_by(|a, b| {
+        let (sa, pa) = depth(a);
+        let (sb, pb) = depth(b);
+        sa.total_cmp(&sb).then_with(|| pa.total_cmp(&pb))
+    });
+    faces
 }
 
 /// The same build produces both GPU vertices and hit-test targets, so mouse actions and
@@ -897,6 +929,58 @@ mod tests {
         assert_eq!(
             frame.action_at((last.rect.x + 8.0) * 2.0, (last.rect.y + 8.0) * 2.0),
             Some(UiAction::SelectSlot(8))
+        );
+    }
+
+    #[test]
+    fn icon_models_use_isometric_proportions() {
+        let (cx, cy) = (40.0, 40.0);
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+        for p in corners {
+            let [x, y] = icon_project(cx, cy, p);
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+        let ratio = (max_y - min_y) / (max_x - min_x);
+        assert!(
+            (1.10..=1.20).contains(&ratio),
+            "cube silhouette should be ~15% taller than wide, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn stair_icon_paints_the_step_face_over_the_lower_top() {
+        let faces = icon_faces(BlockShape::Stairs, 0, [7, 7, 7]);
+        // The lower box's top (y = 0.5 across the whole cell) must paint before
+        // the step's front face (z = 0.5, y in [0.5, 1]), or the step is seen
+        // through the lower box as if it were transparent.
+        let lower_top = faces
+            .iter()
+            .position(|f| f.corners.iter().all(|c| (c[1] - 0.5).abs() < 1e-6))
+            .expect("the lower box has a top face at y = 0.5");
+        let step_front = faces
+            .iter()
+            .position(|f| {
+                f.corners.iter().all(|c| (c[2] - 0.5).abs() < 1e-6)
+                    && f.corners.iter().any(|c| (c[1] - 1.0).abs() < 1e-6)
+            })
+            .expect("the step has a front face at z = 0.5");
+        assert!(
+            lower_top < step_front,
+            "lower top (#{lower_top}) must paint before the step front (#{step_front})"
         );
     }
 
