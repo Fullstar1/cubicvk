@@ -14,6 +14,7 @@ use glam::IVec3;
 
 use crate::world::block::BlockId;
 use crate::world::chunk::{SavedChunk, CHUNK_VOLUME};
+use crate::world::gen::Terrain;
 use crate::world::CubicWorld;
 
 /// Number of save slots on the worlds screen.
@@ -64,7 +65,20 @@ fn format_time(time: SystemTime) -> String {
 }
 
 const MAGIC: &[u8; 4] = b"CVKW";
-const VERSION: u32 = 1;
+/// v2 adds the terrain header (`kind` byte + `seed` u64) so procedural worlds
+/// regenerate with the same hills after a reload. v1 files (flat worlds) still
+/// load and decode as [`Terrain::Flat`].
+const VERSION: u32 = 2;
+const HEADER_LEN_V1: usize = 12;
+const HEADER_LEN_V2: usize = 21;
+
+fn header_len(version: u32) -> usize {
+    if version >= 2 {
+        HEADER_LEN_V2
+    } else {
+        HEADER_LEN_V1
+    }
+}
 
 /// Serialises only the chunks that differ from freshly generated terrain
 /// (loaded ones first, then stashed edits for chunks that streamed out)
@@ -88,12 +102,33 @@ pub fn encode_world(world: &CubicWorld) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
+    out.push(world.terrain.kind());
+    out.extend_from_slice(&world.terrain.seed_word().to_le_bytes());
     let count = u32::try_from(entries.len()).expect("chunk count fits in u32");
     out.extend_from_slice(&count.to_le_bytes());
     for (coord, saved) in &entries {
         write_chunk(&mut out, *coord, saved);
     }
     out
+}
+
+/// Chunk count of a [`encode_world`] file, whichever header version it uses.
+fn chunk_count(bytes: &[u8]) -> Result<u32, String> {
+    if bytes.len() < 8 || &bytes[0..4] != MAGIC {
+        return Err("not a cubicvk world file".to_owned());
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    let at = header_len(version);
+    if version > VERSION {
+        return Err(format!("unsupported world file version {version}"));
+    }
+    if bytes.len() < at {
+        return Err("truncated world file".to_owned());
+    }
+    // The count is the last four bytes of the header; chunks follow it.
+    Ok(u32::from_le_bytes(
+        bytes[at - 4..at].try_into().expect("4 bytes"),
+    ))
 }
 
 fn write_chunk(out: &mut Vec<u8>, coord: IVec3, saved: &SavedChunk) {
@@ -114,18 +149,32 @@ pub fn decode_into_world(world: &mut CubicWorld, bytes: &[u8]) -> Result<Vec<IVe
         return Err("not a cubicvk world file".to_owned());
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
-    if version != VERSION {
+    if version == 0 || version > VERSION {
         return Err(format!("unsupported world file version {version}"));
     }
-    let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
-    let offset = 12;
+    // v1 files carry no terrain header: every old save is a flat world.
+    let terrain = if version >= 2 {
+        if bytes.len() < HEADER_LEN_V2 {
+            return Err("truncated world file".to_owned());
+        }
+        let kind = bytes[8];
+        let seed = u64::from_le_bytes(bytes[9..17].try_into().expect("8 bytes"));
+        Terrain::from_parts(kind, seed)
+    } else {
+        Terrain::Flat
+    };
+    let offset = header_len(version);
+    let count_at = offset - 4;
+    let count = u32::from_le_bytes(bytes[count_at..offset].try_into().expect("4 bytes")) as usize;
     let chunk_bytes = 12 + CHUNK_VOLUME * 2 + CHUNK_VOLUME;
-    let expected = 12 + count * chunk_bytes;
+    let expected = offset + count * chunk_bytes;
     if bytes.len() < expected {
         return Err("truncated world file".to_owned());
     }
     let previous: Vec<IVec3> = world.chunks.keys().copied().collect();
     world.clear_for_load();
+    // The generator must match before the first `insert_saved` pristine compare.
+    world.terrain = terrain;
     for index in 0..count {
         let base = offset + index * chunk_bytes;
         let coord = IVec3::new(
@@ -152,7 +201,7 @@ pub fn decode_into_world(world: &mut CubicWorld, bytes: &[u8]) -> Result<Vec<IVe
 /// Writes the world to `path` atomically (temp file then rename).
 pub fn save_world_to_file(world: &CubicWorld, path: &Path) -> Result<usize, String> {
     let bytes = encode_world(world);
-    let chunks = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
+    let chunks = chunk_count(&bytes)? as usize;
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             fs::create_dir_all(dir).map_err(|err| format!("mkdir failed: {err}"))?;
@@ -203,15 +252,15 @@ mod tests {
     fn only_modified_chunks_are_written() {
         let registry = Arc::new(BlockRegistry::builtin());
         let mut world = CubicWorld::new(false, registry);
-        // A pristine flat world stores nothing: regeneration rebuilds it.
+        // A pristine world stores nothing: regeneration rebuilds it.
         let pristine = encode_world(&world);
-        let count = u32::from_le_bytes(pristine[8..12].try_into().expect("4 bytes"));
+        let count = chunk_count(&pristine).expect("header decodes");
         assert_eq!(count, 0, "untouched chunks are not written");
 
         // One edit in the middle of a chunk writes exactly that chunk.
         world.set_block_data(IVec3::new(3, 1, -2), BlockId::Stone, 0b101, false);
         let bytes = encode_world(&world);
-        let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
+        let count = chunk_count(&bytes).expect("header decodes") as usize;
         assert_eq!(count, 1, "only the edited chunk is stored");
 
         // And the edit survives the round trip into a fresh world.
@@ -230,17 +279,48 @@ mod tests {
         let registry = Arc::new(BlockRegistry::builtin());
         let mut world = CubicWorld::new(false, registry);
         let coord = IVec3::new(50, 0, 50);
-        let flat = CubicChunk::new_flat(coord);
+        let generated = CubicChunk::generated(coord, world.terrain);
         world.insert_saved(
             coord,
             SavedChunk {
-                blocks: flat.blocks.clone(),
-                data: flat.data.clone(),
+                blocks: generated.blocks.clone(),
+                data: generated.data.clone(),
             },
         );
         let bytes = encode_world(&world);
-        let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+        let count = chunk_count(&bytes).expect("header decodes");
         assert_eq!(count, 0, "a chunk identical to the generator is not stored");
+    }
+
+    #[test]
+    fn version_one_flat_saves_still_load() {
+        // Hand-build the old v1 header: magic, version, count = 0 chunks.
+        let mut v1 = Vec::from(&b"CVKW"[..]);
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        v1.extend_from_slice(&0u32.to_le_bytes());
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut world = CubicWorld::new(false, registry);
+        decode_into_world(&mut world, &v1).expect("v1 decodes");
+        assert_eq!(world.terrain, Terrain::Flat, "old saves are flat worlds");
+        assert_eq!(world.get_block(IVec3::new(0, 0, 0)), BlockId::Grass);
+    }
+
+    #[test]
+    fn terrain_survives_the_round_trip() {
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut world = CubicWorld::new(false, registry);
+        world.terrain = Terrain::Hills {
+            seed: 0x1234_5678_9ABC_DEF0,
+        };
+        // y = 40 is above every generated hill, so this cell is always air
+        // and the edit always counts as a modification.
+        world.set_block_data(IVec3::new(3, 40, 3), BlockId::Stone, 0, false);
+        let bytes = encode_world(&world);
+
+        let mut restored = CubicWorld::new(false, Arc::new(BlockRegistry::builtin()));
+        decode_into_world(&mut restored, &bytes).expect("decodes");
+        assert_eq!(restored.terrain, world.terrain, "seed and kind persist");
+        assert_eq!(restored.get_block(IVec3::new(3, 40, 3)), BlockId::Stone);
     }
 
     #[test]

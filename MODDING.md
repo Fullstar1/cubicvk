@@ -157,27 +157,33 @@ built-ins: you place them by
 clicking a face, a bottom slab stacks into a double slab when you click its
 top, a vertical slab fills the rest of its cell when you click its open face
 (both halves together are one solid block), stairs can be flipped upside down
-against a ceiling, and breaking removes only the half you aimed at — a
-horizontal double splits top/bottom by aim height, and a vertical double
-splits back into the wall panel you did not aim at. The per-block `data` byte
+against a ceiling. The per-block `data` byte
 that records which half and which way the block faces is chosen by the engine
 at placement time — mods do not set it (the engine keeps a separate bit so a
 `-X`-facing wall panel is never mistaken for a horizontal double), and there is
 no `shape`-independent `oriented` key yet (that stays engine-side for logs).
-`connect_group` still requires a cube shape.
+`connect_group` still requires a cube shape. Breaking removes only the half
+you aimed at: a horizontal double takes the top or bottom half from the face
+you hit (side faces use the entry height), while a vertical double breaks
+whole and never leaves a leftover panel behind.
 
 A door is a 3/16-thick leaf that lives on the edge of its cell, Minecraft
 style: the low two bits of `data` hold the facing (0-3, picked by the engine
-from the face you click), bit `0b100` swings the leaf open, and bit `0b1000`
+from the face you click), bit `0b100` swings the leaf open, bit `0b1000`
 selects the hinge (set = viewer right, clear = viewer left — the half of the
-clicked face the player aimed at when placing). Closed, the leaf sits flush
-against the cell boundary opposite the facing direction; open, it swings about
-its hinge edge to lie against the side wall, spanning the full passage so only
-the hinge strip still blocks. Placement puts the door in the cell beyond the
-clicked face — against a wall the leaf takes the wall's facing, on a floor or
-ceiling it turns to face the player. Clicking a placed door with the place key
-toggles the swing (the same host broadcast as a placement; the hinge bit is
-kept), and breaking removes the whole door.
+clicked face the player aimed at when placing), bit `0b1_0000` (`DOOR_NEAR`)
+marks a floor/ceiling placement whose leaf hugs the edge nearest the player,
+and bit `0b10_0000` (`DOOR_UPPER`) marks the upper cell of a two-tall door.
+Closed, a wall door sits flush against the cell boundary opposite the facing
+direction (against its wall) and a `DOOR_NEAR` door against the player's
+edge; open, it swings about its hinge edge to lie against the side wall,
+spanning the full passage so only the hinge strip still blocks. Placement
+puts the door in the cell beyond the clicked face — against a wall the leaf
+takes the wall's facing, on a floor or ceiling it turns to face the player —
+and claims the cell above for the upper leaf, refusing the placement when
+that cell is occupied. Clicking a placed door with the place key toggles the
+swing of both halves at once (the same host broadcast as a placement; the
+hinge bit is kept), and breaking removes both halves of the door.
 
 ## Custom shaders
 
@@ -188,9 +194,11 @@ or `glslc -o shaders/voxel.frag.spv shaders/voxel.frag`) and it replaces the
 embedded one on the next launch. Valid files carry the SPIR-V magic; anything
 else is ignored with a warning and the built-in module stays. The voxel
 fragment shader's push-constant `params` carries `x` = alpha cutoff,
-`y` = shadows (the directional sun term) and `z` = soft shadows (ambient
-occlusion) — keep that layout if you rewrite it, or the toggles and glass
-alpha-test break.
+`y` = shadows (the directional sun term), `z` = soft shadows (the baked
+per-vertex light: room darkening and cast sun shadows ride in the `ao`
+attribute) and `w` = the texture layer of the sky sun billboard (drawn
+fullbright and fog-free) — keep that layout if you rewrite it, or the
+toggles, glass alpha-test and sun break.
 
 ## Interface textures
 
@@ -214,11 +222,17 @@ resolution, and the fog range and far plane follow `render_distance` instead
 of a fixed radius.
 
 Local worlds autosave into `worlds/slot1.dat` .. `worlds/slot7.dat` when you
-leave the world or quit the game (versioned binary, magic `CVKW`). Only the
-chunks that differ from freshly generated terrain are stored — pristine
-voxels stream back from the generator on load, so even a render distance of
-64 saves edits instead of gigabytes (older full-world files shrink to this
-on their next load-and-save). The seven-slot WORLDS menu loads a file
+leave the world or quit the game (versioned binary, magic `CVKW`). Version 2
+adds a terrain header — a kind byte (`0` flat, `1` seeded hills) plus the
+SplitMix64 hill seed — so pristine voxels regenerate identically after a
+reload; version 1 files (the old flat worlds) still load and decode as flat
+terrain. Only the chunks that differ from freshly generated terrain are
+stored — pristine voxels stream back from the generator on load, so even a
+render distance of 64 saves edits instead of gigabytes (older full-world
+files shrink to this on their next load-and-save). The seed also travels to
+LAN peers in the protocol's `Welcome` and `WorldReset` frames (protocol
+version 4), so every player regenerates the same hills from pristine chunks;
+`BlockEdit` frames carry the acting player's id for the arm-swing animation. The seven-slot WORLDS menu loads a file
 on entry or starts a fresh world when the slot is empty, and every slot that
 holds a save carries a DELETE button (a second click confirms). A client
 never writes the host's world. Both files are plain game data, not mod API.

@@ -19,9 +19,9 @@ use crate::vulkan::buffer::{host_coherent, GpuBuffer};
 use crate::vulkan::context::VkContext;
 use crate::vulkan::pipeline::{LineVertex, Pipelines, VoxelPushConstants};
 use crate::vulkan::swapchain::{create_render_pass, SurfaceFormats, SwapchainBundle};
-use crate::vulkan::texture::{TextureArray, UiTextures};
+use crate::vulkan::texture::{sun_layer, TextureArray, UiTextures};
 use crate::world::chunk::{world_to_chunk, CHUNK_SIZE_I32};
-use crate::world::mesher::{ChunkMeshData, VoxelVertex};
+use crate::world::mesher::{ChunkMeshData, VoxelVertex, SUN_DIR};
 use crate::world::raycast::RaycastHit;
 use crate::world::shape::{outline_edges, shape_boxes};
 use crate::world::CubicWorld;
@@ -84,6 +84,8 @@ pub struct VulkanRenderer {
     shadows: bool,
     soft_shadows: bool,
     sun_dir: Vec3,
+    /// Texture-array layer of the procedural sun disc (push-constant `params.w`).
+    sun_layer: u32,
     /// Chunk render distance: stretches the fog band and the far plane so the
     /// horizon always ends inside the fog instead of a clipped straight line.
     render_distance: i32,
@@ -258,7 +260,8 @@ impl VulkanRenderer {
             vsync: true,
             shadows: true,
             soft_shadows: true,
-            sun_dir: Vec3::new(0.56, 0.72, 0.41).normalize(),
+            sun_dir: SUN_DIR,
+            sun_layer: sun_layer(registry),
             render_distance: 5,
         })
     }
@@ -310,6 +313,12 @@ impl VulkanRenderer {
     /// plane is already fully fogged and the cut is invisible.
     fn far_plane(&self) -> f32 {
         self.fog_range().1 + 48.0
+    }
+
+    /// Public fog end (the sun billboard anchors just beyond it, inside the
+    /// far plane): the game places the sky quad with this.
+    pub fn fog_end(&self) -> f32 {
+        self.fog_range().1
     }
 
     /// The chunk render distance (2-64) the fog and far plane follow.
@@ -632,7 +641,7 @@ impl VulkanRenderer {
                     0.9,
                     if self.shadows { 1.0 } else { 0.0 },
                     if self.soft_shadows { 1.0 } else { 0.0 },
-                    0.0,
+                    self.sun_layer as f32,
                 ],
             };
             device.cmd_push_constants(cmd, pipes.voxel_layout, stages, 0, bytemuck::bytes_of(&pc));

@@ -1,5 +1,6 @@
 pub mod block;
 pub mod chunk;
+pub mod gen;
 pub mod mesher;
 pub mod raycast;
 pub mod save;
@@ -13,9 +14,10 @@ use glam::{IVec3, Vec3};
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::chunk::{
-    flat_terrain_block, world_to_chunk, world_to_local_coord, CubicChunk, SavedChunk, CHUNK_SIZE,
-    CHUNK_SIZE_I32, CHUNK_VOLUME,
+    world_to_chunk, world_to_local_coord, CubicChunk, SavedChunk, CHUNK_SIZE, CHUNK_SIZE_I32,
+    CHUNK_VOLUME,
 };
+use crate::world::gen::{surface_top, terrain_block, Terrain};
 
 pub const HORIZ_RADIUS: i32 = 5;
 pub const VERT_RADIUS: i32 = 3;
@@ -28,6 +30,9 @@ pub struct CubicWorld {
     /// Chunks outside this radius are neither streamed nor drawn, including
     /// chunks other players' LAN edits created far away.
     pub horiz_radius: i32,
+    /// Which generator rebuilds pristine chunks: flat (legacy/showcase) or
+    /// seeded hills. Persisted in the save file and synced through LAN Welcome.
+    pub terrain: Terrain,
     saved_edits: HashMap<IVec3, SavedChunk>,
     last_center: Option<IVec3>,
 }
@@ -39,6 +44,11 @@ impl CubicWorld {
             chunks: HashMap::new(),
             dirty: HashSet::new(),
             horiz_radius: HORIZ_RADIUS,
+            terrain: if with_showcase {
+                Terrain::Flat
+            } else {
+                Terrain::random()
+            },
             saved_edits: HashMap::new(),
             last_center: None,
         };
@@ -50,11 +60,23 @@ impl CubicWorld {
     }
 
     pub fn reset(&mut self, with_showcase: bool) -> Vec<IVec3> {
+        self.terrain = if with_showcase {
+            Terrain::Flat
+        } else {
+            Terrain::random()
+        };
+        self.reset_with_terrain(with_showcase, self.terrain)
+    }
+
+    /// Reset to an exact generator (the LAN client mirrors the host's seed from
+    /// `WorldReset`; `showcase` still stamps the showcase layout on top).
+    pub fn reset_with_terrain(&mut self, with_showcase: bool, terrain: Terrain) -> Vec<IVec3> {
         let removed: Vec<IVec3> = self.chunks.keys().copied().collect();
         self.chunks.clear();
         self.dirty.clear();
         self.saved_edits.clear();
         self.last_center = None;
+        self.terrain = terrain;
         self.stream_around(Vec3::new(0.0, 2.0, 0.0));
         if with_showcase {
             self.stamp_showcase();
@@ -62,12 +84,41 @@ impl CubicWorld {
         removed
     }
 
+    /// Adopt a generator received from the LAN host before its chunk sync
+    /// arrives. Idempotent: repeated `Welcome` frames carry the same terrain.
+    pub fn set_terrain(&mut self, terrain: Terrain) {
+        if self.terrain != terrain {
+            self.terrain = terrain;
+            // Regenerate anything already streamed with the new generator.
+            for chunk in self.chunks.values_mut() {
+                if !chunk.modified {
+                    *chunk = CubicChunk::generated(chunk.coord, terrain);
+                }
+            }
+            let stale: Vec<IVec3> = self
+                .chunks
+                .iter()
+                .filter(|(_, c)| !c.modified)
+                .map(|(&coord, _)| coord)
+                .collect();
+            for coord in stale {
+                self.dirty.insert(coord);
+            }
+        }
+    }
+
+    /// Generated top surface (`y` of the grass cell) at a world column, from
+    /// this world's terrain — the spawn-height helper.
+    pub fn surface_top(&self, x: i32, z: i32) -> i32 {
+        surface_top(self.terrain, x, z)
+    }
+
     pub fn get_or_create(&mut self, coord: IVec3) -> &mut CubicChunk {
         if !self.chunks.contains_key(&coord) {
             let chunk = if let Some(saved) = self.saved_edits.remove(&coord) {
                 CubicChunk::from_saved(coord, saved, &self.registry)
             } else {
-                CubicChunk::new_flat(coord)
+                CubicChunk::generated(coord, self.terrain)
             };
             self.chunks.insert(coord, chunk);
             self.dirty.insert(coord);
@@ -113,7 +164,7 @@ impl CubicWorld {
                 world_to_local_coord(pos.y),
                 world_to_local_coord(pos.z),
             ),
-            None => flat_terrain_block(pos.y),
+            None => terrain_block(self.terrain, pos.x, pos.y, pos.z),
         }
     }
 
@@ -139,7 +190,20 @@ impl CubicWorld {
     pub fn is_chunk_fully_opaque(&self, ccoord: IVec3) -> bool {
         match self.chunks.get(&ccoord) {
             Some(c) => c.is_fully_opaque(),
-            None => ccoord.y * CHUNK_SIZE_I32 + (CHUNK_SIZE_I32 - 1) <= 0,
+            None => {
+                // Unloaded: every cell of the cube must sit below the generated
+                // stone line (top - 4) of all 256 columns it covers.
+                let base_x = ccoord.x * CHUNK_SIZE_I32;
+                let base_y = ccoord.y * CHUNK_SIZE_I32;
+                let base_z = ccoord.z * CHUNK_SIZE_I32;
+                let mut min_top = i32::MAX;
+                for dz in 0..CHUNK_SIZE_I32 {
+                    for dx in 0..CHUNK_SIZE_I32 {
+                        min_top = min_top.min(surface_top(self.terrain, base_x + dx, base_z + dz));
+                    }
+                }
+                base_y + (CHUNK_SIZE_I32 - 1) <= min_top - 4
+            }
         }
     }
 
@@ -282,7 +346,7 @@ impl CubicWorld {
     /// save writes only real edits again.
     pub fn insert_saved(&mut self, coord: IVec3, saved: SavedChunk) {
         let mut chunk = CubicChunk::from_saved(coord, saved, &self.registry);
-        let generated = CubicChunk::new_flat(coord);
+        let generated = CubicChunk::generated(coord, self.terrain);
         if chunk.blocks == generated.blocks && chunk.data == generated.data {
             chunk.modified = false;
         }
@@ -478,5 +542,29 @@ mod tests {
             .is_empty());
         assert_eq!(world.get_block(IVec3::new(2, 512, 2)), BlockId::Lamp);
         assert!(world.chunks.contains_key(&IVec3::new(0, 32, 0)));
+    }
+
+    #[test]
+    fn hills_world_regenerates_pristine_chunks_and_matches_fallbacks() {
+        use crate::world::gen::Terrain;
+
+        let mut world = world();
+        world.reset_with_terrain(false, Terrain::Hills { seed: 7 });
+        let coord = IVec3::new(3, -1, 2);
+        let chunk = CubicChunk::generated(coord, world.terrain);
+        // A far unloaded column falls back to exactly the generated surface rule.
+        let (wx, wz) = (500, 500);
+        let top = world.surface_top(wx, wz);
+        assert!(
+            !world.is_loaded(IVec3::new(wx, 0, wz)),
+            "column stays unloaded"
+        );
+        assert_eq!(world.get_block(IVec3::new(wx, top, wz)), BlockId::Grass);
+        assert_eq!(world.get_block(IVec3::new(wx, top + 1, wz)), BlockId::Air);
+        assert_eq!(world.get_block(IVec3::new(wx, top - 4, wz)), BlockId::Stone);
+        // Streaming the same coordinate yields the identical generated cells.
+        let created = world.get_or_create(coord);
+        assert_eq!(created.blocks, chunk.blocks);
+        assert!(!created.modified, "fresh terrain is not an edit");
     }
 }

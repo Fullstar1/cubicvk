@@ -23,6 +23,9 @@ const STEP_HEIGHT: f32 = 0.5;
 const JUMP_SPEED: f32 = 8.9;
 const WALK_SPEED: f32 = 5.4;
 const SPRINT_SPEED: f32 = 8.4;
+/// LShift crouch: slower ground speed and a slightly lower camera.
+const CROUCH_SPEED: f32 = 2.9;
+const CROUCH_DROP: f32 = 0.22;
 const FLY_SPEED: f32 = 12.0;
 const FLY_FAST_SPEED: f32 = 22.0;
 
@@ -34,6 +37,8 @@ pub struct Player {
     pub pitch: f32,
     pub grounded: bool,
     pub flying: bool,
+    /// LShift held while grounded: the camera sits `CROUCH_DROP` lower.
+    pub crouching: bool,
     pub selected_slot: usize,
     coyote_timer: f32,
     jump_buffer: f32,
@@ -55,6 +60,7 @@ impl Player {
             pitch: -0.1,
             grounded: true,
             flying: false,
+            crouching: false,
             selected_slot: 0,
             coyote_timer: 0.0,
             jump_buffer: 0.0,
@@ -63,7 +69,8 @@ impl Player {
     }
 
     pub fn eye_pos(&self) -> Vec3 {
-        self.pos + Vec3::new(0.0, EYE_HEIGHT, 0.0)
+        let drop = if self.crouching { CROUCH_DROP } else { 0.0 };
+        self.pos + Vec3::new(0.0, EYE_HEIGHT - drop, 0.0)
     }
 
     /// Project a world point to physical pixels through this camera's Vulkan
@@ -347,6 +354,7 @@ impl Player {
         let ctrl = keys.contains(&KeyCode::ControlLeft) || keys.contains(&KeyCode::ControlRight);
 
         if self.flying {
+            self.crouching = false;
             let speed = if ctrl { FLY_FAST_SPEED } else { FLY_SPEED };
             let vert = (if keys.contains(&KeyCode::Space) {
                 1.0
@@ -359,8 +367,12 @@ impl Player {
             self.vel.y += (vert * speed * 0.85 - self.vel.y) * blend;
             self.grounded = false;
         } else {
-            let speed = if shift && fwd > 0.0 {
+            // LCtrl sprints forward; LShift crouches (camera lower, slower walk).
+            self.crouching = self.grounded && shift;
+            let speed = if ctrl && fwd > 0.0 {
                 SPRINT_SPEED
+            } else if self.crouching {
+                CROUCH_SPEED
             } else {
                 WALK_SPEED
             };
@@ -469,6 +481,7 @@ mod tests {
 
     fn world_with_ground(cells: &[IVec3]) -> CubicWorld {
         let mut world = CubicWorld::new(false, Arc::new(BlockRegistry::builtin()));
+        world.reset_with_terrain(false, crate::world::gen::Terrain::Flat);
         for &cell in cells {
             world.set_block(cell, BlockId::Grass, false);
         }

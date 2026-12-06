@@ -206,6 +206,8 @@ pub fn build_hand_mesh(
     layers: [u32; 3],
     shape: BlockShape,
     data: u8,
+    // Swing phase in [0, 1]: 0 and 1 rest, 0.5 is the mid-swing pose.
+    swing: f32,
     out: &mut Vec<VoxelVertex>,
 ) -> (u32, u32) {
     let forward = if look_dir.length_squared() < 1e-6 {
@@ -223,7 +225,10 @@ pub fn build_hand_mesh(
     };
     let up = right.cross(forward);
     let back = -forward; // FACES' local +Z; (right, up, back) stays right-handed
-    let center = cam_pos + forward * 0.55 + right * 0.30 - up * 0.24;
+                         // Simple break/place swing: the hand pumps toward the block and dips.
+    let pump = (swing.clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+    let center =
+        cam_pos + forward * (0.55 + pump * 0.17) + right * 0.30 - up * (0.24 + pump * 0.10);
     let h = 0.14; // 0.28 m cube
     let start = u32::try_from(out.len()).expect("vertex count fits in u32");
     for box_ in shape_boxes(shape, data).into_iter().flatten() {
@@ -413,6 +418,7 @@ mod tests {
             layers,
             BlockShape::Cube,
             0,
+            0.0,
             &mut mesh,
         );
         // FACES order: +Y, -Y, +X, -X, +Z, -Z — six vertices per face.

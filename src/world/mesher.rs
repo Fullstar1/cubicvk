@@ -1,8 +1,10 @@
 //! Face-culled cubic chunk mesher with cross-chunk 4-neighbor baked Ambient Occlusion
 //! and AO-symmetric quad diagonal flipping.
 
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
-use glam::IVec3;
+use glam::{IVec3, Vec3};
 
 use crate::prototype::{BlockPrototype, BlockRegistry, BlockShape};
 use crate::world::block::{connected_edge_mask, BlockId};
@@ -90,6 +92,76 @@ pub(crate) const FACES: [FaceDef; 6] = [
 ];
 
 const AO_CURVE: [f32; 4] = [0.46, 0.67, 0.84, 1.0];
+
+/// Direction of the sun (unit length): baked into every vertex as a shadow
+/// test toward this vector, and drawn as the sky billboard's anchor. The
+/// fragment shader normalises its own copy from the push constants.
+pub const SUN_DIR: Vec3 = Vec3::new(0.56, 0.72, 0.41);
+
+/// Baked face light in `[0, 1]` for the air cell in front of a face: how open
+/// the cell is to the sky in six directions (rooms away from any opening go
+/// dark) multiplied by whether the sun reaches it (real cast shadows).
+fn baked_light<F>(registry: &BlockRegistry, sample: &F, sun: Vec3, cell: IVec3) -> f32
+where
+    F: Fn(IVec3) -> BlockId,
+{
+    const OPEN_STEPS: i32 = 8;
+    const SUN_STEPS: i32 = 28;
+    let dirs = [
+        IVec3::X,
+        -IVec3::X,
+        IVec3::Y,
+        -IVec3::Y,
+        IVec3::Z,
+        -IVec3::Z,
+    ];
+    let mut clearance = 0;
+    for dir in dirs {
+        for step in 1..=OPEN_STEPS {
+            if registry.is_opaque(sample(cell + dir * step)) {
+                break;
+            }
+            clearance = clearance.max(step);
+        }
+    }
+    let open = clearance as f32 / OPEN_STEPS as f32;
+    let mut point = cell.as_vec3() + Vec3::splat(0.5);
+    let mut sunlit = true;
+    for _ in 0..SUN_STEPS {
+        point += sun;
+        let q = IVec3::new(
+            point.x.floor() as i32,
+            point.y.floor() as i32,
+            point.z.floor() as i32,
+        );
+        if registry.is_opaque(sample(q)) {
+            sunlit = false;
+            break;
+        }
+    }
+    let ambient = 0.22 + 0.78 * open.powf(1.3);
+    (ambient * if sunlit { 1.0 } else { 0.35 }).clamp(0.0, 1.0)
+}
+
+/// Memoised [`baked_light`] keyed by the sampled air cell (six faces of one
+/// cell share one result).
+fn cached_light<F>(
+    registry: &BlockRegistry,
+    cache: &mut HashMap<IVec3, f32>,
+    sample: &F,
+    sun: Vec3,
+    cell: IVec3,
+) -> f32
+where
+    F: Fn(IVec3) -> BlockId,
+{
+    if let Some(&known) = cache.get(&cell) {
+        return known;
+    }
+    let light = baked_light(registry, sample, sun, cell);
+    cache.insert(cell, light);
+    light
+}
 
 /// Geometry-aware ambient-occlusion occluder test: does opaque geometry contain
 /// this world-space point? Full cubes fill their cell; slabs and stairs only
@@ -228,6 +300,8 @@ where
     }
 
     let base = chunk.coord * CHUNK_SIZE_I32;
+    let sun = SUN_DIR.normalize();
+    let mut light_cache: HashMap<IVec3, f32> = HashMap::new();
     let get = |lx: i32, ly: i32, lz: i32| -> BlockId {
         if (0..CHUNK_SIZE_I32).contains(&lx)
             && (0..CHUNK_SIZE_I32).contains(&ly)
@@ -285,6 +359,9 @@ where
                         (lx, ly, lz),
                         &get,
                         &get_data,
+                        &sample_world,
+                        &mut light_cache,
+                        sun,
                         verts,
                         indices,
                     );
@@ -333,6 +410,14 @@ where
                     let packed_face = (fi + if is_emissive { 8 } else { 0 }) as f32;
                     let base_v = verts.len() as u32;
                     let mut ao_levels = [3usize; 4];
+                    // The air cell this face opens into carries the baked
+                    // room-darkness and sun-shadow factor for the whole quad.
+                    let air_cell = base + IVec3::new(lx + nx, ly + ny, lz + nz);
+                    let light = if is_emissive {
+                        1.0
+                    } else {
+                        cached_light(registry, &mut light_cache, &sample_world, sun, air_cell)
+                    };
 
                     for c in 0..4 {
                         let corner = face.corners[c];
@@ -364,7 +449,7 @@ where
                             uv: face.uvs[c],
                             layer,
                             packed_face,
-                            ao: AO_CURVE[ao],
+                            ao: AO_CURVE[ao] * light,
                         });
                     }
 
@@ -459,7 +544,7 @@ pub(crate) fn face_uv(
 /// interior faces always emit. Corners get the same geometry-aware AO as full
 /// cubes, so partial blocks shade like everything around them.
 #[allow(clippy::too_many_arguments)]
-fn emit_partial_cell<F, O>(
+fn emit_partial_cell<F, O, S>(
     registry: &BlockRegistry,
     prototype: &BlockPrototype,
     data: u8,
@@ -468,16 +553,21 @@ fn emit_partial_cell<F, O>(
     local: (i32, i32, i32),
     get: &F,
     get_data: &O,
+    sample_world: &S,
+    light_cache: &mut HashMap<IVec3, f32>,
+    sun: Vec3,
     verts: &mut Vec<VoxelVertex>,
     indices: &mut Vec<u32>,
 ) where
     F: Fn(i32, i32, i32) -> BlockId,
     O: Fn(i32, i32, i32) -> Option<u8>,
+    S: Fn(IVec3) -> BlockId,
 {
     let (lx, ly, lz) = local;
     let eps = 1e-4;
     for box_ in shape_boxes(prototype.shape, data).into_iter().flatten() {
         for (fi, face) in FACES.iter().enumerate() {
+            let [nx, ny, nz] = face.normal;
             let axis = match fi {
                 2 | 3 => 0,
                 0 | 1 => 1,
@@ -490,7 +580,6 @@ fn emit_partial_cell<F, O>(
                 box_.min[axis] <= eps
             };
             if on_boundary {
-                let [nx, ny, nz] = face.normal;
                 let neighbor = get(lx + nx, ly + ny, lz + nz);
                 if face_hidden_by(
                     registry,
@@ -506,6 +595,18 @@ fn emit_partial_cell<F, O>(
             let layer = prototype.face_layer(fi) as f32;
             let base_v = verts.len() as u32;
             let mut ao_levels = [3usize; 4];
+            // Light samples the cell the face opens into (or this cell for
+            // interior faces), exactly like full-cube faces.
+            let air_cell = if on_boundary {
+                base + IVec3::new(lx + nx, ly + ny, lz + nz)
+            } else {
+                base + IVec3::new(lx, ly, lz)
+            };
+            let light = if prototype.emissive {
+                1.0
+            } else {
+                cached_light(registry, light_cache, sample_world, sun, air_cell)
+            };
             for c in 0..4 {
                 let corner = face.corners[c];
                 let px = if corner[0] == 1 {
@@ -542,7 +643,7 @@ fn emit_partial_cell<F, O>(
                     uv: face_uv(face, c, corner, [px, py, pz]),
                     layer,
                     packed_face,
-                    ao: AO_CURVE[ao],
+                    ao: AO_CURVE[ao] * light,
                 });
             }
             // Flip the diagonal to prevent AO interpolation anisotropy (uniform AO
@@ -574,6 +675,49 @@ fn emit_partial_cell<F, O>(
 mod tests {
     use super::*;
     use crate::world::chunk::flat_terrain_block;
+
+    #[test]
+    fn baked_light_prefers_open_sky_and_lets_glass_through() {
+        let registry = BlockRegistry::builtin();
+        let sun = SUN_DIR.normalize();
+
+        let open = |_p: IVec3| BlockId::Air;
+        let sky = baked_light(&registry, &open, sun, IVec3::ZERO);
+        assert!(sky > 0.9, "open sky stays bright: {sky}");
+
+        // Sealed on all six sides at step one: a room far from any opening.
+        let sealed = |p: IVec3| {
+            if p == IVec3::ZERO {
+                BlockId::Air
+            } else {
+                BlockId::Stone
+            }
+        };
+        let room = baked_light(&registry, &sealed, sun, IVec3::ZERO);
+        assert!(room < 0.1, "a sealed cell goes dark: {room}");
+
+        // Glass is transparent for both the openness and the sun test.
+        let glazed = |p: IVec3| {
+            if p == IVec3::ZERO {
+                BlockId::Air
+            } else {
+                BlockId::Glass
+            }
+        };
+        let window = baked_light(&registry, &glazed, sun, IVec3::ZERO);
+        assert!(window > 0.8, "glass does not block the light: {window}");
+
+        // A roof one cell up shadows the ground without closing the sides.
+        let roofed = |p: IVec3| {
+            if p.y >= 1 {
+                BlockId::Stone
+            } else {
+                BlockId::Air
+            }
+        };
+        let shade = baked_light(&registry, &roofed, sun, IVec3::ZERO);
+        assert!(shade < sky * 0.6, "the roof casts a shadow: {shade}");
+    }
 
     #[test]
     fn partial_faces_crop_the_texture_instead_of_stretching() {

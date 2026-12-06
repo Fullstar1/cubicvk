@@ -15,7 +15,9 @@ use crate::world::chunk::CHUNK_VOLUME;
 /// Bumped whenever the wire format changes; mismatched peers are rejected on hello.
 /// v2 adds the per-block `data` byte (slab/stair/log state) to edits and chunk data.
 /// v3 adds `PlayerInfo::held` (the block in hand) and the `HostLeft` kick.
-pub const PROTOCOL_VERSION: u16 = 3;
+/// v4 syncs procedural terrain (`terrain` + `seed` on `Welcome`/`WorldReset`) and
+/// records which player made a `BlockEdit` so peers can animate their arm swing.
+pub const PROTOCOL_VERSION: u16 = 4;
 /// TCP port a host listens on when the player does not choose one.
 pub const DEFAULT_PORT: u16 = 7777;
 /// UDP port a host answers LAN discovery probes on.
@@ -98,10 +100,14 @@ pub enum Message {
         registry_hash: u64,
     },
     /// Host -> client: accepted; chunk data and `SyncDone` follow.
+    /// `terrain`/`seed` describe the generator (`world::gen::Terrain` wire
+    /// form) so pristine chunks rebuild identically on the joining client.
     Welcome {
         your_id: u8,
         showcase: bool,
         players: Vec<(u8, String)>,
+        terrain: u8,
+        seed: u64,
     },
     /// Host -> client, then the connection is closed.
     Reject {
@@ -126,12 +132,14 @@ pub enum Message {
         id: BlockId,
         data: u8,
     },
-    /// Host -> everyone: authoritative edit.
+    /// Host -> everyone: authoritative edit. `player` is the acting player's
+    /// id (the host itself is `0`), used to animate their arm swing.
     BlockEdit {
         pos: IVec3,
         id: BlockId,
         data: u8,
         flash: bool,
+        player: u8,
     },
     /// Host -> one client, part of the join sync.
     ChunkData {
@@ -141,9 +149,12 @@ pub enum Message {
     },
     /// Host -> one client: the join sync is complete.
     SyncDone,
-    /// Host -> everyone: the world was reset (showcase or flat).
+    /// Host -> everyone: the world was reset. `terrain`/`seed` carry the new
+    /// generator (see `Welcome`), so clients rebuild the same pristine chunks.
     WorldReset {
         showcase: bool,
+        terrain: u8,
+        seed: u64,
     },
     /// Client -> host: ask for a world reset.
     ResetRequest,
@@ -189,6 +200,8 @@ impl Message {
                 your_id,
                 showcase,
                 players,
+                terrain,
+                seed,
             } => {
                 w.u8(*your_id);
                 w.bool(*showcase);
@@ -197,6 +210,8 @@ impl Message {
                     w.u8(*id);
                     w.text(name);
                 }
+                w.u8(*terrain);
+                w.u64(*seed);
             }
             Self::Reject { reason } => w.text(reason),
             Self::PlayerJoin { id, name } => {
@@ -221,11 +236,13 @@ impl Message {
                 id,
                 data,
                 flash,
+                player,
             } => {
                 w.ivec3(*pos);
                 w.u16(id.0);
                 w.u8(*data);
                 w.bool(*flash);
+                w.u8(*player);
             }
             Self::ChunkData {
                 coord,
@@ -242,7 +259,15 @@ impl Message {
                 }
             }
             Self::SyncDone => {}
-            Self::WorldReset { showcase } => w.bool(*showcase),
+            Self::WorldReset {
+                showcase,
+                terrain,
+                seed,
+            } => {
+                w.bool(*showcase);
+                w.u8(*terrain);
+                w.u64(*seed);
+            }
             Self::ResetRequest => {}
             Self::HostLeft => {}
         }
@@ -277,10 +302,14 @@ impl Message {
                     let name = r.text()?;
                     players.push((id, name));
                 }
+                let terrain = r.u8()?;
+                let seed = r.u64()?;
                 Self::Welcome {
                     your_id,
                     showcase,
                     players,
+                    terrain,
+                    seed,
                 }
             }
             MessageKind::Reject => Self::Reject { reason: r.text()? },
@@ -308,6 +337,7 @@ impl Message {
                 id: BlockId(r.u16()?),
                 data: r.u8()?,
                 flash: r.bool()?,
+                player: r.u8()?,
             },
             MessageKind::ChunkData => {
                 let coord = r.ivec3()?;
@@ -333,7 +363,13 @@ impl Message {
             MessageKind::SyncDone => Self::SyncDone,
             MessageKind::WorldReset => {
                 let showcase = r.bool()?;
-                Self::WorldReset { showcase }
+                let terrain = r.u8()?;
+                let seed = r.u64()?;
+                Self::WorldReset {
+                    showcase,
+                    terrain,
+                    seed,
+                }
             }
             MessageKind::ResetRequest => Self::ResetRequest,
             MessageKind::HostLeft => Self::HostLeft,
@@ -582,6 +618,8 @@ mod tests {
             your_id: 3,
             showcase: true,
             players: vec![(0, "host".to_owned()), (3, "me".to_owned())],
+            terrain: 1,
+            seed: 0xDEAD_BEEF_CAFE_F00D,
         });
         round_trip(Message::Reject {
             reason: "different blocks or mods loaded".to_owned(),
@@ -630,6 +668,7 @@ mod tests {
             id: BlockId(0),
             data: 0b1011,
             flash: true,
+            player: 2,
         });
         round_trip(Message::ChunkData {
             coord: IVec3::new(1, -2, 3),
@@ -637,7 +676,11 @@ mod tests {
             data: (0..CHUNK_VOLUME).map(|i| i as u8).collect(),
         });
         round_trip(Message::SyncDone);
-        round_trip(Message::WorldReset { showcase: false });
+        round_trip(Message::WorldReset {
+            showcase: false,
+            terrain: 1,
+            seed: 42,
+        });
         round_trip(Message::ResetRequest);
     }
 

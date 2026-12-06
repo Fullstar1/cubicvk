@@ -102,6 +102,11 @@ fn resize_nearest_16(rgba: &[u8], width: u32, height: u32) -> [u8; 1024] {
     out
 }
 
+/// Array layer of the procedural sun disc: right after the player skins.
+pub fn sun_layer(registry: &BlockRegistry) -> u32 {
+    registry.texture_layer_count() + PLAYER_LAYER_COUNT
+}
+
 impl TextureArray {
     pub fn create_procedural(
         ctx: &VkContext,
@@ -109,8 +114,9 @@ impl TextureArray {
         ui: &UiTextures,
     ) -> Result<Self> {
         // Block layers first, then the procedural player skins for LAN
-        // multiplayer, then the optional interface textures.
-        let layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT + ui.layer_count();
+        // multiplayer, then the sky sun disc, then the optional interface
+        // textures.
+        let layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT + 1 + ui.layer_count();
         let max_layers = unsafe {
             ctx.instance
                 .get_physical_device_properties(ctx.physical_device)
@@ -121,7 +127,7 @@ impl TextureArray {
             bail!("{layers} block texture layers requested, GPU supports {max_layers}");
         }
         let pixels = generate_pixels(registry, ui);
-        let base = registry.texture_layer_count() + PLAYER_LAYER_COUNT;
+        let base = registry.texture_layer_count() + PLAYER_LAYER_COUNT + 1;
         let ui_panel = ui.panel.map(|_| base);
         let ui_button = ui.button.map(|_| base + u32::from(ui.panel.is_some()));
         let staging = GpuBuffer::new(
@@ -291,7 +297,7 @@ fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, r: f32, g: f32, b: f32, a: f3
 }
 
 fn generate_pixels(registry: &BlockRegistry, ui: &UiTextures) -> Vec<u8> {
-    let total_layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT + ui.layer_count();
+    let total_layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT + 1 + ui.layer_count();
     let mut buf = vec![0u8; (TEX_SIZE * TEX_SIZE * total_layers * 4) as usize];
 
     // Layer 2: Dirt
@@ -604,8 +610,32 @@ fn generate_pixels(registry: &BlockRegistry, ui: &UiTextures) -> Vec<u8> {
 
     paint_skin_layers(&mut buf, registry.texture_layer_count());
 
+    // The sky sun: a warm disc the renderer draws as a fog-free billboard
+    // through the voxel pipeline (its layer index travels in push-constant w).
+    let sun_layer = registry.texture_layer_count() + PLAYER_LAYER_COUNT;
+    for y in 0..TEX_SIZE {
+        for x in 0..TEX_SIZE {
+            let dx = x as f32 - 7.5;
+            let dy = y as f32 - 7.5;
+            let radius = (dx * dx + dy * dy).sqrt() / 7.5;
+            if radius > 1.0 {
+                continue;
+            }
+            put(
+                &mut buf,
+                sun_layer,
+                x,
+                y,
+                255.0,
+                252.0 - radius * 60.0,
+                170.0 - radius * 95.0,
+                255.0,
+            );
+        }
+    }
+
     // Optional interface textures: panel first, then button.
-    let base = registry.texture_layer_count() + PLAYER_LAYER_COUNT;
+    let base = registry.texture_layer_count() + PLAYER_LAYER_COUNT + 1;
     if let Some(px) = &ui.panel {
         let at = base as usize * 1024;
         buf[at..at + 1024].copy_from_slice(px);
@@ -679,7 +709,7 @@ mod tests {
         let pixels = generate_pixels(&registry, &UiTextures::default());
         assert_eq!(
             pixels.len(),
-            (16 * 16 * (BUILTIN_TEX_LAYER_COUNT + PLAYER_LAYER_COUNT) * 4) as usize
+            (16 * 16 * (BUILTIN_TEX_LAYER_COUNT + PLAYER_LAYER_COUNT + 1) * 4) as usize
         );
         assert_eq!(pixels[(9 * 256 * 4) + 3], 255); // framed glass edge
     }
@@ -691,7 +721,7 @@ mod tests {
         let pixels = generate_pixels(&registry, &UiTextures::default());
         assert_eq!(
             pixels.len(),
-            (16 * 16 * (registry.texture_layer_count() + PLAYER_LAYER_COUNT) * 4) as usize
+            (16 * 16 * (registry.texture_layer_count() + PLAYER_LAYER_COUNT + 1) * 4) as usize
         );
 
         let bricks = registry.id("copperworks:copper_bricks").unwrap();

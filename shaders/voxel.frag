@@ -6,7 +6,7 @@ layout(push_constant) uniform PushConstants {
     mat4 view_proj;
     vec4 cam_pos_fog_start;
     vec4 sun_dir_fog_end;
-    vec4 params; // x = alpha_cutoff
+    vec4 params; // x = alpha_cutoff, y = sun term, z = baked light, w = sun layer
 } pc;
 
 layout(location = 0) in vec2 in_uv;
@@ -32,6 +32,13 @@ void main() {
     vec4 albedo = texture(u_textures, vec3(uv, floor(in_layer + 0.5)));
     if (albedo.a < pc.params.x) {
         discard;
+    }
+
+    // params.w = sun-disc layer: the sky billboard is fullbright and never
+    // fogged, no matter how far past the fog band it is anchored.
+    if (abs(in_layer - pc.params.w) < 0.5) {
+        out_color = vec4(albedo.rgb, albedo.a);
+        return;
     }
 
     int fi = clamp(int(floor(in_face + 0.5)), 0, 5);

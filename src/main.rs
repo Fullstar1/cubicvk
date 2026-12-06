@@ -32,11 +32,15 @@ use crate::player::{Player, EYE_HEIGHT, REACH_DISTANCE};
 use crate::player_model::{build_hand_mesh, build_player_mesh, lagged_body_yaw, skin_layers, Pose};
 use crate::prototype::{BlockRegistry, BlockShape};
 use crate::ui::{build_ui, UiAction, UiFrame, UiModel, UiScreen};
+use crate::vulkan::texture::sun_layer;
 use crate::vulkan::VulkanRenderer;
+use crate::world::block::BlockId;
 use crate::world::chunk::world_to_chunk;
 use crate::world::mesher::{mesh_cubic_chunk, VoxelVertex};
 use crate::world::raycast::{raycast_voxel, RaycastHit};
-use crate::world::shape::{break_result, placement_for, representative_data, DOOR_OPEN};
+use crate::world::shape::{
+    break_result, door_upper_pair, placement_for, representative_data, DOOR_OPEN, DOOR_UPPER,
+};
 use crate::world::CubicWorld;
 
 /// Fixed simulation tick. Rendering runs at the display rate and interpolates between ticks.
@@ -45,6 +49,10 @@ const FIXED_DT: f32 = 1.0 / 60.0;
 const MESH_BUDGET_PER_FRAME: Duration = Duration::from_micros(3000);
 /// Remote bodies only start turning once the head leads them by this much (15°).
 const BODY_DEAD_ZONE: f32 = std::f32::consts::PI / 12.0;
+/// Duration of the first-person hand swing after a break or place.
+const HAND_SWING_TIME: f32 = 0.26;
+/// Duration of the remote arm-swing played when another player edits.
+const REMOTE_SWING_TIME: f32 = 0.30;
 
 struct App {
     // Declared BEFORE `window` so Vulkan destroys the swapchain & surface while the window is alive.
@@ -82,6 +90,10 @@ struct App {
     lan_time: f32,
     /// Remote players' body yaw; the head leads, the body follows past a dead zone.
     remote_body_yaw: HashMap<u8, f32>,
+    /// Seconds left of the first-person hand swing (break/place feedback).
+    hand_swing: f32,
+    /// Remote player id -> seconds left of their interaction arm swing.
+    remote_swing: HashMap<u8, f32>,
     last_frame: Instant,
     accum: f32,
     fps_frames: u32,
@@ -129,6 +141,8 @@ impl App {
             pending_delete: None,
             lan_time: 0.0,
             remote_body_yaw: HashMap::new(),
+            hand_swing: 0.0,
+            remote_swing: HashMap::new(),
             last_frame: Instant::now(),
             accum: 0.0,
             fps_frames: 0,
@@ -166,6 +180,15 @@ impl App {
         self.prev_pos = self.player.pos;
         self.last_frame = Instant::now();
         self.set_cursor_lock(true);
+    }
+
+    /// Stand the player on the generated surface of the current terrain
+    /// (spawn heights differ per hill; flat worlds keep the old y = 1.01).
+    fn respawn_on_surface(&mut self) {
+        let x = self.player.pos.x.floor() as i32;
+        let z = self.player.pos.z.floor() as i32;
+        let top = self.world.surface_top(x, z);
+        self.player.pos.y = top as f32 + 1.01;
     }
 
     fn ui_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
@@ -251,6 +274,7 @@ impl App {
                 {
                     Ok(()) => {
                         self.active_slot = None;
+                        self.respawn_on_surface();
                         self.resume_playing();
                     }
                     Err(err) => self.lan.status = format!("Connect failed: {err:#}"),
@@ -373,8 +397,9 @@ impl App {
                     return;
                 }
             }
+            self.respawn_on_surface();
         } else {
-            // An empty slot boots a brand-new flat world.
+            // An empty slot boots a brand-new world (seeded hills).
             self.reset_world();
         }
         self.active_slot = Some(slot);
@@ -487,14 +512,37 @@ impl App {
         if (id, data) == (current, current_data) {
             return;
         }
-        let touched = self.world.set_block_data(hit.block, id, data, true);
+        let mut writes = vec![(hit.block, id, data)];
+        // A two-tall door loses its partner half in the same swing.
+        if current == BlockId::Door && id == BlockId::Air {
+            let partner = if current_data & DOOR_UPPER != 0 {
+                hit.block - IVec3::Y
+            } else {
+                hit.block + IVec3::Y
+            };
+            if self.world.get_block(partner) == BlockId::Door {
+                writes.push((partner, BlockId::Air, 0));
+            }
+        }
+        let mut touched = Vec::new();
+        for (pos, write_id, write_data) in &writes {
+            touched.extend(
+                self.world
+                    .set_block_data(*pos, *write_id, *write_data, true),
+            );
+        }
         if !touched.is_empty() {
+            self.hand_swing = HAND_SWING_TIME;
             self.remesh_edit(&touched);
             self.update_raycast();
-            if self.lan.is_hosting() {
-                self.lan.broadcast_local_edit(hit.block, id, data, true);
-            } else if self.lan.is_connected() {
-                self.lan.request_edit(&mut self.world, hit.block, id, data);
+            for (pos, write_id, write_data) in &writes {
+                if self.lan.is_hosting() {
+                    self.lan
+                        .broadcast_local_edit(*pos, *write_id, *write_data, true);
+                } else if self.lan.is_connected() {
+                    self.lan
+                        .request_edit(&mut self.world, *pos, *write_id, *write_data);
+                }
             }
         }
     }
@@ -509,15 +557,39 @@ impl App {
         if self.registry.get(current).shape == BlockShape::Door {
             let old = self.world.get_data(hit.block);
             let new = old ^ DOOR_OPEN;
-            let touched = self.world.set_block_data(hit.block, current, new, true);
+            // The upper and lower leaf of a two-tall door swing together.
+            let mut writes = vec![(hit.block, current, new)];
+            let partner = if old & DOOR_UPPER != 0 {
+                Some(hit.block - IVec3::Y)
+            } else {
+                let upper = hit.block + IVec3::Y;
+                (self.world.get_block(upper) == BlockId::Door).then_some(upper)
+            };
+            if let Some(upper) = partner {
+                if self.world.get_block(upper) == BlockId::Door {
+                    let upper_data = self.world.get_data(upper) ^ DOOR_OPEN;
+                    writes.push((upper, BlockId::Door, upper_data));
+                }
+            }
+            let mut touched = Vec::new();
+            for (pos, write_id, write_data) in &writes {
+                touched.extend(
+                    self.world
+                        .set_block_data(*pos, *write_id, *write_data, true),
+                );
+            }
             if !touched.is_empty() {
+                self.hand_swing = HAND_SWING_TIME;
                 self.remesh_edit(&touched);
                 self.update_raycast();
-                if self.lan.is_hosting() {
-                    self.lan.broadcast_local_edit(hit.block, current, new, true);
-                } else if self.lan.is_connected() {
-                    self.lan
-                        .request_edit(&mut self.world, hit.block, current, new);
+                for (pos, write_id, write_data) in &writes {
+                    if self.lan.is_hosting() {
+                        self.lan
+                            .broadcast_local_edit(*pos, *write_id, *write_data, true);
+                    } else if self.lan.is_connected() {
+                        self.lan
+                            .request_edit(&mut self.world, *pos, *write_id, *write_data);
+                    }
                 }
             }
             return;
@@ -529,18 +601,40 @@ impl App {
         else {
             return;
         };
-        if self.player.overlaps_block(target) {
+        let mut writes = vec![(target, selected, data)];
+        // A door takes two cells: the leaf plus its upper half (refused when
+        // the cell above is occupied).
+        if self.registry.get(selected).shape == BlockShape::Door {
+            let Some((upper, upper_data)) = door_upper_pair(&self.world, target, data) else {
+                return;
+            };
+            writes.push((upper, selected, upper_data));
+        }
+        if writes
+            .iter()
+            .any(|(pos, _, _)| self.player.overlaps_block(*pos))
+        {
             return;
         }
-        let touched = self.world.set_block_data(target, selected, data, true);
+        let mut touched = Vec::new();
+        for (pos, write_id, write_data) in &writes {
+            touched.extend(
+                self.world
+                    .set_block_data(*pos, *write_id, *write_data, true),
+            );
+        }
         if !touched.is_empty() {
+            self.hand_swing = HAND_SWING_TIME;
             self.remesh_edit(&touched);
             self.update_raycast();
-            if self.lan.is_hosting() {
-                self.lan.broadcast_local_edit(target, selected, data, true);
-            } else if self.lan.is_connected() {
-                self.lan
-                    .request_edit(&mut self.world, target, selected, data);
+            for (pos, write_id, write_data) in &writes {
+                if self.lan.is_hosting() {
+                    self.lan
+                        .broadcast_local_edit(*pos, *write_id, *write_data, true);
+                } else if self.lan.is_connected() {
+                    self.lan
+                        .request_edit(&mut self.world, *pos, *write_id, *write_data);
+                }
             }
         }
     }
@@ -562,10 +656,12 @@ impl App {
             }
         }
         self.player = Player::new();
+        self.respawn_on_surface();
         self.prev_pos = self.player.pos;
         self.flush_dirty_chunks(usize::MAX, Duration::from_secs(2));
         if self.lan.is_hosting() {
-            self.lan.broadcast_world_reset(false);
+            let terrain = self.world.terrain;
+            self.lan.broadcast_world_reset(false, terrain);
         } else if self.lan.is_connected() {
             self.lan.request_reset();
         }
@@ -631,6 +727,11 @@ impl App {
                 self.player.step(FIXED_DT, &self.keys, &self.world);
             }
             self.lan_time += FIXED_DT;
+            self.hand_swing = (self.hand_swing - FIXED_DT).max(0.0);
+            self.remote_swing.retain(|_, seconds| {
+                *seconds -= FIXED_DT;
+                *seconds > 0.0
+            });
             // LAN: the host keeps ticking even while its menu is open.
             let held = self.player.selected_block(&self.registry).0;
             if self.lan.is_hosting() {
@@ -642,6 +743,9 @@ impl App {
                     held,
                 );
                 let _departed = self.lan.tick_host(&mut self.world);
+                for id in self.lan.drain_host_actions() {
+                    self.remote_swing.insert(id, REMOTE_SWING_TIME);
+                }
             } else if self.lan.is_connected() {
                 let local = PlayerInfo {
                     id: self.lan.your_id(),
@@ -652,6 +756,9 @@ impl App {
                     held,
                 };
                 let events = self.lan.tick_client(&mut self.world, &local);
+                for id in &events.acted {
+                    self.remote_swing.insert(*id, REMOTE_SWING_TIME);
+                }
                 if events.host_left || events.disconnected {
                     // The host leaving (or a dead socket) kicks the client out
                     // of the world back to the main menu.
@@ -708,7 +815,12 @@ impl App {
         for info in remotes {
             let start = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
             let skin = skin_layers(block_layers, info.id);
-            let swing = if info.moving() {
+            let interact = self.remote_swing.get(&info.id).copied().unwrap_or(0.0);
+            let swing = if interact > 0.0 {
+                // They just broke or placed a block: one big arm pump.
+                let phase = 1.0 - interact / REMOTE_SWING_TIME;
+                (phase * std::f32::consts::PI).sin() * 1.2
+            } else if info.moving() {
                 (self.lan_time * 4.0).sin()
             } else {
                 0.0
@@ -745,15 +857,58 @@ impl App {
                 proto.face_layer(1),
                 proto.face_layer(2),
             ];
+            let phase = 1.0 - self.hand_swing / HAND_SWING_TIME;
             let (start, len) = build_hand_mesh(
                 view.eye_pos(),
                 view.look_dir(),
                 layers,
                 proto.shape,
                 representative_data(proto.shape),
+                phase,
                 &mut remote_vertices,
             );
             remote_ranges.push((start, len));
+        }
+        // The sun: a far billboard through the opaque voxel pipeline, anchored
+        // just past the fog end (behind every terrain face, inside the far
+        // plane). The shader exempts its texture layer from fog and lighting.
+        if let Some(renderer) = self.renderer.as_ref() {
+            let distance = renderer.fog_end() + 24.0;
+            let anchor = view.eye_pos() + crate::world::mesher::SUN_DIR * distance;
+            let fwd = view.look_dir();
+            let right = {
+                let r = fwd.cross(Vec3::Y);
+                if r.length_squared() < 1e-6 {
+                    Vec3::X
+                } else {
+                    r.normalize()
+                }
+            };
+            let up = right.cross(fwd);
+            let half = distance * 0.035;
+            let layer = sun_layer(&self.registry) as f32;
+            let corners = [
+                anchor - right * half - up * half,
+                anchor + right * half - up * half,
+                anchor + right * half + up * half,
+                anchor - right * half + up * half,
+            ];
+            let uvs = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+            // Two counter-clockwise triangles: bl, br, tr + bl, tr, tl.
+            let order = [0usize, 1, 2, 0, 2, 3];
+            let start = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
+            for &index in &order {
+                let pos = corners[index];
+                remote_vertices.push(VoxelVertex {
+                    pos: [pos.x, pos.y, pos.z],
+                    uv: uvs[index],
+                    layer,
+                    packed_face: 0.0,
+                    ao: 1.0,
+                });
+            }
+            let end = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
+            remote_ranges.push((start, end - start));
         }
         if let Some(renderer) = self.renderer.as_mut() {
             let _ = renderer.update_remote_players(&remote_vertices, &remote_ranges);

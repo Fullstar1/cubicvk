@@ -17,6 +17,7 @@ use crate::net::protocol::{self, FrameBuffer, Message, SNAPSHOT_INTERVAL};
 use crate::prototype::BlockRegistry;
 use crate::world::block::BlockId;
 use crate::world::chunk::CHUNK_VOLUME;
+use crate::world::gen::Terrain;
 use crate::world::CubicWorld;
 
 /// Result of one client tick: what the UI/game should react to.
@@ -31,6 +32,8 @@ pub struct ClientEvents {
     pub host_left: bool,
     /// Chunks the local world modified this tick (needs remesh/upload).
     pub dirty_chunks: Vec<IVec3>,
+    /// Player ids that broke or placed a block this tick (arm-swing hooks).
+    pub acted: Vec<u8>,
 }
 
 /// Previous and latest pose of a remote player plus when the latest arrived.
@@ -70,6 +73,8 @@ pub struct LanClient {
     remote: HashMap<u8, RemotePose>,
     synced: bool,
     dirty_chunks: Vec<IVec3>,
+    /// Player ids whose edits arrived this tick (arm-swing animation hooks).
+    pending_actions: Vec<u8>,
     last_state: Instant,
 }
 
@@ -129,11 +134,16 @@ impl LanClient {
                         your_id: id,
                         showcase: _,
                         players: listed,
+                        terrain,
+                        seed,
                     } => {
                         your_id = id;
                         for (id, name) in listed {
                             players.insert(id, name);
                         }
+                        // Adopt the host's generator before its chunk sync so
+                        // pristine chunks rebuild with the same hills.
+                        world.set_terrain(Terrain::from_parts(terrain, seed));
                     }
                     Message::ChunkData {
                         coord,
@@ -181,6 +191,7 @@ impl LanClient {
             remote: HashMap::new(),
             synced: true,
             dirty_chunks,
+            pending_actions: Vec::new(),
             last_state: Instant::now(),
         })
     }
@@ -244,8 +255,10 @@ impl LanClient {
             disconnected: false,
             host_left: false,
             dirty_chunks: Vec::new(),
+            acted: Vec::new(),
         };
         std::mem::swap(&mut events.dirty_chunks, &mut self.dirty_chunks);
+        std::mem::swap(&mut events.acted, &mut self.pending_actions);
 
         // 1. Pump reads.
         if pump_reads(&mut self.inbox, &mut self.stream).is_err() {
@@ -294,9 +307,12 @@ impl LanClient {
             Message::Welcome {
                 your_id: _,
                 players,
+                terrain,
+                seed,
                 ..
             } => {
                 // The host may repeat Welcome; treat it as the source of truth for the roster.
+                world.set_terrain(Terrain::from_parts(terrain, seed));
                 self.players = players
                     .into_iter()
                     .filter(|(id, _)| *id != self.your_id)
@@ -351,13 +367,23 @@ impl LanClient {
                 id,
                 data,
                 flash,
+                player,
             } => {
                 let touched = world.set_block_data(pos, id, data, flash);
                 self.dirty_chunks.extend(touched);
+                if player != self.your_id {
+                    // Peers animate a swing when somebody else edits the world.
+                    self.pending_actions.push(player);
+                }
             }
-            Message::WorldReset { showcase } => {
-                world.reset(showcase);
+            Message::WorldReset {
+                showcase,
+                terrain,
+                seed,
+            } => {
+                world.reset_with_terrain(showcase, Terrain::from_parts(terrain, seed));
                 self.remote.clear();
+                self.pending_actions.clear();
                 events.reset = Some(showcase);
             }
             Message::SyncDone => self.synced = true,
@@ -413,6 +439,8 @@ mod tests {
                 your_id: 1,
                 showcase: false,
                 players: Vec::new(),
+                terrain: 0,
+                seed: 0,
             };
             let mut batch = Vec::new();
             batch.extend(&noise.encode());
