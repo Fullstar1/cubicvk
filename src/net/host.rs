@@ -389,29 +389,6 @@ impl LanHost {
         }
     }
 
-    /// Re-send every modified chunk plus a `SyncDone` to each player, so a
-    /// host who loaded a world from file brings the clients along.
-    pub fn resync_world(&mut self, world: &CubicWorld) {
-        let snapshots = world.modified_chunk_snapshots();
-        for peer in self.peers.values_mut() {
-            if peer.name.is_none() {
-                continue;
-            }
-            for (coord, blocks, data) in &snapshots {
-                peer.outbox.extend_from_slice(
-                    &protocol::Message::ChunkData {
-                        coord: *coord,
-                        blocks: blocks.clone(),
-                        data: data.clone(),
-                    }
-                    .encode(),
-                );
-            }
-            peer.outbox
-                .extend_from_slice(&protocol::Message::SyncDone.encode());
-        }
-    }
-
     fn drop_peer(&mut self, id: u8) {
         let announced = self
             .peers

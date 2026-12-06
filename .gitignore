@@ -11,3 +11,6 @@ world.dat
 *.dat.tmp
 /ui/
 shaders/*.spv
+
+# Autosave slots (seven-slot world menu)
+/worlds/

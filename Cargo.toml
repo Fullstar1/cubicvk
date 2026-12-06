@@ -1,6 +1,6 @@
 [package]
 name = "cubicvk"
-version = "0.14.0"
+version = "0.14.2"
 edition = "2021"
 rust-version = "1.82"
 description = "Minecraft-inspired voxel sandbox built with Rust, raw Vulkan (ash), and true 16x16x16 cubic chunks"

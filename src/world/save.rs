@@ -1,17 +1,65 @@
-//! World persistence: the host's SAVE / LOAD buttons write every chunk (loaded
-//! plus stashed edits) to `world.dat` and read it back. The format is a small
-//! versioned binary — magic, chunk count, then per chunk: coordinate, block ids
-//! and data bytes — so a future format change can bump the version instead of
-//! guessing.
+//! World persistence: seven numbered slots under `worlds/` (autosaved on
+//! leaving the world) hold every chunk — loaded plus stashed edits. The
+//! format is a small versioned binary — magic, chunk count, then per chunk:
+//! coordinate, block ids and data bytes — so a future format change can bump
+//! the version instead of guessing.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use glam::IVec3;
 
 use crate::world::block::BlockId;
 use crate::world::chunk::{SavedChunk, CHUNK_VOLUME};
 use crate::world::CubicWorld;
+
+/// Number of save slots on the worlds screen.
+pub const WORLD_SLOTS: usize = 7;
+
+/// File backing world slot `slot` (0-based).
+pub fn slot_path(slot: usize) -> PathBuf {
+    PathBuf::from("worlds").join(format!("slot{}.dat", slot + 1))
+}
+
+/// Worlds-screen caption for a slot: "NEW WORLD" or "SAVED <date>".
+pub fn slot_label(slot: usize) -> String {
+    let modified = fs::metadata(slot_path(slot))
+        .and_then(|meta| meta.modified())
+        .ok();
+    match modified {
+        Some(time) => format!("SAVED {}", format_time(time)),
+        None => "NEW WORLD".to_owned(),
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` from a POSIX timestamp without extra crates
+/// (Howard Hinnant's civil-from-days).
+fn format_time(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        year,
+        month,
+        day,
+        rem / 3_600,
+        (rem % 3_600) / 60
+    )
+}
 
 const MAGIC: &[u8; 4] = b"CVKW";
 const VERSION: u32 = 1;
@@ -98,6 +146,11 @@ pub fn decode_into_world(world: &mut CubicWorld, bytes: &[u8]) -> Result<Vec<IVe
 pub fn save_world_to_file(world: &CubicWorld, path: &Path) -> Result<usize, String> {
     let bytes = encode_world(world);
     let chunks = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir).map_err(|err| format!("mkdir failed: {err}"))?;
+        }
+    }
     let tmp = path.with_extension("dat.tmp");
     fs::write(&tmp, &bytes).map_err(|err| format!("write failed: {err}"))?;
     fs::rename(&tmp, path).map_err(|err| format!("rename failed: {err}"))?;

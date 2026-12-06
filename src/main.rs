@@ -24,15 +24,15 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::net::protocol::{PlayerInfo, FLAG_MOVING};
 use crate::net::{LanSession, LanState};
-use crate::player::{Player, REACH_DISTANCE};
+use crate::player::{Player, EYE_HEIGHT, REACH_DISTANCE};
 use crate::player_model::{build_hand_mesh, build_player_mesh, lagged_body_yaw, skin_layers, Pose};
-use crate::prototype::BlockRegistry;
+use crate::prototype::{BlockRegistry, BlockShape};
 use crate::ui::{build_ui, UiAction, UiFrame, UiModel, UiScreen};
 use crate::vulkan::VulkanRenderer;
 use crate::world::chunk::world_to_chunk;
 use crate::world::mesher::{mesh_cubic_chunk, VoxelVertex};
 use crate::world::raycast::{raycast_voxel, RaycastHit};
-use crate::world::shape::{break_result, placement_for, representative_data};
+use crate::world::shape::{break_result, placement_for, representative_data, DOOR_OPEN};
 use crate::world::CubicWorld;
 
 /// Fixed simulation tick. Rendering runs at the display rate and interpolates between ticks.
@@ -62,9 +62,16 @@ struct App {
     lan: LanSession,
     /// Graphics settings: loaded at boot, saved on every change.
     settings: crate::settings::Settings,
-    /// Screen ESC / Back returns to from a sub-screen (help, mods, graphics,
-    /// host panel, join browser).
+    /// Screen ESC / Back returns to from a sub-screen (settings, mods, host
+    /// panel, join browser, world list).
     ui_back: UiScreen,
+    /// World slot (0-6) the on-screen local world came from; saved on exit.
+    active_slot: Option<u8>,
+    /// Angle of the slow camera orbit behind the main menu.
+    panorama_yaw: f32,
+    /// Pressed slider track: `(kind, physical left, physical width)` while the
+    /// button is held, so the knob follows the cursor in divisions.
+    slider_drag: Option<(crate::settings::SettingKind, f32, f32)>,
     /// Seconds of simulated LAN time, drives the remote walk animation cycle.
     lan_time: f32,
     /// Remote players' body yaw; the head leads, the body follows past a dead zone.
@@ -110,6 +117,9 @@ impl App {
             current_hit: None,
             lan: LanSession::none(),
             settings,
+            active_slot: None,
+            panorama_yaw: 0.0,
+            slider_drag: None,
             lan_time: 0.0,
             remote_body_yaw: HashMap::new(),
             last_frame: Instant::now(),
@@ -160,12 +170,12 @@ impl App {
             }
             UiAction::Quit => {
                 // Leaving the app while hosting kicks every client first.
+                self.save_before_quit();
                 if self.lan.is_hosting() {
                     self.lan.stop_host();
                 }
                 event_loop.exit();
             }
-            UiAction::Help => self.open_sub(UiScreen::Help),
             UiAction::Mods => self.open_sub(UiScreen::Mods),
             UiAction::Back => self.go_back(),
             UiAction::ToggleGrid => self.show_chunk_grid = !self.show_chunk_grid,
@@ -175,16 +185,18 @@ impl App {
                 }
             }
             // Main menu / world flow.
-            UiAction::Singleplayer => self.resume_playing(),
+            UiAction::Singleplayer => self.open_sub(UiScreen::Worlds),
+            UiAction::WorldSlot(slot) => self.enter_world_slot(slot),
             UiAction::ExitWorld => self.exit_world(),
-            // LAN multiplayer.
+            // LAN multiplayer: the pause-menu HOST button only opens the tab;
+            // the tab's own button starts or stops the server.
+            UiAction::OpenHost => self.open_sub(UiScreen::Host),
             UiAction::Host => {
                 if !self.lan.is_hosting() {
                     if let Err(err) = self.lan.start_host() {
                         self.lan.status = format!("Host failed: {err:#}");
                     }
                 }
-                self.open_sub(UiScreen::Host);
             }
             UiAction::Join => {
                 if !matches!(self.lan.state, LanState::Joining { .. }) {
@@ -194,7 +206,12 @@ impl App {
                 }
                 self.open_sub(UiScreen::Join);
             }
-            UiAction::StopHost => self.lan.stop_host(),
+            UiAction::StopHost => {
+                self.lan.stop_host();
+                // stop_host clears the status; report the result so the click
+                // visibly does something.
+                self.lan.status = "SERVER STOPPED".to_owned();
+            }
             UiAction::Scan => {
                 let _ = self.lan.scan();
             }
@@ -205,14 +222,13 @@ impl App {
                     .connect_selected("PLAYER", &self.registry, &mut self.world)
                 {
                     Ok(()) => {
+                        self.active_slot = None;
                         self.resume_playing();
                     }
                     Err(err) => self.lan.status = format!("Connect failed: {err:#}"),
                 }
             }
-            UiAction::OpenGraphics => self.open_sub(UiScreen::Graphics),
-            UiAction::SaveWorld => self.save_world_to_file(),
-            UiAction::LoadWorld => self.load_world_from_file(),
+            UiAction::OpenSettings => self.open_sub(UiScreen::Settings),
             UiAction::Setting(kind) => {
                 let old = self.settings.clone();
                 match kind {
@@ -240,7 +256,11 @@ impl App {
     fn open_sub(&mut self, target: UiScreen) {
         if !matches!(
             self.screen,
-            UiScreen::Help | UiScreen::Mods | UiScreen::Graphics | UiScreen::Host | UiScreen::Join
+            UiScreen::Mods
+                | UiScreen::Settings
+                | UiScreen::Host
+                | UiScreen::Join
+                | UiScreen::Worlds
         ) {
             self.ui_back = self.screen;
         }
@@ -259,43 +279,77 @@ impl App {
     /// Exit world -> main menu: stops hosting (kicking clients) or disconnects
     /// as a client, and unlocks the cursor.
     fn exit_world(&mut self) {
+        let was_client = matches!(self.lan.state, LanState::Playing { .. });
         if self.lan.is_hosting() {
             self.lan.stop_host();
         } else if !matches!(self.lan.state, LanState::None) {
             self.lan.disconnect();
+        }
+        // Local worlds autosave into their slot on the way out; a joined
+        // host's world is not ours to write.
+        if was_client {
+            self.active_slot = None;
+        } else {
+            self.save_active_slot();
         }
         self.screen = UiScreen::MainMenu;
         self.set_cursor_lock(false);
         self.keys.clear();
     }
 
-    fn save_world_to_file(&mut self) {
-        let path = std::path::Path::new("world.dat");
-        let status = match world::save::save_world_to_file(&self.world, path) {
-            Ok(chunks) => format!("SAVED {chunks} CHUNKS TO world.dat"),
-            Err(err) => format!("SAVE FAILED: {err}"),
+    /// Writes the active world into its slot file (no-op without a slot).
+    fn save_active_slot(&mut self) {
+        let Some(slot) = self.active_slot else {
+            return;
         };
-        self.lan.status = status;
+        let path = world::save::slot_path(slot as usize);
+        match world::save::save_world_to_file(&self.world, &path) {
+            Ok(chunks) => {
+                self.lan.status = format!("SAVED SLOT {} ({chunks} CHUNKS)", slot + 1);
+            }
+            Err(err) => self.lan.status = format!("SAVE FAILED: {err}"),
+        }
     }
 
-    fn load_world_from_file(&mut self) {
-        let path = std::path::Path::new("world.dat");
-        match world::save::load_world_from_file(&mut self.world, path) {
-            Ok(stale) => {
-                // Old meshes go; every loaded chunk re-meshes through `dirty`.
-                if let Some(renderer) = &mut self.renderer {
-                    for coord in &stale {
-                        renderer.remove_chunk_mesh(*coord);
+    /// Quitting from inside a world saves it first (the menu path already
+    /// saved on exit, and client worlds belong to the host).
+    fn save_before_quit(&mut self) {
+        if self.screen == UiScreen::MainMenu || matches!(self.lan.state, LanState::Playing { .. }) {
+            return;
+        }
+        if self.active_slot.is_some() {
+            self.save_active_slot();
+        }
+    }
+
+    /// Enter world slot 0-6: load the saved file or start a fresh flat world.
+    fn enter_world_slot(&mut self, slot: u8) {
+        if slot as usize >= world::save::WORLD_SLOTS {
+            return;
+        }
+        let path = world::save::slot_path(slot as usize);
+        if path.exists() {
+            match world::save::load_world_from_file(&mut self.world, &path) {
+                Ok(stale) => {
+                    // Old meshes go; every loaded chunk re-meshes through `dirty`.
+                    if let Some(renderer) = &mut self.renderer {
+                        for coord in &stale {
+                            renderer.remove_chunk_mesh(*coord);
+                        }
                     }
                 }
-                let count = self.world.chunks.len();
-                self.lan.status = format!("LOADED {count} CHUNKS FROM world.dat");
-                if self.lan.is_hosting() {
-                    self.lan.resync_world(&self.world);
+                Err(err) => {
+                    self.lan.status = format!("LOAD FAILED: {err}");
+                    return;
                 }
             }
-            Err(err) => self.lan.status = format!("LOAD FAILED: {err}"),
+        } else {
+            // An empty slot boots a brand-new flat world.
+            self.reset_world();
         }
+        self.active_slot = Some(slot);
+        self.lan.status = String::new();
+        self.resume_playing();
     }
 
     /// Applies a settings edit live and persists it.
@@ -305,6 +359,7 @@ impl App {
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.set_lighting(self.settings.shadows, self.settings.soft_shadows);
+            renderer.set_render_distance(self.settings.render_distance);
             if crate::settings::Settings::vsync_changed(old, &self.settings) {
                 renderer.set_vsync(self.settings.vsync);
             }
@@ -419,6 +474,24 @@ impl App {
         let Some(hit) = self.current_hit else {
             return;
         };
+        // Clicking a door swings its leaf instead of placing a block.
+        let current = self.world.get_block(hit.block);
+        if self.registry.get(current).shape == BlockShape::Door {
+            let old = self.world.get_data(hit.block);
+            let new = old ^ DOOR_OPEN;
+            let touched = self.world.set_block_data(hit.block, current, new, true);
+            if !touched.is_empty() {
+                self.remesh_edit(&touched);
+                self.update_raycast();
+                if self.lan.is_hosting() {
+                    self.lan.broadcast_local_edit(hit.block, current, new, true);
+                } else if self.lan.is_connected() {
+                    self.lan
+                        .request_edit(&mut self.world, hit.block, current, new);
+                }
+            }
+            return;
+        }
         let selected = self.player.selected_block(&self.registry);
         // Aim decides the shape: slab half vs double vs wall panel, stair direction,
         // log axis (horizontal against a wall).
@@ -505,6 +578,10 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.05);
         self.last_frame = now;
+        if self.screen == UiScreen::MainMenu {
+            // Slow orbit over the starting terrain behind the menu.
+            self.panorama_yaw += dt * 0.12;
+        }
 
         self.accum += dt;
         while self.accum >= FIXED_DT {
@@ -575,6 +652,19 @@ impl App {
         let alpha = (self.accum / FIXED_DT).clamp(0.0, 1.0);
         let mut view = self.player.clone();
         view.pos = self.prev_pos.lerp(self.player.pos, alpha);
+        if self.screen == UiScreen::MainMenu {
+            // The menu camera orbits the spawn instead of sitting in the player.
+            let radius = 42.0;
+            let eye = Vec3::new(
+                self.panorama_yaw.cos() * radius,
+                15.0,
+                self.panorama_yaw.sin() * radius,
+            );
+            view.pos = eye - Vec3::new(0.0, EYE_HEIGHT, 0.0);
+            let to_center = (Vec3::new(0.0, 4.0, 0.0) - eye).normalize();
+            view.pitch = to_center.y.asin();
+            view.yaw = to_center.x.atan2(-to_center.z);
+        }
 
         // Remote players are rigs built from VoxelVertex quads, rendered through the voxel
         // pipeline straight from world space. Poses are interpolated between 60 Hz
@@ -688,6 +778,7 @@ impl App {
                     settings: &self.settings,
                     ui_layers: self.renderer.as_ref().and_then(VulkanRenderer::ui_layers),
                     nametags,
+                    world_slots: std::array::from_fn(world::save::slot_label),
                 },
             );
             if let Some(renderer) = &mut self.renderer {
@@ -725,18 +816,18 @@ impl App {
                     UiScreen::Paused => self.resume_playing(),
                     UiScreen::Host
                     | UiScreen::Join
-                    | UiScreen::Graphics
-                    | UiScreen::Help
+                    | UiScreen::Settings
+                    | UiScreen::Worlds
                     | UiScreen::Mods => self.go_back(),
                     UiScreen::MainMenu => {}
                 }
                 return;
             }
             KeyCode::F1 => {
-                if self.screen == UiScreen::Help {
+                if self.screen == UiScreen::Settings {
                     self.go_back();
                 } else {
-                    self.open_sub(UiScreen::Help);
+                    self.open_sub(UiScreen::Settings);
                 }
                 return;
             }
@@ -773,6 +864,7 @@ impl App {
                         .connect("PLAYER", &self.registry, addr, &mut self.world)
                     {
                         Ok(()) => {
+                            self.active_slot = None;
                             self.screen = UiScreen::Playing;
                             self.resume_playing();
                         }
@@ -900,6 +992,7 @@ impl ApplicationHandler for App {
             .expect("failed to initialize Vulkan renderer");
         renderer.set_vsync(self.settings.vsync);
         renderer.set_lighting(self.settings.shadows, self.settings.soft_shadows);
+        renderer.set_render_distance(self.settings.render_distance);
 
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -915,6 +1008,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => {
                 // Closing the window while hosting kicks the clients first.
+                self.save_before_quit();
                 if self.lan.is_hosting() {
                     self.lan.stop_host();
                 }
@@ -934,18 +1028,38 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some((position.x as f32, position.y as f32));
+                // A held slider keeps snapping to divisions under the cursor.
+                if let Some((kind, left, width)) = self.slider_drag {
+                    if width > 1.0 {
+                        let t = ((position.x as f32 - left) / width).clamp(0.0, 1.0);
+                        let old = self.settings.clone();
+                        self.settings.apply_slider(kind, t);
+                        if old != self.settings {
+                            self.on_settings_changed(&old);
+                        }
+                    }
+                }
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button,
-                ..
-            } => {
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Released {
+                    self.slider_drag = None;
+                    return;
+                }
                 if self.screen != UiScreen::Playing {
                     if button == MouseButton::Left {
-                        if let Some(action) = self.cursor.and_then(|(x, y)| {
-                            self.hud.as_ref().and_then(|frame| frame.action_at(x, y))
-                        }) {
-                            self.ui_action(action, event_loop);
+                        if let Some((x, y)) = self.cursor {
+                            if let Some(action) =
+                                self.hud.as_ref().and_then(|frame| frame.action_at(x, y))
+                            {
+                                self.ui_action(action, event_loop);
+                            }
+                            if let Some(drag) = self
+                                .hud
+                                .as_ref()
+                                .and_then(|frame| frame.slider_drag_at(x, y))
+                            {
+                                self.slider_drag = Some(drag);
+                            }
                         }
                     }
                     return;

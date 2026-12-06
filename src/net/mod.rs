@@ -322,13 +322,6 @@ impl LanSession {
         }
     }
 
-    /// Re-send the whole world to every player (used after a host file load).
-    pub fn resync_world(&mut self, world: &CubicWorld) {
-        if let LanState::Hosting { host, .. } = &mut self.state {
-            host.resync_world(world);
-        }
-    }
-
     /// One client tick. Returns transport/disconnect events.
     pub fn tick_client(
         &mut self,
