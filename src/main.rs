@@ -809,7 +809,10 @@ impl App {
                     ui_layers: self.renderer.as_ref().and_then(VulkanRenderer::ui_layers),
                     nametags,
                     world_slots: std::array::from_fn(|slot| {
-                        (world::save::slot_label(slot), world::save::slot_path(slot).exists())
+                        (
+                            world::save::slot_label(slot),
+                            world::save::slot_path(slot).exists(),
+                        )
                     }),
                     delete_pending: self.pending_delete,
                 },

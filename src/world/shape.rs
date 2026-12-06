@@ -237,7 +237,11 @@ pub fn shape_boxes(shape: BlockShape, data: u8) -> [Option<Aabb>; 2] {
         BlockShape::Door => {
             let delta = facing_delta(data & 0b11);
             let facing_axis = if delta.x != 0 { 0 } else { 2 };
-            let facing_sign = if delta.x != 0 { delta.x } else { delta.z };
+            let facing_sign = if delta.x != 0 {
+                delta.x as f32
+            } else {
+                delta.z as f32
+            };
             let lateral_axis = 2 - facing_axis;
             // Viewer-right on the lateral axis (matches placement_for).
             let right_sign = if facing_axis == 2 {
@@ -490,7 +494,11 @@ pub fn placement_for(
             // right (Minecraft's door placement rule).
             let delta = facing_delta(facing);
             let facing_axis = if delta.x != 0 { 0 } else { 2 };
-            let facing_sign = if delta.x != 0 { delta.x } else { delta.z };
+            let facing_sign = if delta.x != 0 {
+                delta.x as f32
+            } else {
+                delta.z as f32
+            };
             let right_sign = if facing_axis == 2 {
                 facing_sign
             } else {
@@ -499,7 +507,11 @@ pub fn placement_for(
             let lateral_axis = 2 - facing_axis;
             let face_center = hit.block.as_vec3() + hit.normal.as_vec3() * 0.5;
             let offset = hit.point - face_center;
-            let aim = if lateral_axis == 0 { offset.x } else { offset.z };
+            let aim = if lateral_axis == 0 {
+                offset.x
+            } else {
+                offset.z
+            };
             let hinge = u8::from(aim * right_sign > 0.0) * DOOR_HINGE;
             Some((target, facing | hinge))
         }
@@ -1067,7 +1079,10 @@ mod tests {
         // Open, hinge left: the leaf swings to the viewer-left edge (low X
         // for facing +Z) and spans the full passage depth.
         let open_left = boxes(BlockShape::Door, 2 | DOOR_OPEN)[0];
-        assert!((open_left.max[0] - DOOR_THICKNESS).abs() < 1e-6, "hinge left");
+        assert!(
+            (open_left.max[0] - DOOR_THICKNESS).abs() < 1e-6,
+            "hinge left"
+        );
         assert_eq!(open_left.min[0], 0.0, "against the left edge");
         assert_eq!(open_left.min[2], 0.0, "still spans Z");
         assert_eq!(open_left.max[2], 1.0, "still spans Z");
