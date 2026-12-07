@@ -28,7 +28,9 @@ const vec3 NORMALS[6] = vec3[6](
 );
 
 void main() {
-    vec2 uv = clamp(in_uv, 0.001, 0.999);
+    // Greedy-merged faces carry uv past 1.0 (one tile per block), so wrap
+    // into the tile first; the inset then only keeps samples off the border.
+    vec2 uv = clamp(fract(in_uv), 0.001, 0.999);
     vec4 albedo = texture(u_textures, vec3(uv, floor(in_layer + 0.5)));
     if (albedo.a < pc.params.x) {
         discard;
