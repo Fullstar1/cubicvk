@@ -16,9 +16,9 @@ use crate::world::shape::{face_layer_for, neighbor_covers, shape_boxes, Aabb};
 pub struct VoxelVertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
-    pub layer: f32,
-    pub packed_face: f32,
-    pub ao: f32,
+    pub layer: u16,
+    pub packed_face: u8,
+    pub ao: u8,
 }
 
 /// One cube face: outward normal, unit-cube corners in winding order, the uv each corner
@@ -94,6 +94,11 @@ pub(crate) const FACES: [FaceDef; 6] = [
 // Contact shading stays readable: seams between blocks darken by at most ~40%
 // instead of the old 54%, which read as an unnaturally black line.
 const AO_CURVE: [f32; 4] = [0.80, 0.89, 0.95, 1.0];
+
+/// Baked vertex light (AO curve times the cell's light) in the u8 vertex format.
+fn bake_ao(ao: usize, light: f32) -> u8 {
+    (AO_CURVE[ao] * light * 255.0).round() as u8
+}
 
 /// Direction of the sun (unit length): baked into every vertex as a shadow
 /// test toward this vector, and drawn as the sky billboard's anchor. The
@@ -343,6 +348,7 @@ where
     let base = chunk.coord * CHUNK_SIZE_I32;
     let sun = SUN_DIR.normalize();
     let mut light_cache: HashMap<IVec3, f32> = HashMap::new();
+    let mut merge_faces: Vec<MergeFace> = Vec::new();
     let get = |lx: i32, ly: i32, lz: i32| -> BlockId {
         if (0..CHUNK_SIZE_I32).contains(&lx)
             && (0..CHUNK_SIZE_I32).contains(&ly)
@@ -448,10 +454,8 @@ where
                             );
                             start + u32::from(mask)
                         },
-                    ) as f32;
-                    let packed_face = (fi + if is_emissive { 8 } else { 0 }) as f32;
-                    let base_v = verts.len() as u32;
-                    let mut ao_levels = [3usize; 4];
+                    ) as u16;
+                    let packed_face = (fi + if is_emissive { 8 } else { 0 }) as u8;
                     // The air cell this face opens into carries the baked
                     // room-darkness and sun-shadow factor for the whole quad.
                     let air_cell = base + IVec3::new(lx + nx, ly + ny, lz + nz);
@@ -468,9 +472,10 @@ where
                         )
                     };
 
+                    let mut ao_levels = [3usize; 4];
                     for c in 0..4 {
                         let corner = face.corners[c];
-                        let ao = if !is_glass && !is_emissive {
+                        ao_levels[c] = if !is_glass && !is_emissive {
                             corner_ao(
                                 registry,
                                 &get,
@@ -487,8 +492,28 @@ where
                         } else {
                             3
                         };
-                        ao_levels[c] = ao;
+                    }
 
+                    if ao_levels[0] == ao_levels[1]
+                        && ao_levels[1] == ao_levels[2]
+                        && ao_levels[2] == ao_levels[3]
+                    {
+                        // Four equal corners: defer to the greedy rectangle pass.
+                        merge_faces.push(MergeFace {
+                            front: air_cell,
+                            block: IVec3::new(base.x + lx, base.y + ly, base.z + lz),
+                            dir: fi as u8,
+                            layer,
+                            packed_face,
+                            ao: bake_ao(ao_levels[0], light),
+                            transparent: is_glass,
+                        });
+                        continue;
+                    }
+
+                    let base_v = verts.len() as u32;
+                    for c in 0..4 {
+                        let corner = face.corners[c];
                         verts.push(VoxelVertex {
                             pos: [
                                 wx + corner[0] as f32,
@@ -498,7 +523,7 @@ where
                             uv: face.uvs[c],
                             layer,
                             packed_face,
-                            ao: AO_CURVE[ao] * light,
+                            ao: bake_ao(ao_levels[c], light),
                         });
                     }
 
@@ -527,7 +552,167 @@ where
         }
     }
 
+    greedy_emit(&merge_faces, &mut out);
     out
+}
+
+/// A full-cube face whose four corners share one AO level: a greedy-meshing
+/// candidate. Faces with per-corner AO stay individual (their corners cannot
+/// move), everything else merges inside `greedy_emit`.
+struct MergeFace {
+    /// World air cell the face opens into (grid plane coordinate).
+    front: IVec3,
+    /// World block cell holding the face.
+    block: IVec3,
+    dir: u8,
+    layer: u16,
+    packed_face: u8,
+    ao: u8,
+    transparent: bool,
+}
+
+/// Which world axis UV component `k` of `face` runs along (`t_axes` is only the
+/// tangent pair, not necessarily u then v - see `face_uv`).
+fn uv_follow_axis(face: &FaceDef, k: usize) -> usize {
+    [face.t_axes[0], face.t_axes[1]]
+        .into_iter()
+        .find(|&t| {
+            let comp = |c: usize| face.uvs[c][k];
+            let tang = |c: usize| face.corners[c][t];
+            (0..4).all(|a| (0..4).all(|b| tang(a) != tang(b) || comp(a) == comp(b)))
+        })
+        .unwrap_or(face.t_axes[k])
+}
+
+/// Collapse same-key faces into maximal rectangles per plane (greedy meshing).
+fn greedy_emit(faces: &[MergeFace], out: &mut ChunkMeshData) {
+    use std::collections::BTreeMap;
+    // Group: pass, direction, appearance, final light level, plane coordinate.
+    type GroupKey = (bool, u8, u16, u8, u8, i32);
+    let mut groups: BTreeMap<GroupKey, BTreeMap<(i32, i32), IVec3>> = BTreeMap::new();
+    for face in faces {
+        let def = &FACES[face.dir as usize];
+        let n_axis = def.normal.iter().position(|&c| c != 0).unwrap_or(1);
+        let [a0, a1] = tangent_axes(def);
+        groups
+            .entry((
+                face.transparent,
+                face.dir,
+                face.layer,
+                face.packed_face,
+                face.ao,
+                face.front[n_axis],
+            ))
+            .or_default()
+            .insert((face.front[a0], face.front[a1]), face.block);
+    }
+    for ((transparent, dir, layer, packed_face, ao, _), cells) in groups {
+        let def = &FACES[dir as usize];
+        let [a0, a1] = tangent_axes(def);
+        let (verts, indices) = if transparent {
+            (&mut out.trans_vertices, &mut out.trans_indices)
+        } else {
+            (&mut out.opaque_vertices, &mut out.opaque_indices)
+        };
+        let mut remaining = cells;
+        // `pop_first` hands the start cell over by value, so the map stays
+        // exclusively usable inside the body (a borrow of `iter().next()`
+        // would live through the whole `while let` body).
+        while let Some(((u0, v0), block)) = remaining.pop_first() {
+            // Grow the rectangle along u, then down complete rows along v.
+            let mut w = 1;
+            while remaining.contains_key(&(u0 + w, v0)) {
+                w += 1;
+            }
+            let mut h = 1;
+            'rows: while remaining.contains_key(&(u0, v0 + h)) {
+                for du in 0..w {
+                    if !remaining.contains_key(&(u0 + du, v0 + h)) {
+                        break 'rows;
+                    }
+                }
+                h += 1;
+            }
+            for du in 0..w {
+                for dv in 0..h {
+                    remaining.remove(&(u0 + du, v0 + dv));
+                }
+            }
+            push_merged_quad(
+                verts,
+                indices,
+                dir,
+                block,
+                [w as usize, h as usize],
+                a0,
+                a1,
+                layer,
+                packed_face,
+                ao,
+            );
+        }
+    }
+}
+
+/// The two tangent axes of `face` in ascending order (grid axes for merging).
+fn tangent_axes(def: &FaceDef) -> [usize; 2] {
+    let n = def.normal;
+    let mut tangents = [0usize; 2];
+    let mut at = 0;
+    for (axis, &normal) in n.iter().enumerate() {
+        if normal == 0 {
+            tangents[at] = axis;
+            at += 1;
+        }
+    }
+    tangents
+}
+
+/// One merged rectangle: `size` blocks along `(a0, a1)`, UVs tiled to match.
+#[allow(clippy::too_many_arguments)]
+fn push_merged_quad(
+    verts: &mut Vec<VoxelVertex>,
+    indices: &mut Vec<u32>,
+    dir: u8,
+    block: IVec3,
+    size: [usize; 2],
+    a0: usize,
+    a1: usize,
+    layer: u16,
+    packed_face: u8,
+    ao: u8,
+) {
+    let def = &FACES[dir as usize];
+    let mut ext = [1i32; 3];
+    ext[a0] = size[0] as i32;
+    ext[a1] = size[1] as i32;
+    let uv_scale = [
+        ext[uv_follow_axis(def, 0)] as f32,
+        ext[uv_follow_axis(def, 1)] as f32,
+    ];
+    let base_v = verts.len() as u32;
+    for (ci, corner) in def.corners.iter().enumerate() {
+        let mut pos = [0.0f32; 3];
+        for axis in 0..3 {
+            pos[axis] = (block[axis] + corner[axis] * ext[axis]) as f32;
+        }
+        let uv = [def.uvs[ci][0] * uv_scale[0], def.uvs[ci][1] * uv_scale[1]];
+        verts.push(VoxelVertex {
+            pos,
+            uv,
+            layer,
+            packed_face,
+            ao,
+        });
+    }
+    indices.extend_from_slice(&[
+        base_v,
+        base_v + 1,
+        base_v + 2,
+        base_v,
+        base_v + 2,
+        base_v + 3,
+    ]);
 }
 
 /// Whether an opaque neighbour hides our whole face `fi`. Full cubes always do; a
@@ -641,8 +826,8 @@ fn emit_partial_cell<F, O, S>(
                     continue;
                 }
             }
-            let packed_face = (fi + if prototype.emissive { 8 } else { 0 }) as f32;
-            let layer = prototype.face_layer(fi) as f32;
+            let packed_face = (fi + if prototype.emissive { 8 } else { 0 }) as u8;
+            let layer = prototype.face_layer(fi) as u16;
             let base_v = verts.len() as u32;
             let mut ao_levels = [3usize; 4];
             // Light samples the cell the face opens into (or this cell for
@@ -700,7 +885,7 @@ fn emit_partial_cell<F, O, S>(
                     uv: face_uv(face, c, corner, [px, py, pz]),
                     layer,
                     packed_face,
-                    ao: AO_CURVE[ao] * light,
+                    ao: bake_ao(ao, light),
                 });
             }
             // Flip the diagonal to prevent AO interpolation anisotropy (uniform AO
@@ -841,16 +1026,16 @@ mod tests {
 
         // +X faces: lower pane framed on all edges except its top (mask 0b0111), upper pane
         // framed on all edges except its bottom (mask 0b1011): one continuous pane.
-        let east_layers: Vec<f32> = mesh
+        let east_layers: Vec<u16> = mesh
             .trans_vertices
             .iter()
-            .filter(|v| v.packed_face as usize == 2)
+            .filter(|v| v.packed_face == 2)
             .map(|v| v.layer)
             .collect();
         let start = registry.get(BlockId::Glass).connected_start.unwrap();
-        assert!(east_layers.contains(&((start + 0b0111) as f32)));
-        assert!(east_layers.contains(&((start + 0b1011) as f32)));
-        assert!(!east_layers.contains(&((start + 0b1111) as f32)));
+        assert!(east_layers.contains(&((start + 0b0111) as u16)));
+        assert!(east_layers.contains(&((start + 0b1011) as u16)));
+        assert!(!east_layers.contains(&((start + 0b1111) as u16)));
     }
 
     #[test]
@@ -868,7 +1053,7 @@ mod tests {
         let mesh = mesh_cubic_chunk(&registry, &chunk, 2, |p| flat_terrain_block(p.y), |_| false);
         assert!(!mesh.opaque_vertices.is_empty(), "the slab must mesh");
         assert!(
-            mesh.opaque_vertices.iter().all(|v| v.ao == 1.0),
+            mesh.opaque_vertices.iter().all(|v| v.ao == 255),
             "nothing occludes a lone slab, got {:?}",
             mesh.opaque_vertices
                 .iter()
@@ -898,18 +1083,18 @@ mod tests {
         let ground_top: Vec<_> = mesh
             .opaque_vertices
             .iter()
-            .filter(|v| v.packed_face == 0.0 && v.pos[1] == 33.0)
+            .filter(|v| v.packed_face == 0 && v.pos[1] == 33.0)
             .collect();
         assert_eq!(ground_top.len(), 4, "the ground block emits one top quad");
         assert!(
-            ground_top.iter().all(|v| v.ao == 1.0),
+            ground_top.iter().all(|v| v.ao == 255),
             "a half-block neighbour 0.5 m up must not shade the ground, got {:?}",
             ground_top.iter().map(|v| v.ao).collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn flat_surface_chunk_emits_only_top_256_quads() {
+    fn flat_surface_chunk_greedily_merges_into_one_quad() {
         let registry = BlockRegistry::builtin();
         let surface = CubicChunk::new_flat(IVec3::new(0, 0, 0));
         let mesh = mesh_cubic_chunk(
@@ -919,8 +1104,21 @@ mod tests {
             |p| flat_terrain_block(p.y),
             |c| c.y < 0,
         );
-        // Bottom faces culled against cy=-1 dirt; side faces culled against neighbor grass!
-        assert_eq!(mesh.opaque_indices.len(), 256 * 6);
-        assert_eq!(mesh.opaque_vertices.len(), 256 * 4);
+        // Bottom faces culled against cy=-1 dirt; side faces culled against neighbor grass.
+        // The 256 identical open-sky tops share one key, so greedy meshing collapses
+        // them into a single 16x16 rectangle: four vertices, six indices.
+        assert_eq!(mesh.opaque_indices.len(), 6);
+        assert_eq!(mesh.opaque_vertices.len(), 4);
+        let v = &mesh.opaque_vertices;
+        // The merged quad still spans the whole surface (world x/z 0..16, y = 0).
+        let min_x = v.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min);
+        let max_x = v.iter().map(|v| v.pos[0]).fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!((min_x, max_x), (0.0, 16.0), "rect spans the chunk");
+        // UVs tile once per block: the far corner reads 16, not 1.
+        let max_u = v.iter().map(|v| v.uv[0]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_u >= 15.99,
+            "uv tiles across the merged rect, got {max_u}"
+        );
     }
 }

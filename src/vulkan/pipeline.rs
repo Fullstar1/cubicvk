@@ -212,17 +212,17 @@ fn build_voxel_pipeline(
         vk::VertexInputAttributeDescription::default()
             .location(2)
             .binding(0)
-            .format(vk::Format::R32_SFLOAT)
+            .format(vk::Format::R16_UINT)
             .offset(offset_of!(VoxelVertex, layer) as u32),
         vk::VertexInputAttributeDescription::default()
             .location(3)
             .binding(0)
-            .format(vk::Format::R32_SFLOAT)
+            .format(vk::Format::R8_UINT)
             .offset(offset_of!(VoxelVertex, packed_face) as u32),
         vk::VertexInputAttributeDescription::default()
             .location(4)
             .binding(0)
-            .format(vk::Format::R32_SFLOAT)
+            .format(vk::Format::R8_UNORM)
             .offset(offset_of!(VoxelVertex, ao) as u32),
     ];
 

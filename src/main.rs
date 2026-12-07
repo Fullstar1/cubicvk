@@ -931,7 +931,7 @@ impl App {
             };
             let up = right.cross(fwd);
             let half = distance * 0.035;
-            let layer = sun_layer(&self.registry) as f32;
+            let layer = sun_layer(&self.registry) as u16;
             let corners = [
                 anchor - right * half - up * half,
                 anchor + right * half - up * half,
@@ -948,8 +948,8 @@ impl App {
                     pos: [pos.x, pos.y, pos.z],
                     uv: uvs[index],
                     layer,
-                    packed_face: 0.0,
-                    ao: 1.0,
+                    packed_face: 0,
+                    ao: 255,
                 });
             }
             let end = u32::try_from(remote_vertices.len()).expect("vertex count fits in u32");
