@@ -277,24 +277,47 @@ impl TextureArray {
     }
 }
 
-/// Decode one embedded base-block PNG (must be exactly 16x16 RGBA).
+/// Decode one embedded base-block PNG (must be exactly 16x16) into RGBA8.
 fn decode_base_png(bytes: &[u8], name: &str) -> Vec<u8> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .unwrap_or_else(|err| panic!("assets/blocks/{name}.png: {err}"));
-    let mut rgba = Vec::new();
-    reader
-        .next_frame(&mut rgba)
-        .unwrap_or_else(|err| panic!("assets/blocks/{name}.png: {err}"));
     assert_eq!(
         (reader.info().width, reader.info().height),
         (16, 16),
         "assets/blocks/{name}.png must be 16x16"
     );
-    assert_eq!(rgba.len(), 1024, "assets/blocks/{name}.png must be RGBA8");
-    rgba
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .unwrap_or_else(|err| panic!("assets/blocks/{name}.png: {err}"));
+    match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => {
+            let mut rgba = Vec::with_capacity(1024);
+            for pixel in buf[..16 * 16 * 3].chunks_exact(3) {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+            rgba
+        }
+        png::ColorType::Grayscale => {
+            let mut rgba = Vec::with_capacity(1024);
+            for &luma in buf[..16 * 16].iter() {
+                rgba.extend_from_slice(&[luma, luma, luma, 255]);
+            }
+            rgba
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut rgba = Vec::with_capacity(1024);
+            for pixel in buf[..16 * 16 * 2].chunks_exact(2) {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+            rgba
+        }
+        other => panic!("assets/blocks/{name}.png: unsupported colour type {other:?}"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
