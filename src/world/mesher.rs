@@ -1094,6 +1094,44 @@ mod tests {
     }
 
     #[test]
+    fn merged_rectangles_tile_uvs_per_block_on_both_axes() {
+        let registry = BlockRegistry::builtin();
+        let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
+        for x in 8..12 {
+            for z in 8..10 {
+                chunk.set(x, 7, z, BlockId::Stone, 0, &registry);
+            }
+        }
+        let mesh = mesh_cubic_chunk(&registry, &chunk, 2, |p| flat_terrain_block(p.y), |_| false);
+        // The 4x2 platform's open-sky tops share one key and merge into a single
+        // rectangle: world y of the top plane is 32 + 7 + 1 = 40.
+        let top: Vec<_> = mesh
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.packed_face == 0 && v.pos[1] == 40.0)
+            .collect();
+        assert_eq!(top.len(), 4, "the 4x2 platform top merges into one quad");
+        // +Y uv: u runs along x (must tile 4), v along z (must tile 2). A swap or
+        // a lost scale here is exactly the "texture stretched over a region" bug.
+        let max_u = top
+            .iter()
+            .map(|v| v.uv[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_v = top
+            .iter()
+            .map(|v| v.uv[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (max_u - 4.0).abs() < 1e-4,
+            "u tiles 4 blocks along x, got {max_u}"
+        );
+        assert!(
+            (max_v - 2.0).abs() < 1e-4,
+            "v tiles 2 blocks along z, got {max_v}"
+        );
+    }
+
+    #[test]
     fn flat_surface_chunk_greedily_merges_into_one_quad() {
         let registry = BlockRegistry::builtin();
         let surface = CubicChunk::new_flat(IVec3::new(0, 0, 0));
