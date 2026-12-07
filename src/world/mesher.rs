@@ -592,8 +592,7 @@ fn greedy_emit(faces: &[MergeFace], out: &mut ChunkMeshData) {
     let mut groups: BTreeMap<GroupKey, BTreeMap<(i32, i32), IVec3>> = BTreeMap::new();
     for face in faces {
         let def = &FACES[face.dir as usize];
-        let n = def.normal;
-        let n_axis = (0..3).find(|&a| n[a] != 0).unwrap_or(1);
+        let n_axis = def.normal.iter().position(|&c| c != 0).unwrap_or(1);
         let [a0, a1] = tangent_axes(def);
         groups
             .entry((
@@ -616,11 +615,10 @@ fn greedy_emit(faces: &[MergeFace], out: &mut ChunkMeshData) {
             (&mut out.opaque_vertices, &mut out.opaque_indices)
         };
         let mut remaining = cells;
-        loop {
-            // Copy the next cell out so the borrow of `remaining` ends here.
-            let Some((&(u0, v0), &block)) = remaining.iter().next() else {
-                break;
-            };
+        // `pop_first` hands the start cell over by value, so the map stays
+        // exclusively usable inside the body (a borrow of `iter().next()`
+        // would live through the whole `while let` body).
+        while let Some(((u0, v0), block)) = remaining.pop_first() {
             // Grow the rectangle along u, then down complete rows along v.
             let mut w = 1;
             while remaining.contains_key(&(u0 + w, v0)) {
@@ -661,8 +659,8 @@ fn tangent_axes(def: &FaceDef) -> [usize; 2] {
     let n = def.normal;
     let mut tangents = [0usize; 2];
     let mut at = 0;
-    for axis in 0..3 {
-        if n[axis] == 0 {
+    for (axis, &normal) in n.iter().enumerate() {
+        if normal == 0 {
             tangents[at] = axis;
             at += 1;
         }
