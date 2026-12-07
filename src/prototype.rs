@@ -30,6 +30,9 @@ pub enum BlockShape {
 
 #[derive(Debug)]
 pub struct BlockPrototype {
+    /// The registry id, mirrored so prototypes stay self-describing. Nothing
+    /// reads it back yet (the registry indexes by position), hence the allow.
+    #[allow(dead_code)]
     pub id: BlockId,
     /// Stable name for future save serialization, e.g. `cubicvk:stone`.
     pub key: String,

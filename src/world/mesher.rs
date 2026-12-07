@@ -996,10 +996,15 @@ mod tests {
         // A closed door is one object in two cells: the upper half must not
         // cut the sky column the lower half lives in, or the panel renders
         // split with a dark bottom half.
-        let mut world = World::new(BlockRegistry::builtin(), 64, 64);
-        world.set(IVec3::new(0, 5, 0), BlockId::Door);
-        world.set(IVec3::new(0, 6, 0), BlockId::Door);
-        let map = LightMap::compute(&world);
+        let registry = BlockRegistry::builtin();
+        let get = |x: i32, y: i32, z: i32| -> BlockId {
+            if x == 0 && z == 0 && (y == 5 || y == 6) {
+                BlockId::Door
+            } else {
+                BlockId::Air
+            }
+        };
+        let map = compute_light(&registry, &get);
         assert_eq!(map.get(IVec3::new(0, 6, 0)), LIGHT_MAX);
         assert_eq!(map.get(IVec3::new(0, 5, 0)), LIGHT_MAX);
         // The column keeps falling past the door into the cell below it.
