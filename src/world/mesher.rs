@@ -134,15 +134,12 @@ impl LightMap {
     }
 
     fn in_domain(cell: IVec3) -> bool {
-        (-16..=31).contains(&cell.x)
-            && (-16..=31).contains(&cell.y)
-            && (-16..=31).contains(&cell.z)
+        (-16..=31).contains(&cell.x) && (-16..=31).contains(&cell.y) && (-16..=31).contains(&cell.z)
     }
 
     fn index(cell: IVec3) -> usize {
-        ((cell.x + 16)
-            + (cell.y + 16) * Self::SPAN
-            + (cell.z + 16) * Self::SPAN * Self::SPAN) as usize
+        ((cell.x + 16) + (cell.y + 16) * Self::SPAN + (cell.z + 16) * Self::SPAN * Self::SPAN)
+            as usize
     }
 
     fn get(&self, cell: IVec3) -> u8 {
