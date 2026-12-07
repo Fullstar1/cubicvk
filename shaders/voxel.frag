@@ -57,9 +57,10 @@ void main() {
     // from the baked light map, not from this term).
     vec3 sun_light = vec3(1.06, 0.99, 0.88) * ndl * 0.62 * pc.params.y;
     float face_boost = (fi == 0) ? 1.04 : (fi == 1) ? 0.70 : (fi == 2 || fi == 3) ? 0.92 : 0.84;
-    // The baked vertex light (room darkening, contact AO, cast shadows) always
-    // applies; the quality stop lives in the bake, not behind this mix.
-    float ao_shade = mix(1.0, in_ao, 0.65);
+    // Vertex light (sky level x contact AO) gates the whole shaded term.
+    // The square root keeps corners gentle (0.80 -> 0.89) but still drives
+    // a sealed room's zero all the way to true black.
+    float ao_shade = sqrt(clamp(in_ao, 0.0, 1.0));
 
     vec3 lit = albedo.rgb * (ambient * 0.78 + sun_light) * face_boost * ao_shade;
     if (in_emissive > 0.5) {

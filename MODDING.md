@@ -52,7 +52,7 @@ mods/
       "id": "blue_brick",
       "name": "Blue Brick",
       "color": "#428dcc",
-      "pattern": "bricks",
+      "texture": "blue_brick.png",
       "solid": true,
       "transparent": false,
       "emissive": false,
@@ -62,7 +62,6 @@ mods/
       "id": "blue_glass",
       "name": "Blue Glass",
       "color": "#99d9ff",
-      "pattern": "glass",
       "transparent": true,
       "connect_group": "my_mod:blue_glass"
     }
@@ -81,8 +80,9 @@ A block's stable *symbolic* key is `<mod-id>:<block-id>`, such as
 Block fields:
 
 - `id`, `name`, `color` — required. Color is `#RRGGBB`.
-- `pattern` — `mottled` (default), `bricks`, `planks` or `glass`; the engine
-  generates a 16x16 pixel layer from the color on launch.
+- `pattern` — removed. It is still accepted so old mod JSON loads, but it is
+  ignored: procedural patterns are gone. Art comes from `texture` PNG files
+  (Custom Textures); a block without one renders in its flat `color`.
 - `solid` and `hotbar` default to `true`; `transparent` and `emissive` default
   to `false`. `hotbar: true` appends the block after the built-ins, in load
   order.
@@ -104,7 +104,9 @@ existing mods keep working.
 
 ## Custom Textures
 
-A block may ship a PNG that replaces its procedural pattern for every face:
+A block may ship a PNG that becomes its texture for every face (blocks without
+one render in their flat `color`; the built-in blocks ship their own PNGs in
+`assets/blocks/`):
 
 ```json
 { "id": "neon", "name": "Neon", "color": "#ff00ff", "texture": "neon.png" }
@@ -125,7 +127,7 @@ A block may ship a PNG that replaces its procedural pattern for every face:
 
 `connect_group` is an optional namespaced key for transparent blocks. Two
 blocks with the same group share a continuous frame; their different
-colors/patterns are still rendered independently. The group requires
+colors are still rendered independently. The group requires
 `transparent: true` and both halves of the key must be valid identifiers. A
 connected block reserves 17 texture-array layers (one base layer plus 16 edge
 masks); a plain block reserves 1.

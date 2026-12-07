@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 use ash::vk;
 
 use crate::player_model::{paint_skin_layers, PLAYER_LAYER_COUNT};
-use crate::prototype::{BlockPrototype, BlockRegistry, Pattern};
+use crate::prototype::{BlockPrototype, BlockRegistry};
 use crate::vulkan::buffer::{host_coherent, GpuBuffer};
 use crate::vulkan::context::VkContext;
 use crate::world::block::{GLASS_VARIANT_BASE, GLASS_VARIANT_COUNT};
@@ -277,14 +277,47 @@ impl TextureArray {
     }
 }
 
-fn hash2(x: u32, y: u32, seed: u32) -> f32 {
-    let mut n = x
-        .wrapping_mul(374_761_393)
-        .wrapping_add(y.wrapping_mul(668_265_263))
-        .wrapping_add(seed.wrapping_mul(1_442_695_041));
-    n ^= n >> 13;
-    n = n.wrapping_mul(1_274_126_177);
-    (n ^ (n >> 16)) as f32 / u32::MAX as f32
+/// Decode one embedded base-block PNG (must be exactly 16x16) into RGBA8.
+fn decode_base_png(bytes: &[u8], name: &str) -> Vec<u8> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .unwrap_or_else(|err| panic!("assets/blocks/{name}.png: {err}"));
+    assert_eq!(
+        (reader.info().width, reader.info().height),
+        (16, 16),
+        "assets/blocks/{name}.png must be 16x16"
+    );
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .unwrap_or_else(|err| panic!("assets/blocks/{name}.png: {err}"));
+    match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::Rgb => {
+            let mut rgba = Vec::with_capacity(1024);
+            for pixel in buf[..16 * 16 * 3].chunks_exact(3) {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+            rgba
+        }
+        png::ColorType::Grayscale => {
+            let mut rgba = Vec::with_capacity(1024);
+            for &luma in buf[..16 * 16].iter() {
+                rgba.extend_from_slice(&[luma, luma, luma, 255]);
+            }
+            rgba
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut rgba = Vec::with_capacity(1024);
+            for pixel in buf[..16 * 16 * 2].chunks_exact(2) {
+                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+            rgba
+        }
+        other => panic!("assets/blocks/{name}.png: unsupported colour type {other:?}"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -300,257 +333,36 @@ fn generate_pixels(registry: &BlockRegistry, ui: &UiTextures) -> Vec<u8> {
     let total_layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT + 1 + ui.layer_count();
     let mut buf = vec![0u8; (TEX_SIZE * TEX_SIZE * total_layers * 4) as usize];
 
-    // Layer 2: Dirt
-    for y in 0..16 {
-        for x in 0..16 {
-            let n = hash2(x, y, 11);
-            let n2 = hash2(x >> 1, y >> 1, 29);
-            let (mut r, mut g, mut b) = (
-                134.0 + (n - 0.5) * 26.0 + (n2 - 0.5) * 14.0,
-                93.0 + (n - 0.5) * 20.0 + (n2 - 0.5) * 10.0,
-                61.0 + (n - 0.5) * 15.0 + (n2 - 0.5) * 8.0,
-            );
-            if n > 0.91 {
-                r = 122.0;
-                g = 116.0;
-                b = 109.0;
-            }
-            put(&mut buf, 2, x, y, r, g, b, 255.0);
-        }
-    }
-
-    // Layer 0: Grass Top
-    for y in 0..16 {
-        for x in 0..16 {
-            let n = hash2(x, y, 3);
-            let c = hash2(x >> 1, y >> 1, 7);
-            put(
-                &mut buf,
-                0,
-                x,
-                y,
-                88.0 + (n - 0.5) * 18.0 + (c - 0.5) * 14.0,
-                166.0 + (n - 0.5) * 24.0 + (c - 0.5) * 18.0,
-                62.0 + (n - 0.5) * 12.0,
-                255.0,
-            );
-        }
-    }
-
-    // Layer 1: Grass Side
-    const FRINGE: [u32; 16] = [3, 4, 4, 3, 2, 3, 5, 4, 3, 3, 4, 5, 3, 2, 3, 4];
-    for y in 0..16 {
-        for x in 0..16 {
-            let cut = FRINGE[x as usize];
-            if y < cut {
-                let n = hash2(x, y, 37);
-                let s = if y + 1 == cut { 0.86 } else { 1.0 };
-                put(
-                    &mut buf,
-                    1,
-                    x,
-                    y,
-                    (86.0 + (n - 0.5) * 16.0) * s,
-                    (162.0 + (n - 0.5) * 22.0) * s,
-                    (59.0 + (n - 0.5) * 10.0) * s,
-                    255.0,
-                );
-            } else {
-                // Read the dirt pixel BEFORE calling `put`: `put` takes `&mut buf`, so the
-                // reads cannot happen inside its argument list (error E0502).
-                let di = ((2 * 256 + y * 16 + x) * 4) as usize;
-                let sh = if y == cut { 0.74 } else { 1.0 };
-                let dr = f32::from(buf[di]) * sh;
-                let dg = f32::from(buf[di + 1]) * sh;
-                let db = f32::from(buf[di + 2]) * sh;
-                put(&mut buf, 1, x, y, dr, dg, db, 255.0);
-            }
-        }
-    }
-
-    // Layer 3: Stone
-    for y in 0..16 {
-        let band = (y as f32 * 0.95).sin() * 4.5;
-        for x in 0..16 {
-            let n = hash2(x, y, 53);
-            let st = hash2(x >> 2, y, 61);
-            let v = 131.0 + band + (n - 0.5) * 16.0 + (st - 0.5) * 16.0;
-            put(&mut buf, 3, x, y, v - 2.0, v + 1.0, v + 7.0, 255.0);
-        }
-    }
-
-    // Layer 4: Cobblestone
-    for y in 0..16 {
-        for x in 0..16 {
-            let row = y >> 2;
-            let shift = (row & 1) * 3;
-            let sx = (x + shift) & 15;
-            let n = hash2(x, y, 71);
-            let seam = (y & 3) == 3 || (sx % 5 == 4);
-            let v = if seam {
-                72.0 + (n - 0.5) * 12.0
-            } else {
-                let cell = hash2(sx / 5, row, 79);
-                114.0 + cell * 34.0 + (n - 0.5) * 14.0
-            };
-            put(&mut buf, 4, x, y, v - 1.0, v + 1.0, v + 5.0, 255.0);
-        }
-    }
-
-    // Layer 5 & 6: Oak Log Side & Top
-    for y in 0..16 {
-        for x in 0..16 {
-            let col = hash2(x, 0, 83);
-            let grain = hash2(x, y >> 1, 89);
-            let ridge = match x % 4 {
-                0 => -16.0,
-                2 => 10.0,
-                _ => 0.0,
-            } + (col - 0.5) * 18.0;
-            let g = ridge + (grain - 0.5) * 16.0;
-            put(
-                &mut buf,
-                5,
-                x,
-                y,
-                104.0 + g,
-                77.0 + g * 0.78,
-                49.0 + g * 0.55,
-                255.0,
-            );
-
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
-            let n = hash2(x, y, 97);
-            if dx.abs().max(dy.abs()) > 6.4 {
-                let v = (n - 0.5) * 16.0;
-                put(
-                    &mut buf,
-                    6,
-                    x,
-                    y,
-                    96.0 + v,
-                    70.0 + v * 0.75,
-                    45.0 + v * 0.55,
-                    255.0,
-                );
-            } else {
-                let ring = if (dx.hypot(dy) * 2.55).sin() > 0.15 {
-                    10.0
-                } else {
-                    -11.0
-                };
-                let v = ring + (n - 0.5) * 10.0;
-                put(
-                    &mut buf,
-                    6,
-                    x,
-                    y,
-                    178.0 + v,
-                    141.0 + v * 0.82,
-                    92.0 + v * 0.62,
-                    255.0,
-                );
-            }
-        }
-    }
-
-    // Layer 7: Oak Planks
-    for y in 0..16 {
-        let board = y >> 2;
-        let ly = y & 3;
-        let joint = (board * 7 + 4) % 16;
-        let tint = if board % 2 == 0 { 5.0 } else { -5.0 };
-        for x in 0..16 {
-            let n = hash2(x, y, 107);
-            if ly == 3 || x == joint {
-                put(&mut buf, 7, x, y, 126.0, 92.0, 54.0, 255.0);
-            } else {
-                let v = (if ly == 0 { 11.0 } else { 0.0 }) + tint + (n - 0.5) * 10.0;
-                put(
-                    &mut buf,
-                    7,
-                    x,
-                    y,
-                    189.0 + v,
-                    145.0 + v * 0.8,
-                    89.0 + v * 0.56,
-                    255.0,
-                );
-            }
-        }
-    }
-
-    // Layer 8: Terracotta Brick
-    for y in 0..16 {
-        let row = y >> 2;
-        let ly = y & 3;
-        let shift = (row & 1) * 4;
-        for x in 0..16 {
-            let sx = (x + shift) & 15;
-            let n = hash2(x, y, 131);
-            if ly == 3 || (sx & 7) == 7 {
-                let m = 204.0 + (n - 0.5) * 12.0;
-                put(&mut buf, 8, x, y, m, m - 7.0, m - 16.0, 255.0);
-            } else {
-                let bid = hash2(sx >> 3, row, 137);
-                let t = (bid - 0.5) * 24.0 + (n - 0.5) * 12.0 + if ly == 0 { 12.0 } else { 0.0 };
-                put(
-                    &mut buf,
-                    8,
-                    x,
-                    y,
-                    166.0 + t,
-                    77.0 + t * 0.48,
-                    56.0 + t * 0.36,
-                    255.0,
-                );
-            }
-        }
-    }
-
-    // Layer 9: Framed Glass
-    for y in 0..16 {
-        for x in 0..16 {
-            let border = x == 0 || x == 15 || y == 0 || y == 15;
-            let rim = x == 1 || x == 14 || y == 1 || y == 14;
-            let glint = matches!(
-                (x, y),
-                (3, 4) | (4, 3) | (3, 5) | (5, 3) | (11, 12) | (12, 11)
-            );
-            if border {
-                put(&mut buf, 9, x, y, 152.0, 206.0, 224.0, 255.0);
-            } else if rim {
-                put(&mut buf, 9, x, y, 204.0, 238.0, 250.0, 210.0);
-            } else if glint {
-                put(&mut buf, 9, x, y, 240.0, 252.0, 255.0, 225.0);
-            } else {
-                put(&mut buf, 9, x, y, 165.0, 222.0, 242.0, 48.0);
-            }
-        }
-    }
-
-    // Layer 10: Amber Lamp
-    for y in 0..16 {
-        for x in 0..16 {
-            let edge = x == 0 || x == 15 || y == 0 || y == 15;
-            if edge {
-                put(&mut buf, 10, x, y, 78.0, 56.0, 42.0, 255.0);
-            } else {
-                let d = (x as f32 - 7.5).hypot(y as f32 - 7.5) / 8.5;
-                let glow = (1.0 - d * 0.58).max(0.0);
-                put(
-                    &mut buf,
-                    10,
-                    x,
-                    y,
-                    230.0 + glow * 25.0,
-                    140.0 + glow * 95.0,
-                    42.0 + glow * 105.0,
-                    255.0,
-                );
-            }
-        }
+    // The eleven base block textures ship as plain 16x16 PNGs in assets/blocks
+    // and decode straight into their array slots (array position = layer number,
+    // the slots the prototypes name). The art lives in files; the engine never
+    // paints base block pixels itself.
+    const BASE_PNGS: [(&str, &[u8]); 11] = [
+        (
+            "grass_top",
+            include_bytes!("../../assets/blocks/grass_top.png"),
+        ),
+        (
+            "grass_side",
+            include_bytes!("../../assets/blocks/grass_side.png"),
+        ),
+        ("dirt", include_bytes!("../../assets/blocks/dirt.png")),
+        ("stone", include_bytes!("../../assets/blocks/stone.png")),
+        ("cobble", include_bytes!("../../assets/blocks/cobble.png")),
+        (
+            "log_side",
+            include_bytes!("../../assets/blocks/log_side.png"),
+        ),
+        ("log_top", include_bytes!("../../assets/blocks/log_top.png")),
+        ("planks", include_bytes!("../../assets/blocks/planks.png")),
+        ("brick", include_bytes!("../../assets/blocks/brick.png")),
+        ("glass", include_bytes!("../../assets/blocks/glass.png")),
+        ("lamp", include_bytes!("../../assets/blocks/lamp.png")),
+    ];
+    for (layer, (name, bytes)) in BASE_PNGS.into_iter().enumerate() {
+        let pixels = decode_base_png(bytes, name);
+        let at = layer * 1024;
+        buf[at..at + 1024].copy_from_slice(&pixels);
     }
 
     // Layers 19..34: Connectable glass edge-frame variants (bit0=left, bit1=right,
@@ -600,7 +412,7 @@ fn generate_pixels(registry: &BlockRegistry, ui: &UiTextures) -> Vec<u8> {
                 paint_mod_texture(&mut buf, proto, start + mask, mask as u8);
             }
         }
-        // A mod-supplied PNG replaces the procedural pattern for this block. Connected
+        // A mod-supplied PNG replaces the flat colour for this block. Connected
         // glass is rejected at load, so layer[0] is the single layer all faces sample.
         if let Some(pixels) = &proto.texture_rgba {
             let base = proto.layers[0] as usize * 256 * 4;
@@ -648,18 +460,19 @@ fn generate_pixels(registry: &BlockRegistry, ui: &UiTextures) -> Vec<u8> {
     buf
 }
 
-/// A mod's color/pattern becomes a real, indexed 16x16 Vulkan texture layer.
-/// Connected transparent blocks reserve another 16 layers for the edge masks.
+/// A mod's colour becomes a real, indexed 16x16 Vulkan texture layer: the
+/// flat colour for opaque blocks, a translucent pane (with edge frames for the
+/// connected variants) for transparent ones. Mod art that wants pixels ships a
+/// `texture` PNG, which overrides this layer wholesale. Connected transparent
+/// blocks reserve another 16 layers for the edge masks.
 fn paint_mod_texture(buf: &mut [u8], proto: &BlockPrototype, layer: u32, mask: u8) {
     for y in 0..TEX_SIZE {
         for x in 0..TEX_SIZE {
-            let noise = hash2(x, y, u32::from(proto.id.0) + 311);
-            let mut factor = 0.85 + noise * 0.3;
             let mut alpha = if proto.transparent { 65.0 } else { 255.0 };
-            let mut frame = false;
+            let mut factor = 1.0;
 
-            if proto.transparent || proto.pattern == Pattern::Glass {
-                frame = ((mask & 1 != 0) && x < 2)
+            if proto.transparent {
+                let frame = ((mask & 1 != 0) && x < 2)
                     || ((mask & 2 != 0) && x >= 14)
                     || ((mask & 4 != 0) && y >= 14)
                     || ((mask & 8 != 0) && y < 2);
@@ -667,23 +480,10 @@ fn paint_mod_texture(buf: &mut [u8], proto: &BlockPrototype, layer: u32, mask: u
                     factor = 0.88;
                     alpha = 255.0;
                 }
-            } else if proto.pattern == Pattern::Bricks {
-                let row = y / 4;
-                if y % 4 == 3 || (x + row % 2 * 4) % 8 == 7 {
-                    factor = 0.52;
-                } else if y % 4 == 0 {
-                    factor += 0.1;
-                }
-            } else if proto.pattern == Pattern::Planks {
-                if y % 4 == 3 || x == (y / 4 * 7 + 4) % 16 {
-                    factor = 0.62;
-                } else if y % 4 == 0 {
-                    factor += 0.1;
-                }
             }
 
             let [r, g, b] = proto.color;
-            let brighten = if frame { 22.0 } else { 0.0 };
+            let brighten = if factor < 1.0 { 22.0 } else { 0.0 };
             put(
                 buf,
                 layer,
