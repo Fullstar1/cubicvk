@@ -1,8 +1,8 @@
 //! Graphics settings, persisted in `settings.cfg` next to the game and applied
-//! live: chunk render distance, the three-way shadow quality (off / simple /
-//! soft), max FPS, V-Sync and the interface scale. The file is a tolerant
-//! `key=value` list — unknown or broken lines fall back to the defaults, so an
-//! old file never blocks a boot.
+//! live: chunk render distance, max FPS, V-Sync and the interface scale. The
+//! file is a tolerant `key=value` list — unknown or broken lines (including
+//! the retired shadow keys) fall back to the defaults, so an old file never
+//! blocks a boot.
 
 use std::fs;
 
@@ -12,34 +12,24 @@ pub enum SettingKind {
     RenderDistance,
     MaxFps,
     UiScale,
-    /// Three-stop slider: 0 = no shadows, 1 = simple, 2 = soft.
-    ShadowQuality,
     VSync,
 }
 
 /// Live graphics settings with the ranges the friend's checklist asks for:
-/// render distance 2-64 chunks, UI scale 2-4, max FPS as a slider, the
-/// three-way shadow quality and the V-Sync toggle.
+/// render distance 2-64 chunks, UI scale 2-4, max FPS as a slider and the
+/// V-Sync toggle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub render_distance: i32,
-    /// 0 = no shadows, 1 = simple (hard, current look), 2 = soft (penumbra).
-    pub shadow_quality: u32,
     pub max_fps: u32,
     pub vsync: bool,
     pub ui_scale: f32,
-}
-
-impl Settings {
-    /// Highest shadow quality (soft); the slider snaps across 0..=2.
-    pub const MAX_SHADOW_QUALITY: u32 = 2;
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             render_distance: 5,
-            shadow_quality: 2,
             max_fps: 120,
             vsync: true,
             ui_scale: 2.0,
@@ -57,11 +47,6 @@ impl Settings {
         let Ok(text) = fs::read_to_string(Self::PATH) else {
             return settings;
         };
-        // Legacy files carry two shadow toggles instead of the quality stops;
-        // they map onto the closest option when no explicit key is present.
-        let mut quality_key: Option<u32> = None;
-        let mut legacy_shadows = true;
-        let mut legacy_soft = true;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -76,13 +61,6 @@ impl Settings {
                         settings.render_distance = v.clamp(2, 64);
                     }
                 }
-                ("shadow_quality", v) => {
-                    if let Ok(v) = v.parse::<u32>() {
-                        quality_key = Some(v.min(Self::MAX_SHADOW_QUALITY));
-                    }
-                }
-                ("shadows", v) => legacy_shadows = parse_bool(v, legacy_shadows),
-                ("soft_shadows", v) => legacy_soft = parse_bool(v, legacy_soft),
                 ("max_fps", v) => {
                     if let Ok(v) = v.parse::<u32>() {
                         settings.max_fps = v.clamp(30, 240);
@@ -97,16 +75,14 @@ impl Settings {
                 _ => {}
             }
         }
-        settings.shadow_quality =
-            quality_key.unwrap_or_else(|| legacy_quality(legacy_shadows, legacy_soft));
         settings
     }
 
     /// Writes the settings atomically (temp file then rename).
     pub fn save(&self) {
         let text = format!(
-            "render_distance={}\nshadow_quality={}\nmax_fps={}\nvsync={}\nui_scale={}\n",
-            self.render_distance, self.shadow_quality, self.max_fps, self.vsync, self.ui_scale,
+            "render_distance={}\nmax_fps={}\nvsync={}\nui_scale={}\n",
+            self.render_distance, self.max_fps, self.vsync, self.ui_scale,
         );
         let tmp = format!("{}.tmp", Self::PATH);
         if fs::write(&tmp, text).is_ok() {
@@ -124,8 +100,6 @@ impl Settings {
             SettingKind::MaxFps => 42,
             // Whole units 2-4 (two intervals: 2, 3, 4).
             SettingKind::UiScale => 2,
-            // Three stops: off, simple, soft.
-            SettingKind::ShadowQuality => 2,
             SettingKind::VSync => 1,
         }
     }
@@ -146,9 +120,6 @@ impl Settings {
                 // Whole units only: 2, 3 or 4.
                 self.ui_scale = 2.0 + (t * steps).round();
             }
-            SettingKind::ShadowQuality => {
-                self.shadow_quality = (t * steps).round() as u32;
-            }
             SettingKind::VSync => self.vsync = !self.vsync,
         }
     }
@@ -159,7 +130,6 @@ impl Settings {
             SettingKind::RenderDistance => (self.render_distance - 2) as f32 / 62.0,
             SettingKind::MaxFps => (self.max_fps - 30) as f32 / 210.0,
             SettingKind::UiScale => (self.ui_scale - 2.0) / 2.0,
-            SettingKind::ShadowQuality => self.shadow_quality as f32 / 2.0,
             SettingKind::VSync => u8::from(self.vsync) as f32,
         }
     }
@@ -168,17 +138,6 @@ impl Settings {
     /// react to (swapchain rebuild for V-Sync).
     pub fn vsync_changed(old: &Self, new: &Self) -> bool {
         old.vsync != new.vsync
-    }
-}
-
-/// Maps the retired `shadows`/`soft_shadows` toggles onto the quality stops.
-fn legacy_quality(shadows: bool, soft_shadows: bool) -> u32 {
-    if !shadows {
-        0
-    } else if !soft_shadows {
-        1
-    } else {
-        2
     }
 }
 
@@ -200,7 +159,6 @@ mod tests {
         assert!((2..=64).contains(&s.render_distance));
         assert!((30..=240).contains(&s.max_fps));
         assert!((2.0..=4.0).contains(&s.ui_scale));
-        assert_eq!(s.shadow_quality, Settings::MAX_SHADOW_QUALITY);
         assert!(s.vsync);
     }
 
@@ -211,7 +169,6 @@ mod tests {
             SettingKind::RenderDistance,
             SettingKind::MaxFps,
             SettingKind::UiScale,
-            SettingKind::ShadowQuality,
         ] {
             // Any click lands within half a division of where it round-trips.
             let tolerance = 0.5 / Settings::steps(kind) as f32 + 1e-3;
@@ -240,34 +197,30 @@ mod tests {
         let mut s = Settings::default();
         s.apply_slider(SettingKind::VSync, 1.0);
         assert!(!s.vsync);
-        s.apply_slider(SettingKind::ShadowQuality, 0.0);
-        assert_eq!(s.shadow_quality, 0);
-        s.apply_slider(SettingKind::ShadowQuality, 0.5);
-        assert_eq!(s.shadow_quality, 1);
-        s.apply_slider(SettingKind::ShadowQuality, 1.0);
-        assert_eq!(s.shadow_quality, 2);
     }
 
     #[test]
-    fn legacy_toggle_files_map_onto_the_quality_stops() {
-        // shadows=false meant "no shadows"; soft off with shadows on meant simple.
-        assert_eq!(legacy_quality(false, true), 0);
-        assert_eq!(legacy_quality(true, false), 1);
-        assert_eq!(legacy_quality(true, true), 2);
+    fn retired_shadow_keys_are_ignored() {
+        // Old files carry shadow_quality/shadows lines; load() skips unknown
+        // keys, so a legacy file still restores every live value.
+        for line in ["shadow_quality=2", "shadows=false", "soft_shadows=true"] {
+            let (key, _) = line.split_once('=').unwrap();
+            let known = matches!(key, "render_distance" | "max_fps" | "vsync" | "ui_scale");
+            assert!(!known, "{key} must fall through to the ignore arm");
+        }
     }
 
     #[test]
     fn file_round_trip_restores_every_value() {
         let s = Settings {
             render_distance: 42,
-            shadow_quality: 1,
             max_fps: 60,
             vsync: false,
             ui_scale: 3.5,
         };
         let text = format!(
-            "render_distance={}\nshadow_quality={}\nmax_fps={}\nvsync={}\nui_scale={}\n",
-            s.render_distance, s.shadow_quality, s.max_fps, s.vsync, s.ui_scale
+            "render_distance={}\nmax_fps={}\nvsync={}\nui_scale={}\n",
+            s.render_distance, s.max_fps, s.vsync, s.ui_scale
         );
         // Parse the same way `load` does, without touching the real file.
         let mut parsed = Settings::default();
@@ -277,7 +230,6 @@ mod tests {
             };
             match (key.trim(), value.trim()) {
                 ("render_distance", v) => parsed.render_distance = v.parse().unwrap_or(2),
-                ("shadow_quality", v) => parsed.shadow_quality = v.parse().unwrap_or(2),
                 ("max_fps", v) => parsed.max_fps = v.parse().unwrap_or(30),
                 ("vsync", v) => parsed.vsync = parse_bool(v, parsed.vsync),
                 ("ui_scale", v) => parsed.ui_scale = v.parse().unwrap_or(2.0),

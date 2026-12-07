@@ -1,7 +1,7 @@
 //! Face-culled cubic chunk mesher with cross-chunk 4-neighbor baked Ambient Occlusion
 //! and AO-symmetric quad diagonal flipping.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Vec3};
@@ -105,107 +105,149 @@ fn bake_ao(ao: usize, light: f32) -> u8 {
 /// fragment shader normalises its own copy from the push constants.
 pub const SUN_DIR: Vec3 = Vec3::new(0.56, 0.72, 0.41);
 
-/// Baked face light in `[0, 1]` for the air cell in front of a face: how open
-/// the cell is to the sky in six directions (a sealed room goes properly dark)
-/// multiplied by whether the sun reaches it (real cast shadows). `quality`
-/// picks the shadow stop: 0 keeps the sun fully open, 1 uses the single hard
-/// ray, 2 averages a small cone for a soft penumbra.
-fn baked_light<F>(registry: &BlockRegistry, sample: &F, sun: Vec3, quality: u8, cell: IVec3) -> f32
-where
-    F: Fn(IVec3) -> BlockId,
-{
-    const OPEN_STEPS: i32 = 8;
-    const SUN_STEPS: i32 = 28;
-    let dirs = [
-        IVec3::X,
-        -IVec3::X,
-        IVec3::Y,
-        -IVec3::Y,
-        IVec3::Z,
-        -IVec3::Z,
-    ];
-    let mut clearance = 0;
-    for dir in dirs {
-        for step in 1..=OPEN_STEPS {
-            if registry.is_opaque(sample(cell + dir * step)) {
-                break;
-            }
-            clearance = clearance.max(step);
-        }
-    }
-    let open = clearance as f32 / OPEN_STEPS as f32;
-    // A sealed cell keeps only a faint floor so caves read as dark, not as a
-    // black void on unlit faces. Shadowed faces keep at least half the light so
-    // a shadow grades instead of going black.
-    let ambient = 0.06 + 0.94 * open.powf(1.3);
-    if quality == 0 {
-        return ambient.clamp(0.0, 1.0);
-    }
-    let start = cell.as_vec3() + Vec3::splat(0.5);
-    let reaches = |dir: Vec3| -> bool {
-        let mut point = start;
-        for _ in 0..SUN_STEPS {
-            point += dir;
-            let q = IVec3::new(
-                point.x.floor() as i32,
-                point.y.floor() as i32,
-                point.z.floor() as i32,
-            );
-            if registry.is_opaque(sample(q)) {
-                return false;
-            }
-        }
-        true
-    };
-    let sun_factor = if quality == 1 {
-        if reaches(sun) {
-            1.0
-        } else {
-            0.5
-        }
-    } else {
-        // Soft: sample a small cone around the sun so the shadow edge
-        // graduates across vertices instead of flipping whole faces.
-        let guide = if sun.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-        let perp1 = guide.cross(sun).normalize();
-        let perp2 = sun.cross(perp1).normalize();
-        const SPREAD: f32 = 0.12;
-        let mut lit = 0;
-        for offset in [
-            Vec3::ZERO,
-            (perp1 + perp2) * SPREAD,
-            (perp1 - perp2) * SPREAD,
-            (perp2 - perp1) * SPREAD,
-            -(perp1 + perp2) * SPREAD,
-        ] {
-            if reaches((sun + offset).normalize()) {
-                lit += 1;
-            }
-        }
-        0.5 + 0.5 * lit as f32 / 5.0
-    };
-    (ambient * sun_factor).clamp(0.0, 1.0)
+/// Light levels ride `0..=15`: open sky columns enter at `LIGHT_MAX`, every
+/// lit cell floods its six neighbours one level down, and a block over a cell
+/// zeroes that column until light bleeds back in sideways. Directional cast
+/// shadows are gone - vertical shadows are the whole story (an optional
+/// enhanced shader may add screen-space shadows later, unbound from blocks).
+const LIGHT_MAX: u8 = 15;
+
+/// Local-space light field for one chunk plus a one-cell halo (`-1..=32`, so
+/// border faces can look outwards) with a sky lookahead above the domain.
+struct LightMap {
+    cells: Vec<u8>,
 }
 
-/// Memoised [`baked_light`] keyed by the sampled air cell (six faces of one
-/// cell share one result).
-fn cached_light<F>(
-    registry: &BlockRegistry,
-    cache: &mut HashMap<IVec3, f32>,
-    sample: &F,
-    sun: Vec3,
-    quality: u8,
-    cell: IVec3,
-) -> f32
-where
-    F: Fn(IVec3) -> BlockId,
-{
-    if let Some(&known) = cache.get(&cell) {
-        return known;
+impl LightMap {
+    /// Cells per axis: `-1..=32`.
+    const SPAN: i32 = 34;
+    /// Above-domain rows scanned for a roof (`33..=64`).
+    const SKY_LOOKAHEAD: i32 = 32;
+
+    fn new() -> Self {
+        Self {
+            cells: vec![0; (Self::SPAN * Self::SPAN * Self::SPAN) as usize],
+        }
     }
-    let light = baked_light(registry, sample, sun, quality, cell);
-    cache.insert(cell, light);
-    light
+
+    fn in_domain(cell: IVec3) -> bool {
+        (-1..=32).contains(&cell.x) && (-1..=32).contains(&cell.y) && (-1..=32).contains(&cell.z)
+    }
+
+    fn index(cell: IVec3) -> usize {
+        ((cell.x + 1) + (cell.y + 1) * Self::SPAN + (cell.z + 1) * Self::SPAN * Self::SPAN) as usize
+    }
+
+    fn get(&self, cell: IVec3) -> u8 {
+        self.cells[Self::index(cell)]
+    }
+
+    fn set(&mut self, cell: IVec3, level: u8) {
+        self.cells[Self::index(cell)] = level;
+    }
+}
+
+/// Flood-fills light through the chunk's neighbourhood: sky columns (straight
+/// down, cut dead by the first opaque block) and emissive blocks seed the
+/// field, then everything spreads `-1` per block through non-opaque cells.
+/// `get` answers in chunk-local coordinates, exactly like meshing does.
+fn compute_light<F>(registry: &BlockRegistry, get: &F) -> LightMap
+where
+    F: Fn(i32, i32, i32) -> BlockId,
+{
+    const NEIGHBOURS: [IVec3; 6] = [
+        IVec3::X,
+        IVec3::NEG_X,
+        IVec3::Y,
+        IVec3::NEG_Y,
+        IVec3::Z,
+        IVec3::NEG_Z,
+    ];
+    let mut map = LightMap::new();
+    let sample = |cell: IVec3| get(cell.x, cell.y, cell.z);
+
+    // Sky columns: the first roof over the column kills everything beneath it.
+    // Opaque cells keep the level arriving from above (a slab's interior faces
+    // sample their own cell) and only then cut the column for cells below.
+    for x in -1..=32 {
+        for z in -1..=32 {
+            let mut level = LIGHT_MAX;
+            for y in (33..=33 + LightMap::SKY_LOOKAHEAD).rev() {
+                if registry.is_opaque(sample(IVec3::new(x, y, z))) {
+                    level = 0;
+                    break;
+                }
+            }
+            for y in (-1..=32).rev() {
+                let cell = IVec3::new(x, y, z);
+                map.set(cell, level);
+                if registry.is_opaque(sample(cell)) {
+                    level = 0;
+                }
+            }
+        }
+    }
+
+    // Every fully-lit AIR cell seeds the flood so open sky bleeds sideways at
+    // -1 per block. Opaque cells keep their column level for interior-face
+    // lookups but never spread it - light must not leak down through the very
+    // block that casts the vertical shadow.
+    let mut queue: VecDeque<IVec3> = VecDeque::new();
+    for x in -1..=32 {
+        for y in -1..=32 {
+            for z in -1..=32 {
+                let cell = IVec3::new(x, y, z);
+                if map.get(cell) == LIGHT_MAX && !registry.is_opaque(sample(cell)) {
+                    queue.push_back(cell);
+                }
+            }
+        }
+    }
+
+    // Emissive blocks light their non-opaque neighbours at full strength.
+    for x in -1..=32 {
+        for y in -1..=32 {
+            for z in -1..=32 {
+                let cell = IVec3::new(x, y, z);
+                let id = sample(cell);
+                if id == BlockId::Air || !registry.get(id).emissive {
+                    continue;
+                }
+                for offset in NEIGHBOURS {
+                    let neighbour = cell + offset;
+                    if LightMap::in_domain(neighbour)
+                        && !registry.is_opaque(sample(neighbour))
+                        && map.get(neighbour) < LIGHT_MAX
+                    {
+                        map.set(neighbour, LIGHT_MAX);
+                        queue.push_back(neighbour);
+                    }
+                }
+            }
+        }
+    }
+
+    // Distance attenuation: one level per block, six directions at a time.
+    while let Some(cell) = queue.pop_front() {
+        let level = map.get(cell);
+        if level <= 1 {
+            continue;
+        }
+        for offset in NEIGHBOURS {
+            let neighbour = cell + offset;
+            if !LightMap::in_domain(neighbour) {
+                continue;
+            }
+            if registry.is_opaque(sample(neighbour)) {
+                continue;
+            }
+            if level - 1 > map.get(neighbour) {
+                map.set(neighbour, level - 1);
+                queue.push_back(neighbour);
+            }
+        }
+    }
+    map
 }
 
 /// Geometry-aware ambient-occlusion occluder test: does opaque geometry contain
@@ -318,7 +360,6 @@ where
 pub fn mesh_cubic_chunk<F, O>(
     registry: &BlockRegistry,
     chunk: &CubicChunk,
-    shadow_quality: u8,
     sample_world: F,
     neighbor_opaque: O,
 ) -> ChunkMeshData
@@ -346,8 +387,6 @@ where
     }
 
     let base = chunk.coord * CHUNK_SIZE_I32;
-    let sun = SUN_DIR.normalize();
-    let mut light_cache: HashMap<IVec3, f32> = HashMap::new();
     let mut merge_faces: Vec<MergeFace> = Vec::new();
     let get = |lx: i32, ly: i32, lz: i32| -> BlockId {
         if (0..CHUNK_SIZE_I32).contains(&lx)
@@ -370,6 +409,10 @@ where
             None
         }
     };
+
+    // The whole neighbourhood's light (sky columns, sideways bleed, emitters)
+    // before any face asks for the level of the cell it opens into.
+    let light_map = compute_light(registry, &get);
 
     for ly in 0..CHUNK_SIZE_I32 {
         for lz in 0..CHUNK_SIZE_I32 {
@@ -406,10 +449,7 @@ where
                         (lx, ly, lz),
                         &get,
                         &get_data,
-                        &sample_world,
-                        &mut light_cache,
-                        sun,
-                        shadow_quality,
+                        &light_map,
                         verts,
                         indices,
                     );
@@ -456,20 +496,13 @@ where
                         },
                     ) as u16;
                     let packed_face = (fi + if is_emissive { 8 } else { 0 }) as u8;
-                    // The air cell this face opens into carries the baked
-                    // room-darkness and sun-shadow factor for the whole quad.
-                    let air_cell = base + IVec3::new(lx + nx, ly + ny, lz + nz);
+                    // The air cell this face opens into carries the light-map
+                    // level for the whole quad (sky column or sideways bleed).
+                    let air_local = IVec3::new(lx + nx, ly + ny, lz + nz);
                     let light = if is_emissive {
                         1.0
                     } else {
-                        cached_light(
-                            registry,
-                            &mut light_cache,
-                            &sample_world,
-                            sun,
-                            shadow_quality,
-                            air_cell,
-                        )
+                        light_map.get(air_local) as f32 / LIGHT_MAX as f32
                     };
 
                     let mut ao_levels = [3usize; 4];
@@ -500,7 +533,7 @@ where
                     {
                         // Four equal corners: defer to the greedy rectangle pass.
                         merge_faces.push(MergeFace {
-                            front: air_cell,
+                            front: base + air_local,
                             block: IVec3::new(base.x + lx, base.y + ly, base.z + lz),
                             dir: fi as u8,
                             layer,
@@ -778,7 +811,7 @@ pub(crate) fn face_uv(
 /// interior faces always emit. Corners get the same geometry-aware AO as full
 /// cubes, so partial blocks shade like everything around them.
 #[allow(clippy::too_many_arguments)]
-fn emit_partial_cell<F, O, S>(
+fn emit_partial_cell<F, O>(
     registry: &BlockRegistry,
     prototype: &BlockPrototype,
     data: u8,
@@ -787,16 +820,12 @@ fn emit_partial_cell<F, O, S>(
     local: (i32, i32, i32),
     get: &F,
     get_data: &O,
-    sample_world: &S,
-    light_cache: &mut HashMap<IVec3, f32>,
-    sun: Vec3,
-    shadow_quality: u8,
+    light_map: &LightMap,
     verts: &mut Vec<VoxelVertex>,
     indices: &mut Vec<u32>,
 ) where
     F: Fn(i32, i32, i32) -> BlockId,
     O: Fn(i32, i32, i32) -> Option<u8>,
-    S: Fn(IVec3) -> BlockId,
 {
     let (lx, ly, lz) = local;
     let eps = 1e-4;
@@ -832,22 +861,15 @@ fn emit_partial_cell<F, O, S>(
             let mut ao_levels = [3usize; 4];
             // Light samples the cell the face opens into (or this cell for
             // interior faces), exactly like full-cube faces.
-            let air_cell = if on_boundary {
-                base + IVec3::new(lx + nx, ly + ny, lz + nz)
+            let air_local = if on_boundary {
+                IVec3::new(lx + nx, ly + ny, lz + nz)
             } else {
-                base + IVec3::new(lx, ly, lz)
+                IVec3::new(lx, ly, lz)
             };
             let light = if prototype.emissive {
                 1.0
             } else {
-                cached_light(
-                    registry,
-                    light_cache,
-                    sample_world,
-                    sun,
-                    shadow_quality,
-                    air_cell,
-                )
+                light_map.get(air_local) as f32 / LIGHT_MAX as f32
             };
             for c in 0..4 {
                 let corner = face.corners[c];
@@ -919,56 +941,95 @@ mod tests {
     use crate::world::chunk::flat_terrain_block;
 
     #[test]
-    fn baked_light_prefers_open_sky_and_lets_glass_through() {
+    fn sky_columns_fall_straight_and_a_roof_cuts_them_to_zero() {
         let registry = BlockRegistry::builtin();
-        let sun = SUN_DIR.normalize();
-
-        let open = |_p: IVec3| BlockId::Air;
-        let sky = baked_light(&registry, &open, sun, 2, IVec3::ZERO);
-        assert!(sky > 0.9, "open sky stays bright: {sky}");
-
-        // Sealed on all six sides at step one: a room far from any opening.
-        let sealed = |p: IVec3| {
-            if p == IVec3::ZERO {
-                BlockId::Air
-            } else {
-                BlockId::Stone
-            }
-        };
-        let room = baked_light(&registry, &sealed, sun, 2, IVec3::ZERO);
-        assert!(room < 0.1, "a sealed cell goes dark: {room}");
-
-        // Glass is transparent for both the openness and the sun test.
-        let glazed = |p: IVec3| {
-            if p == IVec3::ZERO {
-                BlockId::Air
-            } else {
-                BlockId::Glass
-            }
-        };
-        let window = baked_light(&registry, &glazed, sun, 2, IVec3::ZERO);
-        assert!(window > 0.8, "glass does not block the light: {window}");
-
-        // A roof one cell up shadows the ground without closing the sides.
-        let roofed = |p: IVec3| {
-            if p.y >= 1 {
+        // Open sky everywhere except a 3x3 stone roof at y = 2 over the middle.
+        let get = |x: i32, y: i32, z: i32| -> BlockId {
+            let over_roof = (-1..=1).contains(&x) && (-1..=1).contains(&z) && y == 2;
+            if over_roof {
                 BlockId::Stone
             } else {
                 BlockId::Air
             }
         };
-        let shade = baked_light(&registry, &roofed, sun, 2, IVec3::ZERO);
-        assert!(shade < sky * 0.6, "the roof casts a shadow: {shade}");
+        let map = compute_light(&registry, &get);
+        // Open column: full sky; above the roof too (the cut only goes down).
+        assert_eq!(map.get(IVec3::new(10, 0, 10)), LIGHT_MAX, "open sky");
+        assert_eq!(map.get(IVec3::new(0, 3, 0)), LIGHT_MAX, "above the roof");
+        // Under the roof the vertical column is dead, but open neighbours bleed
+        // light in at -1 per block: perimeter 14, centre 13.
+        assert_eq!(map.get(IVec3::new(1, 1, 0)), LIGHT_MAX - 1, "bleeds in");
+        assert_eq!(map.get(IVec3::new(0, 1, 0)), LIGHT_MAX - 2, "two blocks in");
+    }
 
-        // Quality 0 keeps the sun fully open: the sealed room keeps only the
-        // faint ambient floor, no cast shadow multiplies it further.
-        let unlit = baked_light(&registry, &sealed, sun, 0, IVec3::ZERO);
-        assert!(
-            (unlit - 0.06).abs() < 0.01,
-            "no-shadow stop keeps the sealed floor: {unlit}"
+    #[test]
+    fn a_sealed_cell_with_a_lid_stays_at_zero() {
+        let registry = BlockRegistry::builtin();
+        // One air cell inside solid stone: no sky above, no lateral sources.
+        let get = |x: i32, y: i32, z: i32| -> BlockId {
+            if x == 0 && y == 0 && z == 0 {
+                BlockId::Air
+            } else {
+                BlockId::Stone
+            }
+        };
+        let map = compute_light(&registry, &get);
+        assert_eq!(
+            map.get(IVec3::ZERO),
+            0,
+            "a block overhead with no light-carrying neighbours means zero"
         );
-        let open0 = baked_light(&registry, &open, sun, 0, IVec3::ZERO);
-        assert!((open0 - 1.0).abs() < 0.01, "open sky at stop 0: {open0}");
+    }
+
+    #[test]
+    fn glass_passes_the_sky_column() {
+        let registry = BlockRegistry::builtin();
+        let get = |x: i32, y: i32, z: i32| -> BlockId {
+            if x == 0 && y == 2 && z == 0 {
+                BlockId::Glass
+            } else {
+                BlockId::Air
+            }
+        };
+        let map = compute_light(&registry, &get);
+        assert_eq!(
+            map.get(IVec3::new(0, 1, 0)),
+            LIGHT_MAX,
+            "glass is not a roof"
+        );
+    }
+
+    #[test]
+    fn emissive_blocks_flood_their_chamber_with_attenuation() {
+        let registry = BlockRegistry::builtin();
+        // A 3x3x3 stone shell with one lamp at the centre: sky is cut off, so
+        // every level comes from the lamp, -1 per block of distance.
+        let get = |x: i32, y: i32, z: i32| -> BlockId {
+            let inside = (0..=2).contains(&x) && (0..=2).contains(&y) && (0..=2).contains(&z);
+            if (x, y, z) == (1, 1, 1) {
+                BlockId::Lamp
+            } else if inside {
+                BlockId::Air
+            } else {
+                BlockId::Stone
+            }
+        };
+        let map = compute_light(&registry, &get);
+        assert_eq!(
+            map.get(IVec3::new(0, 1, 1)),
+            LIGHT_MAX,
+            "directly beside the lamp"
+        );
+        assert_eq!(
+            map.get(IVec3::new(0, 0, 1)),
+            LIGHT_MAX - 1,
+            "one block further"
+        );
+        assert_eq!(
+            map.get(IVec3::new(0, 0, 0)),
+            LIGHT_MAX - 2,
+            "the far corner fades twice"
+        );
     }
 
     #[test]
@@ -1004,12 +1065,11 @@ mod tests {
     fn sky_and_sealed_stone_chunks_produce_zero_triangles() {
         let registry = BlockRegistry::builtin();
         let sky = CubicChunk::new_flat(IVec3::new(0, 2, 0));
-        let sky_mesh = mesh_cubic_chunk(&registry, &sky, 2, |p| flat_terrain_block(p.y), |_| false);
+        let sky_mesh = mesh_cubic_chunk(&registry, &sky, |p| flat_terrain_block(p.y), |_| false);
         assert!(sky_mesh.is_empty());
 
         let deep = CubicChunk::new_flat(IVec3::new(0, -3, 0));
-        let deep_mesh =
-            mesh_cubic_chunk(&registry, &deep, 2, |p| flat_terrain_block(p.y), |_| true);
+        let deep_mesh = mesh_cubic_chunk(&registry, &deep, |p| flat_terrain_block(p.y), |_| true);
         assert!(deep_mesh.is_empty());
     }
 
@@ -1019,7 +1079,7 @@ mod tests {
         let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
         chunk.set(8, 7, 8, BlockId::Glass, 0, &registry);
         chunk.set(8, 8, 8, BlockId::Glass, 0, &registry);
-        let mesh = mesh_cubic_chunk(&registry, &chunk, 2, |_| BlockId::Air, |_| false);
+        let mesh = mesh_cubic_chunk(&registry, &chunk, |_| BlockId::Air, |_| false);
 
         // 2 panes x 4 sides + top + bottom = 10 quads; the shared glass face is culled.
         assert_eq!(mesh.trans_indices.len(), 10 * 6);
@@ -1039,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn lone_slab_in_the_sky_stays_fully_lit() {
+    fn lone_slab_in_the_sky_is_lit_except_its_underside() {
         let registry = BlockRegistry::builtin();
         let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
         chunk.set(
@@ -1050,16 +1110,21 @@ mod tests {
             crate::world::shape::SLAB_BOTTOM,
             &registry,
         );
-        let mesh = mesh_cubic_chunk(&registry, &chunk, 2, |p| flat_terrain_block(p.y), |_| false);
+        let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
         assert!(!mesh.opaque_vertices.is_empty(), "the slab must mesh");
-        assert!(
-            mesh.opaque_vertices.iter().all(|v| v.ao == 255),
-            "nothing occludes a lone slab, got {:?}",
-            mesh.opaque_vertices
-                .iter()
-                .map(|v| v.ao)
-                .collect::<Vec<_>>()
-        );
+        // The slab overhead cuts the cell below from 15 to 0, but the open
+        // sides still bleed one step in (14/15 -> 238): the vertical shadow
+        // only reaches zero when no neighbour carries light, as specified.
+        let mut undersides = 0;
+        for v in &mesh.opaque_vertices {
+            if v.packed_face == 1 {
+                assert_eq!(v.ao, 238, "underside: sky cut, one bleed step remains");
+                undersides += 1;
+            } else {
+                assert_eq!(v.ao, 255, "open sky lights every other face");
+            }
+        }
+        assert_eq!(undersides, 4, "exactly the bottom face is shadowed");
     }
 
     #[test]
@@ -1079,7 +1144,7 @@ mod tests {
             crate::world::shape::SLAB_TOP,
             &registry,
         );
-        let mesh = mesh_cubic_chunk(&registry, &chunk, 2, |p| flat_terrain_block(p.y), |_| false);
+        let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
         let ground_top: Vec<_> = mesh
             .opaque_vertices
             .iter()
@@ -1102,7 +1167,7 @@ mod tests {
                 chunk.set(x, 7, z, BlockId::Stone, 0, &registry);
             }
         }
-        let mesh = mesh_cubic_chunk(&registry, &chunk, 2, |p| flat_terrain_block(p.y), |_| false);
+        let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
         // The 4x2 platform's open-sky tops share one key and merge into a single
         // rectangle: world y of the top plane is 32 + 7 + 1 = 40.
         let top: Vec<_> = mesh
@@ -1138,7 +1203,6 @@ mod tests {
         let mesh = mesh_cubic_chunk(
             &registry,
             &surface,
-            2,
             |p| flat_terrain_block(p.y),
             |c| c.y < 0,
         );

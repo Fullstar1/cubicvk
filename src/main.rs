@@ -121,7 +121,6 @@ impl App {
         let settings = crate::settings::Settings::load();
         let mut world = CubicWorld::new(true, Arc::clone(&registry));
         world.set_horiz_radius(settings.render_distance);
-        world.shadow_quality = settings.shadow_quality as u8;
         Ok(Self {
             renderer: None,
             window: None,
@@ -294,8 +293,7 @@ impl App {
                     // Sliders only arrive as SettingValue with a real ratio.
                     crate::settings::SettingKind::RenderDistance
                     | crate::settings::SettingKind::MaxFps
-                    | crate::settings::SettingKind::UiScale
-                    | crate::settings::SettingKind::ShadowQuality => {}
+                    | crate::settings::SettingKind::UiScale => {}
                 }
                 self.on_settings_changed(&old);
             }
@@ -440,14 +438,8 @@ impl App {
         if old.render_distance != self.settings.render_distance {
             self.world.set_horiz_radius(self.effective_radius());
         }
-        if old.shadow_quality != self.settings.shadow_quality {
-            // Re-bake vertex light everywhere; chunks remesh through dirty.
-            self.world
-                .set_shadow_quality(self.settings.shadow_quality as u8);
-        }
         let radius = self.effective_radius();
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_shadow_quality(self.settings.shadow_quality as u8);
             renderer.set_render_distance(radius);
             if crate::settings::Settings::vsync_changed(old, &self.settings) {
                 renderer.set_vsync(self.settings.vsync);
@@ -491,7 +483,6 @@ impl App {
         let mesh = mesh_cubic_chunk(
             &self.registry,
             chunk,
-            self.world.shadow_quality,
             |p| world.get_block(p),
             |n| world.is_chunk_fully_opaque(n),
         );
@@ -1228,7 +1219,6 @@ impl ApplicationHandler for App {
         let mut renderer = VulkanRenderer::new(&window, &self.registry)
             .expect("failed to initialize Vulkan renderer");
         renderer.set_vsync(self.settings.vsync);
-        renderer.set_shadow_quality(self.settings.shadow_quality as u8);
         renderer.set_render_distance(self.effective_radius());
 
         self.window = Some(window);

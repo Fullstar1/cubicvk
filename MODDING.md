@@ -198,13 +198,13 @@ or `glslc -o shaders/voxel.frag.spv shaders/voxel.frag`) and it replaces the
 embedded one on the next launch. Valid files carry the SPIR-V magic; anything
 else is ignored with a warning and the built-in module stays. The voxel
 fragment shader's push-constant `params` carries `x` = alpha cutoff,
-`y` = the directional sun term (zero at the "off" shadow stop), `z` = the
-shadow-quality stop (0 off / 1 simple / 2 soft — the baked per-vertex light
-already carries the room darkening, contact AO and cast shadows in the `ao`
-attribute; "soft" bakes a five-ray sun cone for penumbra edges) and `w` = the
+`y` = the directional sun term (always on), `z` = reserved (zero) and `w` = the
 texture layer of the sky sun billboard (drawn fullbright and fog-free) — keep
-that layout if you rewrite it, or the quality stops, glass alpha-test and sun
-break.
+that layout if you rewrite it, or the glass alpha-test and sun break. Vertex
+light is a Minecraft-style level field (0-15): sky columns fall straight down
+and are cut dead by any block overhead, emissive blocks flood their neighbours,
+and light spreads six directions at -1 per block — vertical shadows only, no
+directional cast shadows.
 
 ## Interface textures
 
@@ -217,10 +217,9 @@ files keep the flat fills, so the game runs unchanged without them.
 ## Settings and world files
 
 `settings.cfg` (key=value, written next to the executable) stores the graphics
-choices: `render_distance` (2-64 chunks), `shadow_quality` (0 = none,
-1 = simple, 2 = soft — the old `shadows`/`soft_shadows` toggles from earlier
-files map onto these stops automatically), `max_fps` (30-240), `vsync` and
-`ui_scale` (2.0-4.0). Over the main-menu panorama the streaming radius and
+choices: `render_distance` (2-64 chunks), `max_fps` (30-240), `vsync` and
+`ui_scale` (2.0-4.0). Retired keys (`shadow_quality`, `shadows`,
+`soft_shadows`) from older files are ignored. Over the main-menu panorama the streaming radius and
 fog clamp to 8 chunks no matter what the slider says. One unified SETTINGS
 menu (pause menu, main menu or `F1`) stacks those graphics rows over the
 controls reference — the separate CONTROLS button is gone. Sliders snap to
