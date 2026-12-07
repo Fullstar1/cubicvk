@@ -117,6 +117,12 @@ impl App {
                 info.block_count
             );
         }
+        if !registry.has_base_mod() {
+            log::warn!(
+                "Base mod missing: restore {}/cubicvk and restart",
+                mods_dir.display()
+            );
+        }
         let player = Player::new();
         let settings = crate::settings::Settings::load();
         let mut world = CubicWorld::new(true, Arc::clone(&registry));
@@ -222,7 +228,14 @@ impl App {
                 }
             }
             // Main menu / world flow.
-            UiAction::Singleplayer => self.open_sub(UiScreen::Worlds),
+            UiAction::Singleplayer => {
+                if self.registry.has_base_mod() {
+                    self.open_sub(UiScreen::Worlds);
+                } else {
+                    self.lan.status =
+                        "BASE MOD CUBICVK MISSING - RESTORE MODS/CUBICVK AND RESTART".to_owned();
+                }
+            }
             UiAction::WorldSlot(slot) => self.enter_world_slot(slot),
             UiAction::DeleteSlot(slot) => {
                 if self.pending_delete == Some(slot) {
@@ -253,6 +266,11 @@ impl App {
                 }
             }
             UiAction::Join => {
+                if !self.registry.has_base_mod() {
+                    self.lan.status =
+                        "BASE MOD CUBICVK MISSING - RESTORE MODS/CUBICVK AND RESTART".to_owned();
+                    return;
+                }
                 if !matches!(self.lan.state, LanState::Joining { .. }) {
                     if let Err(err) = self.lan.start_join() {
                         self.lan.status = format!("Join failed: {err:#}");
@@ -271,6 +289,11 @@ impl App {
             }
             UiAction::SelectServer(index) => self.lan.select_server(index),
             UiAction::Connect => {
+                if !self.registry.has_base_mod() {
+                    self.lan.status =
+                        "BASE MOD CUBICVK MISSING - RESTORE MODS/CUBICVK AND RESTART".to_owned();
+                    return;
+                }
                 match self
                     .lan
                     .connect_selected("PLAYER", &self.registry, &mut self.world)
@@ -403,6 +426,11 @@ impl App {
 
     /// Enter world slot 0-6: load the saved file or start a fresh flat world.
     fn enter_world_slot(&mut self, slot: u8) {
+        if !self.registry.has_base_mod() {
+            self.lan.status =
+                "BASE MOD CUBICVK MISSING - RESTORE MODS/CUBICVK AND RESTART".to_owned();
+            return;
+        }
         if slot as usize >= world::save::WORLD_SLOTS {
             return;
         }

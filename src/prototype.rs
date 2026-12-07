@@ -88,6 +88,7 @@ pub struct BlockRegistry {
     by_key: HashMap<String, BlockId>,
     pub hotbar: Vec<BlockId>,
     pub mods: Vec<LoadedMod>,
+    base_loaded: bool,
     texture_layers: u32,
     /// Decoded 16x16 file pixels per texture layer; a file shared by several
     /// faces (or blocks) lives on one layer and appears here once.
@@ -191,6 +192,7 @@ impl BlockRegistry {
             by_key: HashMap::new(),
             hotbar: Vec::new(),
             mods: Vec::new(),
+            base_loaded: false,
             texture_layers: 0,
             layer_pixels: HashMap::new(),
             file_layers: HashMap::new(),
@@ -217,36 +219,37 @@ impl BlockRegistry {
         registry
     }
 
-    /// The base blocks, compiled in from `mods/cubicvk` - the exact folder the
-    /// shipped game loads from disk at startup. Tests and installs without the
-    /// folder fall back to this copy, so ids, keys and hotbar order match.
+    /// Load the shipped base mod from disk for tests, without any compiled-in assets.
+    #[cfg(test)]
     pub fn builtin() -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods/cubicvk");
+        let text = fs::read_to_string(path.join("manifest.json")).expect("base manifest");
+        let manifest: Manifest = serde_json::from_str(&text).expect("base manifest JSON");
         let mut registry = Self::air_only();
-        let file: BlockFile = serde_json::from_str(include_str!("../mods/cubicvk/blocks.json"))
-            .context("parsing compiled-in mods/cubicvk/blocks.json")
-            .expect("mods/cubicvk/blocks.json must parse");
         registry
-            .apply_block_file("cubicvk", file, "embedded:cubicvk", &embedded_texture)
-            .expect("mods/cubicvk/blocks.json must register");
-        // The JSON declares the ids; these consts are the engine's names for
-        // them (saves, raycast and tests refer to BlockId::Slab and friends).
-        debug_assert_eq!(registry.id("cubicvk:slab"), Some(BlockId::Slab));
-        debug_assert_eq!(registry.id("cubicvk:stairs"), Some(BlockId::Stairs));
-        debug_assert_eq!(
-            registry.id("cubicvk:vertical_slab"),
-            Some(BlockId::VerticalSlab)
-        );
+            .load_one("cubicvk", &manifest, &path)
+            .expect("base mod");
         registry
+    }
+
+    /// Worlds require the base mod, which owns the engine's terrain block IDs.
+    pub fn has_base_mod(&self) -> bool {
+        self.base_loaded
     }
 
     /// Load each directory in `mods/` (manifest.json + blocks.json) in deterministic
     /// dependency order. Fail clearly on invalid content rather than silently dropping it.
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
         if !dir.exists() {
-            return Ok(Self::builtin());
+            return Ok(Self::air_only());
         }
         if !dir.is_dir() {
             bail!("mods path {} is not a directory", dir.display());
+        }
+        // Without the base mod no worlds (or dependent mods) can be loaded.
+        // Keep the menu available with an air-only registry instead.
+        if !dir.join("cubicvk").exists() {
+            return Ok(Self::air_only());
         }
         let mut manifests = BTreeMap::<String, (Manifest, PathBuf)>::new();
         for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
@@ -277,15 +280,32 @@ impl BlockRegistry {
             manifests.insert(mod_id, (manifest, path));
         }
 
-        // The base mod loads first so its ids stay 1..N; without the folder on
-        // disk the compiled-in copy from `builtin()` already filled those slots.
-        let mut registry = if manifests.contains_key("cubicvk") {
-            Self::air_only()
-        } else {
-            Self::builtin()
-        };
-        if let Some((manifest, path)) = manifests.remove("cubicvk") {
-            registry.load_one("cubicvk", &manifest, &path)?;
+        // The engine's terrain and save format still rely on these stable IDs.
+        let mut registry = Self::air_only();
+        let (manifest, path) = manifests
+            .remove("cubicvk")
+            .ok_or_else(|| anyhow!("missing base mod cubicvk"))?;
+        registry.load_one("cubicvk", &manifest, &path)?;
+        for (index, name) in [
+            "grass",
+            "dirt",
+            "stone",
+            "cobble",
+            "log",
+            "planks",
+            "brick",
+            "glass",
+            "lamp",
+            "slab",
+            "stairs",
+            "door",
+            "vertical_slab",
+        ]
+        .iter()
+        .enumerate()
+        {
+            ensure!(registry.id(&format!("cubicvk:{name}")) == Some(BlockId((index + 1) as u16)),
+                "base mod cubicvk: expected {name} at block ID {}; restore the required block order", index + 1);
         }
         let mut marks = HashMap::<String, u8>::new();
         let mut order = Vec::new();
@@ -309,6 +329,9 @@ impl BlockRegistry {
         let scope = path.display().to_string();
         let load_png = |rel: &str| load_texture_rgba(&path.join(rel));
         let block_count = self.apply_block_file(id, data, &scope, &load_png)?;
+        if id == "cubicvk" {
+            self.base_loaded = true;
+        }
         self.mods.push(LoadedMod {
             id: id.to_owned(),
             title: manifest.title.clone(),
@@ -788,40 +811,6 @@ fn decode_texture_png<R: std::io::Read>(source: R, label: &str) -> Result<Box<[u
     Ok(out)
 }
 
-/// The compiled-in copy of `mods/cubicvk`'s texture files (see `builtin`).
-fn embedded_texture(rel: &str) -> Result<Box<[u8; 1024]>> {
-    const FILES: &[(&str, &[u8])] = &[
-        (
-            "grass_top.png",
-            include_bytes!("../mods/cubicvk/grass_top.png"),
-        ),
-        (
-            "grass_side.png",
-            include_bytes!("../mods/cubicvk/grass_side.png"),
-        ),
-        (
-            "grass_side_overlay.png",
-            include_bytes!("../mods/cubicvk/grass_side_overlay.png"),
-        ),
-        ("dirt.png", include_bytes!("../mods/cubicvk/dirt.png")),
-        ("stone.png", include_bytes!("../mods/cubicvk/stone.png")),
-        ("cobble.png", include_bytes!("../mods/cubicvk/cobble.png")),
-        (
-            "log_side.png",
-            include_bytes!("../mods/cubicvk/log_side.png"),
-        ),
-        ("log_top.png", include_bytes!("../mods/cubicvk/log_top.png")),
-        ("planks.png", include_bytes!("../mods/cubicvk/planks.png")),
-        ("brick.png", include_bytes!("../mods/cubicvk/brick.png")),
-        ("glass.png", include_bytes!("../mods/cubicvk/glass.png")),
-        ("lamp.png", include_bytes!("../mods/cubicvk/lamp.png")),
-    ];
-    let Some((_, bytes)) = FILES.iter().find(|(name, _)| *name == rel) else {
-        bail!("compiled-in mods/cubicvk has no texture '{rel}'");
-    };
-    decode_texture_png(*bytes, &format!("mods/cubicvk/{rel}"))
-}
-
 fn validate_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 48
@@ -891,6 +880,15 @@ mod tests {
                 NEXT_TEST.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir_all(&dir).unwrap();
+            let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods/cubicvk");
+            let target = dir.join("cubicvk");
+            fs::create_dir_all(&target).unwrap();
+            for entry in fs::read_dir(base).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+                }
+            }
             Self(dir)
         }
 
@@ -912,6 +910,69 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn missing_base_mod_leaves_air_only_and_no_hotbar() {
+        let dir = TestMods::new();
+        fs::remove_dir_all(dir.0.join("cubicvk")).unwrap();
+        let reg = BlockRegistry::load_from_dir(&dir.0).unwrap();
+        assert!(!reg.has_base_mod());
+        assert!(reg.hotbar.is_empty());
+        assert_eq!(reg.id("cubicvk:air"), Some(BlockId::Air));
+        assert_eq!(reg.id("cubicvk:grass"), None);
+        assert!(!BlockRegistry::load_from_dir(&dir.0.join("missing"))
+            .unwrap()
+            .has_base_mod());
+    }
+
+    #[test]
+    fn base_texture_names_are_read_from_json_at_runtime() {
+        let dir = TestMods::new();
+        let base = dir.0.join("cubicvk");
+        let path = base.join("blocks.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let grass = json["blocks"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|block| block["id"] == "grass")
+            .unwrap();
+        for (field, new) in [
+            ("texture_top", "renamed_top.png"),
+            ("texture_side", "renamed_side.png"),
+            ("texture_overlay_side", "renamed_overlay.png"),
+        ] {
+            let old = grass[field].as_str().unwrap();
+            fs::rename(base.join(old), base.join(new)).unwrap();
+            grass[field] = new.into();
+        }
+        fs::write(path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let reg = BlockRegistry::load_from_dir(&dir.0).unwrap();
+        assert!(reg.has_base_mod());
+        assert!(reg
+            .layer_pixels
+            .contains_key(&reg.get(BlockId::Grass).layers[0]));
+        assert!(reg
+            .layer_pixels
+            .contains_key(&reg.get(BlockId::Grass).layers[2]));
+    }
+
+    #[test]
+    fn missing_base_leaves_menu_world_empty() {
+        use std::sync::Arc;
+        let dir = TestMods::new();
+        fs::remove_dir_all(dir.0.join("cubicvk")).unwrap();
+        let reg = Arc::new(BlockRegistry::load_from_dir(&dir.0).unwrap());
+        let mut world = crate::world::CubicWorld::new(true, Arc::clone(&reg));
+        assert!(world.chunks.is_empty());
+        assert_eq!(world.get_block(glam::IVec3::new(0, -100, 0)), BlockId::Air);
+        world.stream_around(glam::Vec3::ZERO);
+        assert!(world.chunks.is_empty());
+        let mut player = crate::player::Player::new();
+        assert_eq!(player.selected_block(&reg), BlockId::Air);
+        player.select_scroll(1, &reg);
     }
 
     #[test]
@@ -940,7 +1001,7 @@ mod tests {
             r##"{"blocks":[{"id":"tile","name":"Core Tile","color":"#eeeeee"}]}"##,
         );
         let reg = BlockRegistry::load_from_dir(&dir.0).unwrap();
-        assert_eq!(reg.mods[0].id, "coremod");
+        assert_eq!(reg.mods[1].id, "coremod");
         assert_eq!(reg.id("coremod:tile"), Some(BlockId(14)));
         assert_eq!(reg.id("zinc:tile"), Some(BlockId(15)));
         assert_eq!(reg.hotbar.len(), 15);
@@ -973,7 +1034,7 @@ mod tests {
         dir.add("windows", &[], r##"{"blocks":[{"id":"smoke","name":"Smoke Glass","color":"#607a99","transparent":true,"connect_group":"windows:smoke"}]}"##);
         let reg = BlockRegistry::load_from_dir(&dir.0).unwrap();
         let id = reg.id("windows:smoke").unwrap();
-        // The compiled-in base holds 27 layers; the block's own face is 27,
+        // The base mod holds 27 layers; the block's own face is 27,
         // its 16 variants follow at 28.
         assert_eq!(reg.get(id).connected_start, Some(28));
         assert_eq!(reg.texture_layer_count(), 44);
@@ -1106,17 +1167,35 @@ mod tests {
                 embedded.layer_pixels[&built.layers[slot]]
             );
         }
-        let mut top = embedded_texture("grass_top.png").unwrap();
-        tint_pixels(&mut top, [127, 178, 56]);
+        let json = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("mods/cubicvk/blocks.json"),
+        )
+        .unwrap();
+        let file: BlockFile = serde_json::from_str(&json).unwrap();
+        let spec = file
+            .blocks
+            .iter()
+            .find(|block| block.id == "grass")
+            .unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods/cubicvk");
+        let mut top = load_texture_rgba(&path.join(spec.texture_top.as_ref().unwrap())).unwrap();
+        tint_pixels(
+            &mut top,
+            parse_hex_color(spec.texture_tint_top.as_ref().unwrap()).unwrap(),
+        );
         assert_eq!(disk.layer_pixels[&grass.layers[0]], top);
-        let mut side = embedded_texture("grass_side.png").unwrap();
-        let mut overlay = embedded_texture("grass_side_overlay.png").unwrap();
-        tint_pixels(&mut overlay, [127, 178, 56]);
+        let mut side = load_texture_rgba(&path.join(spec.texture_side.as_ref().unwrap())).unwrap();
+        let mut overlay =
+            load_texture_rgba(&path.join(spec.texture_overlay_side.as_ref().unwrap())).unwrap();
+        tint_pixels(
+            &mut overlay,
+            parse_hex_color(spec.texture_overlay_tint_side.as_ref().unwrap()).unwrap(),
+        );
         composite_over(&mut side, &overlay);
         assert_eq!(disk.layer_pixels[&grass.layers[2]], side);
         assert_eq!(
             disk.layer_pixels[&grass.layers[1]],
-            embedded_texture("dirt.png").unwrap()
+            load_texture_rgba(&path.join(spec.texture_bottom.as_ref().unwrap())).unwrap()
         );
     }
 

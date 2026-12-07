@@ -101,7 +101,8 @@ Block fields:
 Air stays engine-side (ID 0). Every other core block — grass through
 vertical slab (IDs 1-13) — is declared by the shipped base mod
 `mods/cubicvk/`, which loads first; mod blocks start at ID 14 in dependency
-order. A `blocks.json` may end with a `"hotbar": ["grass", ...]` array that
+order. These core IDs currently have to remain in their existing order: terrain,
+saves and several engine features still depend on them. A `blocks.json` may end with a `"hotbar": ["grass", ...]` array that
 sets the exact slot order contributed by that file (the base mod uses it
 because the hotbar order differs from id order). Registration stops with an
 actionable error on duplicate keys, invalid content, missing dependencies,

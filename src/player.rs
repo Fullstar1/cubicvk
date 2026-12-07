@@ -94,7 +94,11 @@ impl Player {
     }
 
     pub fn selected_block(&self, registry: &BlockRegistry) -> BlockId {
-        registry.hotbar[self.selected_slot % registry.hotbar.len()]
+        if registry.hotbar.is_empty() {
+            BlockId::Air
+        } else {
+            registry.hotbar[self.selected_slot % registry.hotbar.len()]
+        }
     }
 
     pub fn on_mouse_delta(&mut self, dx: f64, dy: f64) {
@@ -116,6 +120,9 @@ impl Player {
 
     pub fn select_scroll(&mut self, delta: i32, registry: &BlockRegistry) {
         let len = registry.hotbar.len() as i32;
+        if len == 0 {
+            return;
+        }
         self.selected_slot = (self.selected_slot as i32 + delta).rem_euclid(len) as usize;
     }
 

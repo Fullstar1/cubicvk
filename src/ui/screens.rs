@@ -232,7 +232,17 @@ pub fn build_ui(
 
         match (&model.screen, &model.lan.state) {
             (UiScreen::MainMenu, _) => {
-                if model.lan.status.is_empty() {
+                if !model.registry.has_base_mod() {
+                    painter.text_wrapped(
+                        x + pad,
+                        y + 89.0,
+                        "BASE MOD CUBICVK MISSING - RESTORE MODS/CUBICVK AND RESTART",
+                        1.35,
+                        ORANGE,
+                        w - pad * 2.0,
+                        2,
+                    );
+                } else if model.lan.status.is_empty() {
                     painter.text(
                         x + pad,
                         y + 89.0,

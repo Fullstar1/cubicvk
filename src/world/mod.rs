@@ -53,7 +53,7 @@ impl CubicWorld {
             last_center: None,
         };
         world.stream_around(Vec3::new(0.0, 2.0, 0.0));
-        if with_showcase {
+        if with_showcase && world.registry.has_base_mod() {
             world.stamp_showcase();
         }
         world
@@ -78,7 +78,7 @@ impl CubicWorld {
         self.last_center = None;
         self.terrain = terrain;
         self.stream_around(Vec3::new(0.0, 2.0, 0.0));
-        if with_showcase {
+        if with_showcase && self.registry.has_base_mod() {
             self.stamp_showcase();
         }
         removed
@@ -157,6 +157,9 @@ impl CubicWorld {
     }
 
     pub fn get_block(&self, pos: IVec3) -> BlockId {
+        if !self.registry.has_base_mod() {
+            return BlockId::Air;
+        }
         let ccoord = world_to_chunk(pos);
         match self.chunks.get(&ccoord) {
             Some(c) => c.get(
@@ -296,6 +299,9 @@ impl CubicWorld {
     /// Streams 16x16x16 cubic chunks around the camera both horizontally and vertically.
     /// Returns unloaded chunk coordinates whose Vulkan buffers should be freed.
     pub fn stream_around(&mut self, pos: Vec3) -> Vec<IVec3> {
+        if !self.registry.has_base_mod() {
+            return Vec::new();
+        }
         let center = world_to_chunk(pos.floor().as_ivec3());
         if self.last_center == Some(center) {
             return Vec::new();
