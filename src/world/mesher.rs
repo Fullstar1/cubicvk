@@ -1113,10 +1113,22 @@ mod tests {
         assert_eq!(top.len(), 4, "the 4x2 platform top merges into one quad");
         // +Y uv: u runs along x (must tile 4), v along z (must tile 2). A swap or
         // a lost scale here is exactly the "texture stretched over a region" bug.
-        let max_u = top.iter().map(|v| v.uv[0]).fold(f32::NEG_INFINITY, f32::max);
-        let max_v = top.iter().map(|v| v.uv[1]).fold(f32::NEG_INFINITY, f32::max);
-        assert!((max_u - 4.0).abs() < 1e-4, "u tiles 4 blocks along x, got {max_u}");
-        assert!((max_v - 2.0).abs() < 1e-4, "v tiles 2 blocks along z, got {max_v}");
+        let max_u = top
+            .iter()
+            .map(|v| v.uv[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_v = top
+            .iter()
+            .map(|v| v.uv[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (max_u - 4.0).abs() < 1e-4,
+            "u tiles 4 blocks along x, got {max_u}"
+        );
+        assert!(
+            (max_v - 2.0).abs() < 1e-4,
+            "v tiles 2 blocks along z, got {max_v}"
+        );
     }
 
     #[test]
