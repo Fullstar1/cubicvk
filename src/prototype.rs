@@ -624,12 +624,21 @@ fn decode_texture_png<R: std::io::Read>(source: R, label: &str) -> Result<Box<[u
 /// The compiled-in copy of `mods/cubicvk`'s texture files (see `builtin`).
 fn embedded_texture(rel: &str) -> Result<Box<[u8; 1024]>> {
     const FILES: &[(&str, &[u8])] = &[
-        ("grass_top.png", include_bytes!("../mods/cubicvk/grass_top.png")),
-        ("grass_side.png", include_bytes!("../mods/cubicvk/grass_side.png")),
+        (
+            "grass_top.png",
+            include_bytes!("../mods/cubicvk/grass_top.png"),
+        ),
+        (
+            "grass_side.png",
+            include_bytes!("../mods/cubicvk/grass_side.png"),
+        ),
         ("dirt.png", include_bytes!("../mods/cubicvk/dirt.png")),
         ("stone.png", include_bytes!("../mods/cubicvk/stone.png")),
         ("cobble.png", include_bytes!("../mods/cubicvk/cobble.png")),
-        ("log_side.png", include_bytes!("../mods/cubicvk/log_side.png")),
+        (
+            "log_side.png",
+            include_bytes!("../mods/cubicvk/log_side.png"),
+        ),
         ("log_top.png", include_bytes!("../mods/cubicvk/log_top.png")),
         ("planks.png", include_bytes!("../mods/cubicvk/planks.png")),
         ("brick.png", include_bytes!("../mods/cubicvk/brick.png")),
