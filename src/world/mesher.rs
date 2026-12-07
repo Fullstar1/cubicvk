@@ -169,11 +169,21 @@ where
     // Sky columns: the first roof over the column kills everything beneath it.
     // Opaque cells keep the level arriving from above (a slab's interior faces
     // sample their own cell) and only then cut the column for cells below.
+    // Thin leaves - doors and vertical slabs - never cut: a door is one object
+    // in two cells, and letting the upper half shadow the lower half made the
+    // panel render split in two.
+    let cuts_sky = |id: BlockId| -> bool {
+        registry.is_opaque(id)
+            && !matches!(
+                registry.get(id).shape,
+                BlockShape::Door | BlockShape::VerticalSlab
+            )
+    };
     for x in -1..=32 {
         for z in -1..=32 {
             let mut level = LIGHT_MAX;
             for y in (33..=33 + LightMap::SKY_LOOKAHEAD).rev() {
-                if registry.is_opaque(sample(IVec3::new(x, y, z))) {
+                if cuts_sky(sample(IVec3::new(x, y, z))) {
                     level = 0;
                     break;
                 }
@@ -181,7 +191,7 @@ where
             for y in (-1..=32).rev() {
                 let cell = IVec3::new(x, y, z);
                 map.set(cell, level);
-                if registry.is_opaque(sample(cell)) {
+                if cuts_sky(sample(cell)) {
                     level = 0;
                 }
             }
@@ -979,6 +989,21 @@ mod tests {
             0,
             "a block overhead with no light-carrying neighbours means zero"
         );
+    }
+
+    #[test]
+    fn a_door_leaves_the_column_open_below_it() {
+        // A closed door is one object in two cells: the upper half must not
+        // cut the sky column the lower half lives in, or the panel renders
+        // split with a dark bottom half.
+        let mut world = World::new(BlockRegistry::builtin(), 64, 64);
+        world.set(IVec3::new(0, 5, 0), BlockId::Door);
+        world.set(IVec3::new(0, 6, 0), BlockId::Door);
+        let map = LightMap::compute(&world);
+        assert_eq!(map.get(IVec3::new(0, 6, 0)), LIGHT_MAX);
+        assert_eq!(map.get(IVec3::new(0, 5, 0)), LIGHT_MAX);
+        // The column keeps falling past the door into the cell below it.
+        assert_eq!(map.get(IVec3::new(0, 4, 0)), LIGHT_MAX);
     }
 
     #[test]
