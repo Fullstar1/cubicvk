@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::net::LanState;
+#[cfg(test)]
 use crate::prototype::BlockShape;
 use crate::world::chunk::world_to_chunk;
 use crate::world::shape::representative_data;
