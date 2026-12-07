@@ -707,7 +707,14 @@ fn push_merged_quad(
             ao,
         });
     }
-    indices.extend_from_slice(&[base_v, base_v + 1, base_v + 2, base_v, base_v + 2, base_v + 3]);
+    indices.extend_from_slice(&[
+        base_v,
+        base_v + 1,
+        base_v + 2,
+        base_v,
+        base_v + 2,
+        base_v + 3,
+    ]);
 }
 
 /// Whether an opaque neighbour hides our whole face `fi`. Full cubes always do; a
@@ -1111,6 +1118,9 @@ mod tests {
         assert_eq!((min_x, max_x), (0.0, 16.0), "rect spans the chunk");
         // UVs tile once per block: the far corner reads 16, not 1.
         let max_u = v.iter().map(|v| v.uv[0]).fold(f32::NEG_INFINITY, f32::max);
-        assert!(max_u >= 15.99, "uv tiles across the merged rect, got {max_u}");
+        assert!(
+            max_u >= 15.99,
+            "uv tiles across the merged rect, got {max_u}"
+        );
     }
 }
