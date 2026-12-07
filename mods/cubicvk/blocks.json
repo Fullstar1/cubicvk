@@ -1,0 +1,124 @@
+{
+  "hotbar": [
+    "grass", "dirt", "stone", "cobble", "log", "planks", "brick",
+    "glass", "lamp", "slab", "vertical_slab", "stairs", "door"
+  ],
+  "blocks": [
+    {
+      "id": "grass",
+      "name": "Grass Block",
+      "color": "#5ea83e",
+      "solid": true,
+      "hotbar": false,
+      "texture_top": "grass_top.png",
+      "texture_side": "grass_side.png",
+      "texture_bottom": "dirt.png"
+    },
+    {
+      "id": "dirt",
+      "name": "Dirt",
+      "color": "#8d6241",
+      "solid": true,
+      "hotbar": false,
+      "texture": "dirt.png"
+    },
+    {
+      "id": "stone",
+      "name": "Stone",
+      "color": "#848b95",
+      "solid": true,
+      "hotbar": false,
+      "texture": "stone.png"
+    },
+    {
+      "id": "cobble",
+      "name": "Cobblestone",
+      "color": "#727982",
+      "solid": true,
+      "hotbar": false,
+      "texture": "cobble.png"
+    },
+    {
+      "id": "log",
+      "name": "Oak Log",
+      "color": "#6b4c30",
+      "solid": true,
+      "hotbar": false,
+      "oriented": true,
+      "texture_top": "log_top.png",
+      "texture_side": "log_side.png",
+      "texture_bottom": "log_top.png"
+    },
+    {
+      "id": "planks",
+      "name": "Oak Planks",
+      "color": "#ba8d55",
+      "solid": true,
+      "hotbar": false,
+      "texture": "planks.png"
+    },
+    {
+      "id": "brick",
+      "name": "Terracotta Brick",
+      "color": "#a84d3a",
+      "solid": true,
+      "hotbar": false,
+      "texture": "brick.png"
+    },
+    {
+      "id": "glass",
+      "name": "Framed Glass",
+      "color": "#98cee0",
+      "solid": true,
+      "transparent": true,
+      "hotbar": false,
+      "texture": "glass.png",
+      "connect_group": "cubicvk:glass"
+    },
+    {
+      "id": "lamp",
+      "name": "Amber Lamp",
+      "color": "#f5a638",
+      "solid": true,
+      "emissive": true,
+      "hotbar": false,
+      "texture": "lamp.png"
+    },
+    {
+      "id": "slab",
+      "name": "Stone Slab",
+      "color": "#848b95",
+      "solid": true,
+      "hotbar": false,
+      "shape": "slab",
+      "texture": "stone.png"
+    },
+    {
+      "id": "stairs",
+      "name": "Oak Stairs",
+      "color": "#ba8d55",
+      "solid": true,
+      "hotbar": false,
+      "shape": "stairs",
+      "texture": "planks.png"
+    },
+    {
+      "id": "door",
+      "name": "Oak Door",
+      "color": "#9a6d43",
+      "solid": true,
+      "hotbar": false,
+      "shape": "door",
+      "texture": "planks.png"
+    },
+    {
+      "id": "vertical_slab",
+      "name": "Vertical Slab",
+      "color": "#848b95",
+      "solid": true,
+      "hotbar": false,
+      "shape": "vertical_slab",
+      "texture": "stone.png"
+    }
+  ]
+}

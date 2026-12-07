@@ -8,7 +8,6 @@ use crate::player_model::{paint_skin_layers, PLAYER_LAYER_COUNT};
 use crate::prototype::{BlockPrototype, BlockRegistry};
 use crate::vulkan::buffer::{host_coherent, GpuBuffer};
 use crate::vulkan::context::VkContext;
-use crate::world::block::{GLASS_VARIANT_BASE, GLASS_VARIANT_COUNT};
 
 const TEX_SIZE: u32 = 16;
 
@@ -277,49 +276,6 @@ impl TextureArray {
     }
 }
 
-/// Decode one embedded base-block PNG (must be exactly 16x16) into RGBA8.
-fn decode_base_png(bytes: &[u8], name: &str) -> Vec<u8> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder
-        .read_info()
-        .unwrap_or_else(|err| panic!("assets/blocks/{name}.png: {err}"));
-    assert_eq!(
-        (reader.info().width, reader.info().height),
-        (16, 16),
-        "assets/blocks/{name}.png must be 16x16"
-    );
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader
-        .next_frame(&mut buf)
-        .unwrap_or_else(|err| panic!("assets/blocks/{name}.png: {err}"));
-    match info.color_type {
-        png::ColorType::Rgba => buf,
-        png::ColorType::Rgb => {
-            let mut rgba = Vec::with_capacity(1024);
-            for pixel in buf[..16 * 16 * 3].chunks_exact(3) {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-            }
-            rgba
-        }
-        png::ColorType::Grayscale => {
-            let mut rgba = Vec::with_capacity(1024);
-            for &luma in buf[..16 * 16].iter() {
-                rgba.extend_from_slice(&[luma, luma, luma, 255]);
-            }
-            rgba
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let mut rgba = Vec::with_capacity(1024);
-            for pixel in buf[..16 * 16 * 2].chunks_exact(2) {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
-            }
-            rgba
-        }
-        other => panic!("assets/blocks/{name}.png: unsupported colour type {other:?}"),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn put(buf: &mut [u8], layer: u32, x: u32, y: u32, r: f32, g: f32, b: f32, a: f32) {
     let i = ((layer * 256 + y * 16 + x) * 4) as usize;
@@ -333,90 +289,31 @@ fn generate_pixels(registry: &BlockRegistry, ui: &UiTextures) -> Vec<u8> {
     let total_layers = registry.texture_layer_count() + PLAYER_LAYER_COUNT + 1 + ui.layer_count();
     let mut buf = vec![0u8; (TEX_SIZE * TEX_SIZE * total_layers * 4) as usize];
 
-    // The eleven base block textures ship as plain 16x16 PNGs in assets/blocks
-    // and decode straight into their array slots (array position = layer number,
-    // the slots the prototypes name). The art lives in files; the engine never
-    // paints base block pixels itself.
-    const BASE_PNGS: [(&str, &[u8]); 11] = [
-        (
-            "grass_top",
-            include_bytes!("../../assets/blocks/grass_top.png"),
-        ),
-        (
-            "grass_side",
-            include_bytes!("../../assets/blocks/grass_side.png"),
-        ),
-        ("dirt", include_bytes!("../../assets/blocks/dirt.png")),
-        ("stone", include_bytes!("../../assets/blocks/stone.png")),
-        ("cobble", include_bytes!("../../assets/blocks/cobble.png")),
-        (
-            "log_side",
-            include_bytes!("../../assets/blocks/log_side.png"),
-        ),
-        ("log_top", include_bytes!("../../assets/blocks/log_top.png")),
-        ("planks", include_bytes!("../../assets/blocks/planks.png")),
-        ("brick", include_bytes!("../../assets/blocks/brick.png")),
-        ("glass", include_bytes!("../../assets/blocks/glass.png")),
-        ("lamp", include_bytes!("../../assets/blocks/lamp.png")),
-    ];
-    for (layer, (name, bytes)) in BASE_PNGS.into_iter().enumerate() {
-        let pixels = decode_base_png(bytes, name);
-        let at = layer * 1024;
-        buf[at..at + 1024].copy_from_slice(&pixels);
-    }
-
-    // Layers 19..34: Connectable glass edge-frame variants (bit0=left, bit1=right,
-    // bit2=bottom, bit3=top). mask=0 renders as a pure translucent pane (fully connected).
-    for mask in 0..GLASS_VARIANT_COUNT {
-        let layer = GLASS_VARIANT_BASE + mask;
-        let left_f = (mask & 0x1) != 0;
-        let right_f = (mask & 0x2) != 0;
-        let bottom_f = (mask & 0x4) != 0;
-        let top_f = (mask & 0x8) != 0;
-        for y in 0..16 {
-            for x in 0..16 {
-                let frame_edge = (left_f && x < 2)
-                    || (right_f && x >= 14)
-                    || (bottom_f && y >= 14)
-                    || (top_f && y < 2);
-                if frame_edge {
-                    let bevel = (left_f && x == 2)
-                        || (right_f && x == 13)
-                        || (bottom_f && y == 13)
-                        || (top_f && y == 2);
-                    if bevel {
-                        put(&mut buf, layer, x, y, 204.0, 238.0, 250.0, 230.0);
-                    } else {
-                        put(&mut buf, layer, x, y, 152.0, 206.0, 224.0, 255.0);
-                    }
-                } else {
-                    let glint = mask != 0
-                        && matches!(
-                            (x, y),
-                            (3, 4) | (4, 3) | (3, 5) | (5, 3) | (11, 12) | (12, 11)
-                        );
-                    if glint {
-                        put(&mut buf, layer, x, y, 240.0, 252.0, 255.0, 225.0);
-                    } else {
-                        put(&mut buf, layer, x, y, 165.0, 222.0, 242.0, 48.0);
-                    }
-                }
+    // Base blocks and mods share one pipeline: every prototype that owns
+    // textures is painted here - flat colour under each face layer, the
+    // connected-glass frame variants, then the file pixels on top. The files
+    // themselves live in `mods/cubicvk` (base) or the mod folder.
+    for proto in registry.mod_prototypes() {
+        // Flat colour under every distinct face layer (0b1111 = fully framed
+        // when the block stands alone).
+        let mut painted = std::collections::HashSet::new();
+        for &layer in &proto.layers {
+            if painted.insert(layer) {
+                paint_mod_texture(&mut buf, proto, layer, 0b1111);
             }
         }
-    }
-
-    for proto in registry.mod_prototypes() {
-        paint_mod_texture(&mut buf, proto, proto.layers[0], 0b1111);
+        // Connected glass: sixteen edge-frame variants from the same colour.
         if let Some(start) = proto.connected_start {
             for mask in 0..16 {
                 paint_mod_texture(&mut buf, proto, start + mask, mask as u8);
             }
         }
-        // A mod-supplied PNG replaces the flat colour for this block. Connected
-        // glass is rejected at load, so layer[0] is the single layer all faces sample.
-        if let Some(pixels) = &proto.texture_rgba {
-            let base = proto.layers[0] as usize * 256 * 4;
-            buf[base..base + 1024].copy_from_slice(&pixels[..]);
+        // A texture file replaces the flat colour on the layers it owns.
+        for &layer in &proto.layers {
+            if let Some(pixels) = registry.layer_pixels.get(&layer) {
+                let at = layer as usize * 1024;
+                buf[at..at + 1024].copy_from_slice(pixels);
+            }
         }
     }
 
@@ -501,7 +398,6 @@ fn paint_mod_texture(buf: &mut [u8], proto: &BlockPrototype, layer: u32, mask: u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::block::BUILTIN_TEX_LAYER_COUNT;
 
     #[test]
     fn texture_size_matches_registry_layers() {
@@ -509,9 +405,9 @@ mod tests {
         let pixels = generate_pixels(&registry, &UiTextures::default());
         assert_eq!(
             pixels.len(),
-            (16 * 16 * (BUILTIN_TEX_LAYER_COUNT + PLAYER_LAYER_COUNT + 1) * 4) as usize
+            (16 * 16 * (registry.texture_layer_count() + PLAYER_LAYER_COUNT + 1) * 4) as usize
         );
-        assert_eq!(pixels[(9 * 256 * 4) + 3], 255); // framed glass edge
+        assert_eq!(pixels[(9 * 256 * 4) + 3], 255); // framed glass edge (file)
     }
 
     #[test]
@@ -526,8 +422,8 @@ mod tests {
 
         let bricks = registry.id("copperworks:copper_bricks").unwrap();
         let glass = registry.id("copperworks:smoked_glass").unwrap();
-        assert_eq!(registry.get(bricks).layers[0], 35);
-        assert_eq!(registry.get(glass).layers[0], 36);
+        assert_eq!(registry.get(bricks).layers[0], 27);
+        assert_eq!(registry.get(glass).layers[0], 28);
         let start = registry.get(glass).connected_start.unwrap();
         assert_eq!(registry.texture_layer_count(), start + 16);
 
