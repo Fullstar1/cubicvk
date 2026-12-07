@@ -205,10 +205,7 @@ mod tests {
         // keys, so a legacy file still restores every live value.
         for line in ["shadow_quality=2", "shadows=false", "soft_shadows=true"] {
             let (key, _) = line.split_once('=').unwrap();
-            let known = matches!(
-                key,
-                "render_distance" | "max_fps" | "vsync" | "ui_scale"
-            );
+            let known = matches!(key, "render_distance" | "max_fps" | "vsync" | "ui_scale");
             assert!(!known, "{key} must fall through to the ignore arm");
         }
     }

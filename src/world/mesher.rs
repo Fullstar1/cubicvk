@@ -131,14 +131,11 @@ impl LightMap {
     }
 
     fn in_domain(cell: IVec3) -> bool {
-        (-1..=32).contains(&cell.x)
-            && (-1..=32).contains(&cell.y)
-            && (-1..=32).contains(&cell.z)
+        (-1..=32).contains(&cell.x) && (-1..=32).contains(&cell.y) && (-1..=32).contains(&cell.z)
     }
 
     fn index(cell: IVec3) -> usize {
-        ((cell.x + 1) + (cell.y + 1) * Self::SPAN + (cell.z + 1) * Self::SPAN * Self::SPAN)
-            as usize
+        ((cell.x + 1) + (cell.y + 1) * Self::SPAN + (cell.z + 1) * Self::SPAN * Self::SPAN) as usize
     }
 
     fn get(&self, cell: IVec3) -> u8 {
@@ -979,7 +976,11 @@ mod tests {
             }
         };
         let map = compute_light(&registry, &get);
-        assert_eq!(map.get(IVec3::new(0, 1, 0)), LIGHT_MAX, "glass is not a roof");
+        assert_eq!(
+            map.get(IVec3::new(0, 1, 0)),
+            LIGHT_MAX,
+            "glass is not a roof"
+        );
     }
 
     #[test]
@@ -1052,8 +1053,7 @@ mod tests {
         assert!(sky_mesh.is_empty());
 
         let deep = CubicChunk::new_flat(IVec3::new(0, -3, 0));
-        let deep_mesh =
-            mesh_cubic_chunk(&registry, &deep, |p| flat_terrain_block(p.y), |_| true);
+        let deep_mesh = mesh_cubic_chunk(&registry, &deep, |p| flat_terrain_block(p.y), |_| true);
         assert!(deep_mesh.is_empty());
     }
 
