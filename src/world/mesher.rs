@@ -167,6 +167,8 @@ where
     let sample = |cell: IVec3| get(cell.x, cell.y, cell.z);
 
     // Sky columns: the first roof over the column kills everything beneath it.
+    // Opaque cells keep the level arriving from above (a slab's interior faces
+    // sample their own cell) and only then cut the column for cells below.
     for x in -1..=32 {
         for z in -1..=32 {
             let mut level = LIGHT_MAX;
@@ -178,17 +180,29 @@ where
             }
             for y in (-1..=32).rev() {
                 let cell = IVec3::new(x, y, z);
+                map.set(cell, level);
                 if registry.is_opaque(sample(cell)) {
                     level = 0;
-                } else {
-                    map.set(cell, level);
+                }
+            }
+        }
+    }
+
+    // Every fully-lit cell seeds the flood so open sky bleeds sideways at
+    // -1 per block; emitters enqueue below as they are found.
+    let mut queue: VecDeque<IVec3> = VecDeque::new();
+    for x in -1..=32 {
+        for y in -1..=32 {
+            for z in -1..=32 {
+                let cell = IVec3::new(x, y, z);
+                if map.get(cell) == LIGHT_MAX {
+                    queue.push_back(cell);
                 }
             }
         }
     }
 
     // Emissive blocks light their non-opaque neighbours at full strength.
-    let mut queue: VecDeque<IVec3> = VecDeque::new();
     for x in -1..=32 {
         for y in -1..=32 {
             for z in -1..=32 {
