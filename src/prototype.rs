@@ -75,6 +75,14 @@ pub struct LoadedMod {
     pub block_count: usize,
 }
 
+type ComposedTextureKey = (
+    String,
+    String,
+    Option<[u8; 3]>,
+    Option<String>,
+    Option<[u8; 3]>,
+);
+
 pub struct BlockRegistry {
     prototypes: Vec<BlockPrototype>,
     by_key: HashMap<String, BlockId>,
@@ -86,7 +94,7 @@ pub struct BlockRegistry {
     pub layer_pixels: HashMap<u32, Box<[u8; 1024]>>,
     /// First-use allocation of a texture file to a layer: `<scope>/<file>`.
     file_layers: HashMap<String, u32>,
-    composed_layers: HashMap<(String, String, Option<[u8; 3]>, Option<String>, Option<[u8; 3]>), u32>,
+    composed_layers: HashMap<ComposedTextureKey, u32>,
 }
 
 #[derive(Deserialize)]
@@ -371,7 +379,17 @@ impl BlockRegistry {
         let top = spec.texture_top.as_ref().or(spec.texture.as_ref());
         let bottom = spec.texture_bottom.as_ref().or(spec.texture.as_ref());
         let side = spec.texture_side.as_ref().or(spec.texture.as_ref());
-        for rel in [top, bottom, side, spec.texture_overlay_top.as_ref(), spec.texture_overlay_bottom.as_ref(), spec.texture_overlay_side.as_ref()].into_iter().flatten() {
+        for rel in [
+            top,
+            bottom,
+            side,
+            spec.texture_overlay_top.as_ref(),
+            spec.texture_overlay_bottom.as_ref(),
+            spec.texture_overlay_side.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             if rel.is_empty()
                 || rel.contains('/')
                 || rel.contains('\\')
@@ -386,21 +404,43 @@ impl BlockRegistry {
         }
 
         let parse_tint = |value: &Option<String>| -> Result<Option<[u8; 3]>> {
-            value.as_ref().map(|s| parse_hex_color(s)
-                .with_context(|| format!("{key}: invalid texture tint '{s}'"))).transpose()
+            value
+                .as_ref()
+                .map(|s| {
+                    parse_hex_color(s).with_context(|| format!("{key}: invalid texture tint '{s}'"))
+                })
+                .transpose()
         };
-        let tints = [parse_tint(&spec.texture_tint_top)?, parse_tint(&spec.texture_tint_bottom)?, parse_tint(&spec.texture_tint_side)?];
-        let overlays = [spec.texture_overlay_top.as_ref(), spec.texture_overlay_bottom.as_ref(), spec.texture_overlay_side.as_ref()];
-        let overlay_tints = [parse_tint(&spec.texture_overlay_tint_top)?, parse_tint(&spec.texture_overlay_tint_bottom)?, parse_tint(&spec.texture_overlay_tint_side)?];
+        let tints = [
+            parse_tint(&spec.texture_tint_top)?,
+            parse_tint(&spec.texture_tint_bottom)?,
+            parse_tint(&spec.texture_tint_side)?,
+        ];
+        let overlays = [
+            spec.texture_overlay_top.as_ref(),
+            spec.texture_overlay_bottom.as_ref(),
+            spec.texture_overlay_side.as_ref(),
+        ];
+        let overlay_tints = [
+            parse_tint(&spec.texture_overlay_tint_top)?,
+            parse_tint(&spec.texture_overlay_tint_bottom)?,
+            parse_tint(&spec.texture_overlay_tint_side)?,
+        ];
         for (slot, base) in [top, bottom, side].into_iter().enumerate() {
-            if base.is_none() && (tints[slot].is_some() || overlays[slot].is_some() || overlay_tints[slot].is_some()) {
+            if base.is_none()
+                && (tints[slot].is_some()
+                    || overlays[slot].is_some()
+                    || overlay_tints[slot].is_some())
+            {
                 bail!("{key}: texture tint or overlay requires a base texture on that face");
             }
             if overlay_tints[slot].is_some() && overlays[slot].is_none() {
                 bail!("{key}: overlay tint requires an overlay on that face");
             }
         }
-        if spec.connect_group.is_some() && (tints.iter().any(Option::is_some) || overlays.iter().any(Option::is_some)) {
+        if spec.connect_group.is_some()
+            && (tints.iter().any(Option::is_some) || overlays.iter().any(Option::is_some))
+        {
             bail!("{key}: texture tints and overlays are not supported with connect_group");
         }
 
@@ -411,11 +451,20 @@ impl BlockRegistry {
         let mut flat_needed = false;
         for (slot, rel) in [(0usize, top), (2, side), (1, bottom)] {
             match rel {
-                Some(file) => layers[slot] = if tints[slot].is_some() || overlays[slot].is_some() {
-                    self.composed_face_layer(scope, file, tints[slot], overlays[slot].map(String::as_str), overlay_tints[slot], load_png)?
-                } else {
-                    self.face_layer(scope, file, load_png)?
-                },
+                Some(file) => {
+                    layers[slot] = if tints[slot].is_some() || overlays[slot].is_some() {
+                        self.composed_face_layer(
+                            scope,
+                            file,
+                            tints[slot],
+                            overlays[slot].map(String::as_str),
+                            overlay_tints[slot],
+                            load_png,
+                        )?
+                    } else {
+                        self.face_layer(scope, file, load_png)?
+                    }
+                }
                 None => flat_needed = true,
             }
         }
@@ -501,17 +550,34 @@ impl BlockRegistry {
     /// Bake a face once at load time. This keeps world, inventory and hand rendering
     /// on the same single-layer path and avoids z-fighting between coplanar quads.
     fn composed_face_layer(
-        &mut self, scope: &str, base: &str, tint: Option<[u8; 3]>,
-        overlay: Option<&str>, overlay_tint: Option<[u8; 3]>,
+        &mut self,
+        scope: &str,
+        base: &str,
+        tint: Option<[u8; 3]>,
+        overlay: Option<&str>,
+        overlay_tint: Option<[u8; 3]>,
         load_png: &dyn Fn(&str) -> Result<Box<[u8; 1024]>>,
     ) -> Result<u32> {
-        let key = (scope.to_owned(), base.to_owned(), tint, overlay.map(str::to_owned), overlay_tint);
-        if let Some(&layer) = self.composed_layers.get(&key) { return Ok(layer); }
+        let key = (
+            scope.to_owned(),
+            base.to_owned(),
+            tint,
+            overlay.map(str::to_owned),
+            overlay_tint,
+        );
+        if let Some(&layer) = self.composed_layers.get(&key) {
+            return Ok(layer);
+        }
         let mut pixels = load_png(base).with_context(|| format!("loading texture '{base}'"))?;
-        if let Some(tint) = tint { tint_pixels(&mut pixels, tint); }
+        if let Some(tint) = tint {
+            tint_pixels(&mut pixels, tint);
+        }
         if let Some(file) = overlay {
-            let mut over = load_png(file).with_context(|| format!("loading texture overlay '{file}'"))?;
-            if let Some(tint) = overlay_tint { tint_pixels(&mut over, tint); }
+            let mut over =
+                load_png(file).with_context(|| format!("loading texture overlay '{file}'"))?;
+            if let Some(tint) = overlay_tint {
+                tint_pixels(&mut over, tint);
+            }
             composite_over(&mut pixels, &over);
         }
         let layer = self.alloc_layer()?;
@@ -639,7 +705,9 @@ impl BlockRegistry {
 /// Multiply RGB by a tint, leaving alpha unchanged.
 fn tint_pixels(pixels: &mut [u8; 1024], tint: [u8; 3]) {
     for pixel in pixels.chunks_exact_mut(4) {
-        for c in 0..3 { pixel[c] = ((u32::from(pixel[c]) * u32::from(tint[c]) + 127) / 255) as u8; }
+        for c in 0..3 {
+            pixel[c] = ((u32::from(pixel[c]) * u32::from(tint[c]) + 127) / 255) as u8;
+        }
     }
 }
 
@@ -649,7 +717,10 @@ fn composite_over(base: &mut [u8; 1024], overlay: &[u8; 1024]) {
         let sa = u32::from(src[3]);
         let da = u32::from(dst[3]);
         let alpha = sa * 255 + da * (255 - sa);
-        if alpha == 0 { dst.copy_from_slice(&[0, 0, 0, 0]); continue; }
+        if alpha == 0 {
+            dst.copy_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
         for c in 0..3 {
             let value = u32::from(src[c]) * sa * 255 + u32::from(dst[c]) * da * (255 - sa);
             dst[c] = ((value + alpha / 2) / alpha) as u8;
@@ -728,7 +799,10 @@ fn embedded_texture(rel: &str) -> Result<Box<[u8; 1024]>> {
             "grass_side.png",
             include_bytes!("../mods/cubicvk/grass_side.png"),
         ),
-        ("grass_side_overlay.png", include_bytes!("../mods/cubicvk/grass_side_overlay.png")),
+        (
+            "grass_side_overlay.png",
+            include_bytes!("../mods/cubicvk/grass_side_overlay.png"),
+        ),
         ("dirt.png", include_bytes!("../mods/cubicvk/dirt.png")),
         ("stone.png", include_bytes!("../mods/cubicvk/stone.png")),
         ("cobble.png", include_bytes!("../mods/cubicvk/cobble.png")),
@@ -1020,12 +1094,17 @@ mod tests {
 
     #[test]
     fn grass_composition_matches_embedded_and_disk_assets() {
-        let disk = BlockRegistry::load_from_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("mods")).unwrap();
+        let disk =
+            BlockRegistry::load_from_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("mods"))
+                .unwrap();
         let embedded = BlockRegistry::builtin();
         let grass = disk.get(BlockId::Grass);
         let built = embedded.get(BlockId::Grass);
         for slot in 0..3 {
-            assert_eq!(disk.layer_pixels[&grass.layers[slot]], embedded.layer_pixels[&built.layers[slot]]);
+            assert_eq!(
+                disk.layer_pixels[&grass.layers[slot]],
+                embedded.layer_pixels[&built.layers[slot]]
+            );
         }
         let mut top = embedded_texture("grass_top.png").unwrap();
         tint_pixels(&mut top, [127, 178, 56]);
@@ -1035,7 +1114,10 @@ mod tests {
         tint_pixels(&mut overlay, [127, 178, 56]);
         composite_over(&mut side, &overlay);
         assert_eq!(disk.layer_pixels[&grass.layers[2]], side);
-        assert_eq!(disk.layer_pixels[&grass.layers[1]], embedded_texture("dirt.png").unwrap());
+        assert_eq!(
+            disk.layer_pixels[&grass.layers[1]],
+            embedded_texture("dirt.png").unwrap()
+        );
     }
 
     #[test]
@@ -1048,7 +1130,12 @@ mod tests {
              "texture_overlay_side":"overlay.png", "texture_overlay_tint_side":"#ff8000"}
         ]}"##);
         write_png(&dir.0.join("layers/base.png"), 16, 16, [100, 200, 50, 255]);
-        write_png(&dir.0.join("layers/overlay.png"), 16, 16, [200, 100, 50, 128]);
+        write_png(
+            &dir.0.join("layers/overlay.png"),
+            16,
+            16,
+            [200, 100, 50, 128],
+        );
         let reg = BlockRegistry::load_from_dir(&dir.0).unwrap();
         let a = reg.get(reg.id("layers:a").unwrap());
         let b = reg.get(reg.id("layers:b").unwrap());
@@ -1058,21 +1145,48 @@ mod tests {
         assert_eq!(a.layers[2], b.layers[2]);
         assert_eq!(a.layers[1], b.layers[0]);
         let hash = reg.content_hash();
-        write_png(&dir.0.join("layers/overlay.png"), 16, 16, [100, 100, 50, 128]);
-        assert_ne!(hash, BlockRegistry::load_from_dir(&dir.0).unwrap().content_hash());
+        write_png(
+            &dir.0.join("layers/overlay.png"),
+            16,
+            16,
+            [100, 100, 50, 128],
+        );
+        assert_ne!(
+            hash,
+            BlockRegistry::load_from_dir(&dir.0).unwrap().content_hash()
+        );
     }
 
     #[test]
     fn overlay_validation_rejects_bad_inputs() {
         let dir = TestMods::new();
         for (fields, expected) in [
-            (r##""texture_overlay_side":"../bad.png","texture":"base.png""##, "plain .png"),
-            (r##""texture_overlay_tint_side":"#ffffff","texture":"base.png""##, "overlay tint requires"),
-            (r##""texture_tint_top":"#ffffff""##, "requires a base texture"),
-            (r##""texture_tint_top":"#ééé","texture":"base.png""##, "invalid texture tint"),
-            (r##""texture_tint_top":"#ffffff","texture":"base.png","transparent":true,"connect_group":"layers:glass""##, "not supported with connect_group"),
+            (
+                r##""texture_overlay_side":"../bad.png","texture":"base.png""##,
+                "plain .png",
+            ),
+            (
+                r##""texture_overlay_tint_side":"#ffffff","texture":"base.png""##,
+                "overlay tint requires",
+            ),
+            (
+                r##""texture_tint_top":"#ffffff""##,
+                "requires a base texture",
+            ),
+            (
+                r##""texture_tint_top":"#ééé","texture":"base.png""##,
+                "invalid texture tint",
+            ),
+            (
+                r##""texture_tint_top":"#ffffff","texture":"base.png","transparent":true,"connect_group":"layers:glass""##,
+                "not supported with connect_group",
+            ),
         ] {
-            dir.add("layers", &[], &format!(r##"{{"blocks":[{{"id":"a","name":"A","color":"#ffffff",{fields}}}]}}"##));
+            dir.add(
+                "layers",
+                &[],
+                &format!(r##"{{"blocks":[{{"id":"a","name":"A","color":"#ffffff",{fields}}}]}}"##),
+            );
             let err = format!("{:#}", BlockRegistry::load_from_dir(&dir.0).err().unwrap());
             assert!(err.contains(expected), "unexpected: {err}");
         }
