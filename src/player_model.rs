@@ -185,9 +185,9 @@ pub fn build_player_mesh(
                         feet.z + corner[2] * PX,
                     ],
                     uv: face.uvs[index],
-                    layer: part.layers[face_index] as f32,
-                    packed_face: face_index as f32,
-                    ao: 1.0,
+                    layer: part.layers[face_index] as u16,
+                    packed_face: face_index as u8,
+                    ao: 255,
                 });
             }
         }
@@ -289,9 +289,9 @@ pub fn build_hand_mesh(
                 out.push(VoxelVertex {
                     pos: [world.x, world.y, world.z],
                     uv: face_uv(face, index, corner, [unit(0), unit(1), unit(2)]),
-                    layer: layer as f32,
-                    packed_face: packed,
-                    ao: 1.0,
+                    layer: layer as u16,
+                    packed_face: packed as u8,
+                    ao: 255,
                 });
             }
         }
