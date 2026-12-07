@@ -12,6 +12,9 @@
       "hotbar": false,
       "texture_top": "grass_top.png",
       "texture_side": "grass_side.png",
+      "texture_tint_top": "#7fb238",
+      "texture_overlay_side": "grass_side_overlay.png",
+      "texture_overlay_tint_side": "#7fb238",
       "texture_bottom": "dirt.png"
     },
     {
