@@ -557,29 +557,13 @@ pub fn build_ui(
                 painter.text(control_x - 96.0, y + 189.0, &scale_value, 1.35, INK);
                 let scale_t = model.settings.slider_t(SettingKind::UiScale);
                 painter.slider(scale_track, SettingKind::UiScale, scale_t);
-                // Three shadow stops on one track: none / simple / soft.
-                let quality_track = Rect {
-                    x: control_x,
-                    y: y + 234.0,
-                    w: control_w,
-                    h: 24.0,
-                };
-                painter.text(x + pad, y + 239.0, "SHADOWS", 1.35, MUTED);
-                let quality_label = match model.settings.shadow_quality {
-                    0 => "OFF",
-                    1 => "SIMPLE",
-                    _ => "SOFT",
-                };
-                painter.text(control_x - 96.0, y + 239.0, quality_label, 1.35, INK);
-                let quality_t = model.settings.slider_t(SettingKind::ShadowQuality);
-                painter.slider(quality_track, SettingKind::ShadowQuality, quality_t);
                 let vsync_btn = Rect {
                     x: control_x + control_w - 90.0,
-                    y: y + 278.0,
+                    y: y + 234.0,
                     w: 90.0,
                     h: 32.0,
                 };
-                painter.text(x + pad, y + 287.0, "V-SYNC", 1.35, MUTED);
+                painter.text(x + pad, y + 243.0, "V-SYNC", 1.35, MUTED);
                 let vsync_label = if model.settings.vsync { "ON" } else { "OFF" };
                 painter.button(
                     vsync_btn,
@@ -863,14 +847,8 @@ mod tests {
             .collect();
         assert_eq!(
             sliders.len(),
-            4,
-            "distance, fps, ui-scale and shadow-quality tracks"
-        );
-        assert!(
-            sliders
-                .iter()
-                .any(|b| b.slider == Some(crate::settings::SettingKind::ShadowQuality)),
-            "the three-way shadow stop rides a slider"
+            3,
+            "distance, fps and ui-scale tracks (shadows are gone)"
         );
         let has = |action: UiAction| frame.buttons.iter().any(|b| b.action == action);
         assert!(has(UiAction::Setting(crate::settings::SettingKind::VSync)));
