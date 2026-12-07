@@ -809,7 +809,7 @@ mod tests {
         chunk.set(5, 5, 5, id, 0, &reg);
         assert!(!chunk.is_empty());
         assert_eq!(
-            mesh_cubic_chunk(&reg, &chunk, 2, |_| BlockId::Air, |_| false)
+            mesh_cubic_chunk(&reg, &chunk, |_| BlockId::Air, |_| false)
                 .opaque_indices
                 .len(),
             36
