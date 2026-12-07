@@ -87,39 +87,48 @@ Block fields:
   to `false`. `hotbar: true` appends the block after the built-ins, in load
   order.
 - `connect_group` — optional namespaced key for transparent blocks (below).
-- `texture` — optional PNG file in the mod folder (Custom Textures).
+- `texture` — optional PNG file in the mod folder; covers every face that has
+  no face-specific file (Custom Textures).
+- `texture_top`, `texture_side`, `texture_bottom` — optional per-face PNG
+  overrides for blocks whose faces differ (the base `cubicvk:grass` uses
+  `grass_top.png` / `grass_side.png` / `dirt.png`).
+- `oriented` — `true` stores the placement axis in `data` (logs).
 - `shape` — `cube` (default), `slab`, `stairs` or `door`. The engine picks
   which half of the cell a slab fills and which way stairs or a door face when
   the block is placed, and it drives collision, the selection outline, breaking
   one half at a time, and the hotbar/hand models.
 
-Core prototypes occupy IDs 0-12 (Air through Door) and are always reserved;
-mod blocks start at ID 13 in dependency order. Registration stops with an
+Air stays engine-side (ID 0). Every other core block — grass through
+vertical slab (IDs 1-13) — is declared by the shipped base mod
+`mods/cubicvk/`, which loads first; mod blocks start at ID 14 in dependency
+order. A `blocks.json` may end with a `"hotbar": ["grass", ...]` array that
+sets the exact slot order contributed by that file (the base mod uses it
+because the hotbar order differs from id order). Registration stops with an
 actionable error on duplicate keys, invalid content, missing dependencies,
 dependency cycles or a u16 ID overflow.
 
-The game is called **Facet**, but the reserved namespace and every built-in
-symbolic key stay `cubicvk` (`cubicvk:grass`, `dependencies: ["cubicvk"]`) so
-existing mods keep working.
+The game is called **Facet**, and its base mod owns the reserved namespace
+`cubicvk` (`cubicvk:grass`, `dependencies: ["cubicvk"]`) so existing mods
+keep working.
 
 ## Custom Textures
 
-A block may ship a PNG that becomes its texture for every face (blocks without
-one render in their flat `color`; the built-in blocks ship their own PNGs in
-`assets/blocks/`):
+A block may ship PNGs that become its textures (blocks without any render in
+their flat `color`; the base blocks ship theirs in `mods/cubicvk/`):
 
 ```json
 { "id": "neon", "name": "Neon", "color": "#ff00ff", "texture": "neon.png" }
 ```
 
-- The file sits directly in the mod folder, next to `manifest.json`, and the
+- Each file sits directly in the mod folder, next to `manifest.json`, and the
   value must be a plain `name.png` — no directories, backslashes or `..`.
 - Exactly 16x16 pixels. RGB, RGBA, grayscale and grayscale+alpha PNGs are
   accepted; palette and 16-bit PNGs are expanded/stripped automatically.
-- One texture covers the whole block; there are no per-face or per-variant
-  files yet.
-- `texture` and `connect_group` cannot be combined — connected glass still
-  uses generated layers.
+- `texture` covers every face; `texture_top` / `texture_side` /
+  `texture_bottom` override it per face. The same file used by several faces
+  or blocks is decoded once and shared.
+- `texture` may be combined with `connect_group`: the file becomes the block's
+  own face, while the sixteen edge-frame variants stay engine-generated.
 - The pixels feed the LAN content hash: multiplayer peers need byte-identical
   texture files, not merely the same block list.
 
@@ -129,8 +138,8 @@ one render in their flat `color`; the built-in blocks ship their own PNGs in
 blocks with the same group share a continuous frame; their different
 colors are still rendered independently. The group requires
 `transparent: true` and both halves of the key must be valid identifiers. A
-connected block reserves 17 texture-array layers (one base layer plus 16 edge
-masks); a plain block reserves 1.
+connected block reserves its base layer plus 16 edge masks; a plain block
+reserves one layer per distinct texture file (or a single flat layer).
 
 ## Loading and limits
 

@@ -24,27 +24,6 @@ impl BlockId {
     pub const VerticalSlab: Self = Self(13);
 }
 
-/// The original hotbar remains the first page; registry hotbar pages include mods.
-pub const BUILTIN_HOTBAR: [BlockId; 13] = [
-    BlockId::Grass,
-    BlockId::Dirt,
-    BlockId::Stone,
-    BlockId::Cobble,
-    BlockId::Log,
-    BlockId::Planks,
-    BlockId::Brick,
-    BlockId::Glass,
-    BlockId::Lamp,
-    BlockId::Slab,
-    BlockId::VerticalSlab,
-    BlockId::Stairs,
-    BlockId::Door,
-];
-
-pub const GLASS_VARIANT_BASE: u32 = 19;
-pub const GLASS_VARIANT_COUNT: u32 = 16;
-pub const BUILTIN_TEX_LAYER_COUNT: u32 = GLASS_VARIANT_BASE + GLASS_VARIANT_COUNT;
-
 /// Texture edge direction (left, right, bottom, top) for each face.
 /// Face order: +Y, -Y, +X, -X, +Z, -Z.
 pub const GLASS_EDGE_DIRS: [[(i32, i32, i32); 4]; 6] = [

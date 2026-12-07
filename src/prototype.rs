@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Deserialize;
 
-use crate::world::block::{BlockId, BUILTIN_HOTBAR, BUILTIN_TEX_LAYER_COUNT, GLASS_VARIANT_BASE};
+use crate::world::block::BlockId;
 
 const MAX_TEXTURE_LAYERS: u32 = 1024;
 
@@ -51,8 +51,6 @@ pub struct BlockPrototype {
     pub shape: BlockShape,
     /// When true (logs), `data` stores the log axis: 0 = vertical, 1 = along X, 2 = along Z.
     pub oriented: bool,
-    /// Raw RGBA8 16x16 pixels decoded from a mod-supplied texture file, if any.
-    pub texture_rgba: Option<Box<[u8; 1024]>>,
     pub mod_owned: bool,
 }
 
@@ -83,6 +81,11 @@ pub struct BlockRegistry {
     pub hotbar: Vec<BlockId>,
     pub mods: Vec<LoadedMod>,
     texture_layers: u32,
+    /// Decoded 16x16 file pixels per texture layer; a file shared by several
+    /// faces (or blocks) lives on one layer and appears here once.
+    pub layer_pixels: HashMap<u32, Box<[u8; 1024]>>,
+    /// First-use allocation of a texture file to a layer: `<scope>/<file>`.
+    file_layers: HashMap<String, u32>,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +102,11 @@ struct Manifest {
 #[serde(deny_unknown_fields)]
 struct BlockFile {
     blocks: Vec<BlockSpec>,
+    /// Exact hotbar order contributed by this file. The base mod uses it to
+    /// keep the classic slot order, which differs from id order (vertical
+    /// slab sits before stairs in the hotbar, after it in ids).
+    #[serde(default)]
+    hotbar: Option<Vec<String>>,
 }
 
 fn yes() -> bool {
@@ -126,9 +134,20 @@ struct BlockSpec {
     #[serde(default)]
     connect_group: Option<String>,
     /// Optional texture file inside the mod folder (PNG, 16x16). When present it
-    /// replaces the flat colour for this block.
+    /// becomes the texture of every face that has no face-specific file below.
     #[serde(default)]
     texture: Option<String>,
+    /// Per-face overrides for blocks whose faces differ (grass, log). Each is a
+    /// plain file name in the mod folder, like `texture`.
+    #[serde(default)]
+    texture_top: Option<String>,
+    #[serde(default)]
+    texture_side: Option<String>,
+    #[serde(default)]
+    texture_bottom: Option<String>,
+    /// Stores the log axis in `data` (0 = vertical, 1 = along X, 2 = along Z).
+    #[serde(default)]
+    oriented: bool,
     /// Geometry: full cube (default), half-height slab, or stairs. The engine picks
     /// which half / which way the block faces when it is placed.
     #[serde(default)]
@@ -136,169 +155,66 @@ struct BlockSpec {
 }
 
 impl BlockRegistry {
-    /// Core prototypes are registered through the same immutable table as mods.
-    /// The original ten IDs stay reserved; slab (10) and stairs (11) follow, and the
-    /// 35 built-in texture layers are unchanged (both reuse existing layers).
-    pub fn builtin() -> Self {
+    /// Engine-side air plus nothing else: the starting point for a registry
+    /// that loads every block from disk (the shipped game with `mods/cubicvk`).
+    fn air_only() -> Self {
         let mut registry = Self {
             prototypes: Vec::new(),
             by_key: HashMap::new(),
-            hotbar: BUILTIN_HOTBAR.to_vec(),
+            hotbar: Vec::new(),
             mods: Vec::new(),
-            texture_layers: BUILTIN_TEX_LAYER_COUNT,
+            texture_layers: 0,
+            layer_pixels: HashMap::new(),
+            file_layers: HashMap::new(),
         };
-
-        // key, UI label, RGB, [top, bottom, side], solid, transparent, emissive
-        let builtins = [
-            ("air", "Air", [0, 0, 0], [0, 0, 0], false, true, false),
-            (
-                "grass",
-                "Grass Block",
-                [94, 168, 62],
-                [0, 2, 1],
-                true,
-                false,
-                false,
-            ),
-            ("dirt", "Dirt", [141, 98, 65], [2, 2, 2], true, false, false),
-            (
-                "stone",
-                "Stone",
-                [132, 139, 149],
-                [3, 3, 3],
-                true,
-                false,
-                false,
-            ),
-            (
-                "cobble",
-                "Cobblestone",
-                [114, 121, 130],
-                [4, 4, 4],
-                true,
-                false,
-                false,
-            ),
-            (
-                "log",
-                "Oak Log",
-                [107, 76, 48],
-                [6, 6, 5],
-                true,
-                false,
-                false,
-            ),
-            (
-                "planks",
-                "Oak Planks",
-                [186, 141, 85],
-                [7, 7, 7],
-                true,
-                false,
-                false,
-            ),
-            (
-                "brick",
-                "Terracotta Brick",
-                [168, 77, 58],
-                [8, 8, 8],
-                true,
-                false,
-                false,
-            ),
-            (
-                "glass",
-                "Framed Glass",
-                [152, 206, 224],
-                [9, 9, 9],
-                true,
-                true,
-                false,
-            ),
-            (
-                "lamp",
-                "Amber Lamp",
-                [245, 166, 56],
-                [10, 10, 10],
-                true,
-                false,
-                true,
-            ),
-            (
-                "slab",
-                "Stone Slab",
-                [132, 139, 149],
-                [3, 3, 3],
-                true,
-                false,
-                false,
-            ),
-            (
-                "stairs",
-                "Oak Stairs",
-                [186, 141, 85],
-                [7, 7, 7],
-                true,
-                false,
-                false,
-            ),
-            (
-                "door",
-                "Oak Door",
-                [154, 109, 67],
-                [7, 7, 7],
-                true,
-                false,
-                false,
-            ),
-            (
-                "vertical_slab",
-                "Vertical Slab",
-                [132, 139, 149],
-                [3, 3, 3],
-                true,
-                false,
-                false,
-            ),
-        ];
-        for (index, (key, name, color, layers, solid, transparent, emissive)) in
-            builtins.into_iter().enumerate()
-        {
-            let full_key = format!("cubicvk:{key}");
-            let id = BlockId(index as u16);
-            registry.by_key.insert(full_key.clone(), id);
-            registry.prototypes.push(BlockPrototype {
-                id,
-                key: full_key,
-                name: name.to_owned(),
-                solid,
-                transparent,
-                emissive,
-                color,
-                layers,
-                connected_start: (id == BlockId::Glass).then_some(GLASS_VARIANT_BASE),
-                connect_group: (id == BlockId::Glass).then(|| "cubicvk:glass".to_owned()),
-                shape: BlockShape::Cube,
-                oriented: false,
-                texture_rgba: None,
-                mod_owned: false,
-            });
-        }
-        registry.prototypes[BlockId::Log.0 as usize].oriented = true;
-        registry.prototypes[BlockId::Slab.0 as usize].shape = BlockShape::Slab;
-        registry.prototypes[BlockId::VerticalSlab.0 as usize].shape = BlockShape::VerticalSlab;
-        registry.prototypes[BlockId::Stairs.0 as usize].shape = BlockShape::Stairs;
-        registry.prototypes[BlockId::Door.0 as usize].shape = BlockShape::Door;
+        let id = BlockId::Air;
+        registry.by_key.insert("cubicvk:air".to_owned(), id);
+        registry.prototypes.push(BlockPrototype {
+            id,
+            key: "cubicvk:air".to_owned(),
+            name: "Air".to_owned(),
+            solid: false,
+            transparent: true,
+            emissive: false,
+            color: [0, 0, 0],
+            layers: [0, 0, 0],
+            connected_start: None,
+            connect_group: None,
+            shape: BlockShape::Cube,
+            oriented: false,
+            mod_owned: false,
+        });
         debug_assert_eq!(registry.id("cubicvk:air"), Some(BlockId::Air));
+        registry
+    }
+
+    /// The base blocks, compiled in from `mods/cubicvk` - the exact folder the
+    /// shipped game loads from disk at startup. Tests and installs without the
+    /// folder fall back to this copy, so ids, keys and hotbar order match.
+    pub fn builtin() -> Self {
+        let mut registry = Self::air_only();
+        let file: BlockFile = serde_json::from_str(include_str!("../mods/cubicvk/blocks.json"))
+            .context("parsing compiled-in mods/cubicvk/blocks.json")
+            .expect("mods/cubicvk/blocks.json must parse");
+        registry
+            .apply_block_file("cubicvk", file, "embedded:cubicvk", &embedded_texture)
+            .expect("mods/cubicvk/blocks.json must register");
+        // The JSON declares the ids; these consts are the engine's names for
+        // them (saves, raycast and tests refer to BlockId::Slab and friends).
+        debug_assert_eq!(registry.id("cubicvk:slab"), Some(BlockId::Slab));
+        debug_assert_eq!(registry.id("cubicvk:stairs"), Some(BlockId::Stairs));
+        debug_assert_eq!(
+            registry.id("cubicvk:vertical_slab"),
+            Some(BlockId::VerticalSlab)
+        );
         registry
     }
 
     /// Load each directory in `mods/` (manifest.json + blocks.json) in deterministic
     /// dependency order. Fail clearly on invalid content rather than silently dropping it.
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
-        let mut registry = Self::builtin();
         if !dir.exists() {
-            return Ok(registry);
+            return Ok(Self::builtin());
         }
         if !dir.is_dir() {
             bail!("mods path {} is not a directory", dir.display());
@@ -316,9 +232,9 @@ impl BlockRegistry {
             let manifest: Manifest = serde_json::from_str(&text)
                 .with_context(|| format!("parsing {}", manifest_path.display()))?;
             validate_id(&manifest.id)?;
-            if manifest.id == "cubicvk" {
-                bail!("the 'cubicvk' namespace is reserved for the core game");
-            }
+            // The 'cubicvk' folder is the shipped base mod - its namespace is
+            // its own; a folder name still has to match the manifest id, so at
+            // most one mod can ever claim it.
             if entry.file_name().to_string_lossy() != manifest.id {
                 bail!("mod folder must match manifest id '{}'", manifest.id);
             }
@@ -332,6 +248,16 @@ impl BlockRegistry {
             manifests.insert(mod_id, (manifest, path));
         }
 
+        // The base mod loads first so its ids stay 1..N; without the folder on
+        // disk the compiled-in copy from `builtin()` already filled those slots.
+        let mut registry = if manifests.contains_key("cubicvk") {
+            Self::air_only()
+        } else {
+            Self::builtin()
+        };
+        if let Some((manifest, path)) = manifests.remove("cubicvk") {
+            registry.load_one("cubicvk", &manifest, &path)?;
+        }
         let mut marks = HashMap::<String, u8>::new();
         let mut order = Vec::new();
         for id in manifests.keys() {
@@ -339,30 +265,66 @@ impl BlockRegistry {
         }
         for id in order {
             let (manifest, path) = &manifests[&id];
-            let block_path = path.join("blocks.json");
-            let text = fs::read_to_string(&block_path)
-                .with_context(|| format!("expected {}", block_path.display()))?;
-            let data: BlockFile = serde_json::from_str(&text)
-                .with_context(|| format!("parsing {}", block_path.display()))?;
-            let block_count = data.blocks.len();
-            for block in data.blocks {
-                registry.register_mod_block(&id, block, path)?;
-            }
-            registry.mods.push(LoadedMod {
-                id: id.clone(),
-                title: manifest.title.clone(),
-                version: manifest.version.clone(),
-                block_count,
-            });
+            registry.load_one(&id, manifest, path)?;
         }
         Ok(registry)
+    }
+
+    /// Parse one mod folder's blocks.json into the registry and record it.
+    fn load_one(&mut self, id: &str, manifest: &Manifest, path: &Path) -> Result<()> {
+        let block_path = path.join("blocks.json");
+        let text = fs::read_to_string(&block_path)
+            .with_context(|| format!("expected {}", block_path.display()))?;
+        let data: BlockFile = serde_json::from_str(&text)
+            .with_context(|| format!("parsing {}", block_path.display()))?;
+        let scope = path.display().to_string();
+        let load_png = |rel: &str| load_texture_rgba(&path.join(rel));
+        let block_count = self.apply_block_file(id, data, &scope, &load_png)?;
+        self.mods.push(LoadedMod {
+            id: id.to_owned(),
+            title: manifest.title.clone(),
+            version: manifest.version.clone(),
+            block_count,
+        });
+        Ok(())
+    }
+
+    /// Register every block of one blocks.json, then install its explicit
+    /// hotbar order (if the file provides one).
+    fn apply_block_file(
+        &mut self,
+        namespace: &str,
+        data: BlockFile,
+        scope: &str,
+        load_png: &dyn Fn(&str) -> Result<Box<[u8; 1024]>>,
+    ) -> Result<usize> {
+        let block_count = data.blocks.len();
+        for block in data.blocks {
+            self.register_mod_block(namespace, block, scope, load_png)?;
+        }
+        if let Some(order) = data.hotbar {
+            let mut ids = Vec::with_capacity(order.len());
+            for key in &order {
+                let full = format!("{namespace}:{key}");
+                let Some(&id) = self.by_key.get(&full) else {
+                    bail!("{namespace}: hotbar lists unknown block '{key}'");
+                };
+                if ids.contains(&id) {
+                    bail!("{namespace}: hotbar lists '{key}' twice");
+                }
+                ids.push(id);
+            }
+            self.hotbar = ids;
+        }
+        Ok(block_count)
     }
 
     fn register_mod_block(
         &mut self,
         namespace: &str,
         spec: BlockSpec,
-        mod_dir: &Path,
+        scope: &str,
+        load_png: &dyn Fn(&str) -> Result<Box<[u8; 1024]>>,
     ) -> Result<()> {
         validate_id(&spec.id)?;
         let key = format!("{namespace}:{}", spec.id);
@@ -385,7 +347,10 @@ impl BlockRegistry {
         if spec.shape != BlockShape::Cube && spec.connect_group.is_some() {
             bail!("{key}: connect_group requires a cube shape (glass slabs are not supported)");
         }
-        if let Some(rel) = &spec.texture {
+        let top = spec.texture_top.as_ref().or(spec.texture.as_ref());
+        let bottom = spec.texture_bottom.as_ref().or(spec.texture.as_ref());
+        let side = spec.texture_side.as_ref().or(spec.texture.as_ref());
+        for rel in [top, bottom, side].into_iter().flatten() {
             if rel.is_empty()
                 || rel.contains('/')
                 || rel.contains('\\')
@@ -394,32 +359,46 @@ impl BlockRegistry {
             {
                 bail!("{key}: texture must be a plain .png file name inside the mod folder");
             }
-            if spec.connect_group.is_some() {
-                bail!("{key}: texture files are not supported with connect_group yet");
-            }
         }
         if self.prototypes.len() > u16::MAX as usize {
             bail!("too many block prototypes (u16 ID limit)");
         }
-        let next = self.texture_layers;
-        let layers_used = if spec.connect_group.is_some() { 17 } else { 1 };
-        if next + layers_used > MAX_TEXTURE_LAYERS {
-            bail!("{key}: texture array exceeds {MAX_TEXTURE_LAYERS} layers");
+
+        // Faces resolve top -> side -> bottom, each falling back to the
+        // single `texture`. Files are allocated in top, side, bottom order so
+        // the classic layer numbering survives (grass top = 0, glass = 9).
+        let mut layers = [self.texture_layers; 3]; // [top, bottom, side]
+        let mut flat_needed = false;
+        for (slot, rel) in [(0usize, top), (2, side), (1, bottom)] {
+            match rel {
+                Some(file) => layers[slot] = self.face_layer(scope, file, load_png)?,
+                None => flat_needed = true,
+            }
         }
-        self.texture_layers += layers_used;
+        if top.is_none() && side.is_none() && bottom.is_none() {
+            // No files at all: one flat-colour layer shared by every face.
+            let layer = self.alloc_layer()?;
+            layers = [layer; 3];
+        } else if flat_needed {
+            // A few faces have files, the rest render the flat colour.
+            let layer = self.alloc_layer()?;
+            for (slot, rel) in [(0usize, top), (2, side), (1, bottom)] {
+                if rel.is_none() {
+                    layers[slot] = layer;
+                }
+            }
+        }
+
+        let connected_start = if spec.connect_group.is_some() {
+            let start = self.alloc_layers(16)?;
+            Some(start)
+        } else {
+            None
+        };
+
         let id = BlockId(self.prototypes.len() as u16);
         let color = parse_hex_color(&spec.color)
             .with_context(|| format!("{key}: invalid color '{}'", spec.color))?;
-        let texture_rgba = match &spec.texture {
-            Some(rel) => {
-                let tex_path = mod_dir.join(rel);
-                Some(
-                    load_texture_rgba(&tex_path)
-                        .with_context(|| format!("{key}: loading texture '{rel}'"))?,
-                )
-            }
-            None => None,
-        };
         self.prototypes.push(BlockPrototype {
             id,
             key: key.clone(),
@@ -428,12 +407,11 @@ impl BlockRegistry {
             transparent: spec.transparent,
             emissive: spec.emissive,
             color,
-            layers: [next; 3],
-            connected_start: spec.connect_group.as_ref().map(|_| next + 1),
+            layers,
+            connected_start,
             connect_group: spec.connect_group,
             shape: spec.shape,
-            oriented: false,
-            texture_rgba,
+            oriented: spec.oriented,
             mod_owned: true,
         });
         self.by_key.insert(key, id);
@@ -441,6 +419,39 @@ impl BlockRegistry {
             self.hotbar.push(id);
         }
         Ok(())
+    }
+
+    /// Reserve `count` consecutive texture layers, starting at the end.
+    fn alloc_layers(&mut self, count: u32) -> Result<u32> {
+        let start = self.texture_layers;
+        if start + count > MAX_TEXTURE_LAYERS {
+            bail!("texture array exceeds {MAX_TEXTURE_LAYERS} layers");
+        }
+        self.texture_layers += count;
+        Ok(start)
+    }
+
+    fn alloc_layer(&mut self) -> Result<u32> {
+        self.alloc_layers(1)
+    }
+
+    /// A texture file's layer: shared by every face and block that names the
+    /// same file inside the same scope, decoded once on first use.
+    fn face_layer(
+        &mut self,
+        scope: &str,
+        rel: &str,
+        load_png: &dyn Fn(&str) -> Result<Box<[u8; 1024]>>,
+    ) -> Result<u32> {
+        let file_key = format!("{scope}/{rel}");
+        if let Some(&layer) = self.file_layers.get(&file_key) {
+            return Ok(layer);
+        }
+        let layer = self.alloc_layer()?;
+        let pixels = load_png(rel).with_context(|| format!("loading texture '{rel}'"))?;
+        self.file_layers.insert(file_key, layer);
+        self.layer_pixels.insert(layer, pixels);
+        Ok(layer)
     }
 
     /// Stable digest of everything LAN peers must agree on: block ids and keys, behaviour
@@ -477,12 +488,14 @@ impl BlockRegistry {
             }
             feed(proto.connect_group.as_deref().unwrap_or("").as_bytes());
             feed(&[0]);
-            match &proto.texture_rgba {
-                Some(pixels) => {
-                    feed(&[1]);
-                    feed(&pixels[..]);
+            for &layer in &proto.layers {
+                match self.layer_pixels.get(&layer) {
+                    Some(pixels) => {
+                        feed(&[1]);
+                        feed(&pixels[..]);
+                    }
+                    None => feed(&[0]),
                 }
-                None => feed(&[0]),
             }
         }
         for manifest in &self.mods {
@@ -561,19 +574,23 @@ impl BlockRegistry {
 /// (larger images are rejected so authors control their pixel art).
 fn load_texture_rgba(path: &Path) -> Result<Box<[u8; 1024]>> {
     let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decode_texture_png(std::io::BufReader::new(file), &path.display().to_string())
+}
+
+/// Decode one 16x16 mod/base texture PNG into RGBA8, whatever its colour type.
+fn decode_texture_png<R: std::io::Read>(source: R, label: &str) -> Result<Box<[u8; 1024]>> {
+    let mut decoder = png::Decoder::new(source);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
-        .with_context(|| format!("parsing {}", path.display()))?;
+        .with_context(|| format!("parsing {label}"))?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader
         .next_frame(&mut buf)
-        .with_context(|| format!("reading {}", path.display()))?;
+        .with_context(|| format!("reading {label}"))?;
     ensure!(
         info.width == 16 && info.height == 16,
-        "{}: texture must be 16x16, got {}x{}",
-        path.display(),
+        "{label}: texture must be 16x16, got {}x{}",
         info.width,
         info.height
     );
@@ -607,9 +624,39 @@ fn load_texture_rgba(path: &Path) -> Result<Box<[u8; 1024]>> {
                 out[base + 3] = pixel[1];
             }
         }
-        other => bail!("{}: unsupported PNG color type {other:?}", path.display()),
+        other => bail!("{label}: unsupported PNG color type {other:?}"),
     }
     Ok(out)
+}
+
+/// The compiled-in copy of `mods/cubicvk`'s texture files (see `builtin`).
+fn embedded_texture(rel: &str) -> Result<Box<[u8; 1024]>> {
+    const FILES: &[(&str, &[u8])] = &[
+        (
+            "grass_top.png",
+            include_bytes!("../mods/cubicvk/grass_top.png"),
+        ),
+        (
+            "grass_side.png",
+            include_bytes!("../mods/cubicvk/grass_side.png"),
+        ),
+        ("dirt.png", include_bytes!("../mods/cubicvk/dirt.png")),
+        ("stone.png", include_bytes!("../mods/cubicvk/stone.png")),
+        ("cobble.png", include_bytes!("../mods/cubicvk/cobble.png")),
+        (
+            "log_side.png",
+            include_bytes!("../mods/cubicvk/log_side.png"),
+        ),
+        ("log_top.png", include_bytes!("../mods/cubicvk/log_top.png")),
+        ("planks.png", include_bytes!("../mods/cubicvk/planks.png")),
+        ("brick.png", include_bytes!("../mods/cubicvk/brick.png")),
+        ("glass.png", include_bytes!("../mods/cubicvk/glass.png")),
+        ("lamp.png", include_bytes!("../mods/cubicvk/lamp.png")),
+    ];
+    let Some((_, bytes)) = FILES.iter().find(|(name, _)| *name == rel) else {
+        bail!("compiled-in mods/cubicvk has no texture '{rel}'");
+    };
+    decode_texture_png(*bytes, &format!("mods/cubicvk/{rel}"))
 }
 
 fn validate_id(id: &str) -> Result<()> {
@@ -710,7 +757,8 @@ mod tests {
         assert_eq!(reg.id("cubicvk:glass"), Some(BlockId::Glass));
         assert_eq!(reg.hotbar.len(), 13);
         assert_eq!(reg.id("cubicvk:vertical_slab"), Some(BlockId::VerticalSlab));
-        assert_eq!(reg.texture_layer_count(), 35);
+        // 11 unique texture files + 16 connected-glass variants.
+        assert_eq!(reg.texture_layer_count(), 27);
         assert!(reg.is_opaque(BlockId::Stone));
         assert!(!reg.is_opaque(BlockId::Glass));
     }
@@ -733,7 +781,8 @@ mod tests {
         assert_eq!(reg.id("coremod:tile"), Some(BlockId(14)));
         assert_eq!(reg.id("zinc:tile"), Some(BlockId(15)));
         assert_eq!(reg.hotbar.len(), 15);
-        assert_eq!(reg.texture_layer_count(), 37);
+        // 27 base layers + one flat layer per extra block.
+        assert_eq!(reg.texture_layer_count(), 29);
     }
 
     #[test]
@@ -761,8 +810,10 @@ mod tests {
         dir.add("windows", &[], r##"{"blocks":[{"id":"smoke","name":"Smoke Glass","color":"#607a99","transparent":true,"connect_group":"windows:smoke"}]}"##);
         let reg = BlockRegistry::load_from_dir(&dir.0).unwrap();
         let id = reg.id("windows:smoke").unwrap();
-        assert_eq!(reg.get(id).connected_start, Some(36));
-        assert_eq!(reg.texture_layer_count(), 52);
+        // The compiled-in base holds 27 layers; the block's own face is 27,
+        // its 16 variants follow at 28.
+        assert_eq!(reg.get(id).connected_start, Some(28));
+        assert_eq!(reg.texture_layer_count(), 44);
         assert!(reg.connects(id, id));
         assert!(!reg.connects(id, BlockId::Glass));
     }
@@ -771,7 +822,9 @@ mod tests {
     fn included_copperworks_mod_loads_and_extends_hotbar() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("mods");
         let reg = BlockRegistry::load_from_dir(&path).unwrap();
-        assert_eq!(reg.mods.len(), 1);
+        // The shipped mods/ folder carries the base mod itself.
+        assert_eq!(reg.mods.len(), 2);
+        assert_eq!(reg.mods[0].id, "cubicvk");
         assert_eq!(reg.hotbar.len(), 15);
         assert_eq!(reg.id("copperworks:copper_bricks"), Some(BlockId(14)));
         let glass = reg.id("copperworks:smoked_glass").unwrap();
@@ -852,10 +905,10 @@ mod tests {
         );
         let reg = BlockRegistry::load_from_dir(&textured.0).unwrap();
         let id = reg.id("pixelart:neon").unwrap();
+        let layer = reg.get(id).layers[0];
         let tex = reg
-            .get(id)
-            .texture_rgba
-            .as_ref()
+            .layer_pixels
+            .get(&layer)
             .expect("texture file must be decoded");
         assert_eq!(&tex[..4], &[255, 0, 255, 255][..]);
         assert_eq!(&tex[1020..], &[255, 0, 255, 255][..]);
