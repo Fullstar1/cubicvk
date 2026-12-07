@@ -16,7 +16,7 @@ mod screens;
 pub use paint::{HudVertex, UiFrame};
 pub use screens::build_ui;
 // Crate-internal plumbing the screens and their tests build on.
-pub(crate) use paint::{icon_faces, Button, IconFace, Painter, Rect};
+pub(crate) use paint::{icon_faces, icon_project, Button, Painter, Rect};
 
 use crate::net::LanSession;
 use crate::player::Player;

@@ -9,7 +9,7 @@ use font8x8::{UnicodeFonts, BASIC_FONTS};
 use crate::prototype::BlockShape;
 use crate::world::shape::shape_boxes;
 
-use super::{UiAction, UiLayerIds, INK, MUTED, ORANGE, SOLID};
+use super::{UiAction, UiLayerIds, INK, MUTED, NO_TEXTURE, ORANGE, SOLID};
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -48,7 +48,6 @@ pub(crate) struct Button {
 }
 
 /// All content is rebuilt into one host-visible frame-local buffer on each redraw.
-
 pub struct UiFrame {
     pub vertices: Vec<HudVertex>,
     pub(crate) buttons: Vec<Button>,
@@ -128,7 +127,7 @@ impl Painter {
         uv: [f32; 2],
         color: [f32; 4],
         glyph: [u32; 2],
-        pub(crate) layer: f32,
+        layer: f32,
     ) -> HudVertex {
         HudVertex {
             pos: [pos[0] * self.frame.scale, pos[1] * self.frame.scale],
@@ -481,7 +480,7 @@ pub(crate) struct IconFace {
     pub(crate) corners: [[f32; 3]; 4],
     pub(crate) normal: [f32; 3],
     pub(crate) rgb: [f32; 3],
-    layer: f32,
+    pub(crate) layer: f32,
 }
 
 /// True-isometric projection of block-local coordinates into slot pixels around
