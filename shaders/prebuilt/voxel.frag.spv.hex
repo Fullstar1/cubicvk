@@ -1,7 +1,7 @@
 # Prebuilt SPIR-V for shaders/voxel.frag (Vulkan 1.0). Auto-generated, do not edit.
 # Used by build.rs only when no GLSL compiler (glslc / glslangValidator) is installed.
 # Regenerate: CUBICVK_UPDATE_PREBUILT_SPIRV=1 cargo build
-# source-fnv1a64: 0bfbf5dc2053b365
+# source-fnv1a64: 3e9f98bf78fc4a89
 07230203 00010000 0008000b 00000111 00000000 00020011 00000001 0006000b
 00000001 4c534c47 6474732e 3035342e 00000000 0003000e 00000000 00000001
 000c000f 00000004 00000004 6e69616d 00000000 0000000b 0000001d 00000044
