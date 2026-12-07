@@ -188,14 +188,16 @@ where
         }
     }
 
-    // Every fully-lit cell seeds the flood so open sky bleeds sideways at
-    // -1 per block; emitters enqueue below as they are found.
+    // Every fully-lit AIR cell seeds the flood so open sky bleeds sideways at
+    // -1 per block. Opaque cells keep their column level for interior-face
+    // lookups but never spread it - light must not leak down through the very
+    // block that casts the vertical shadow.
     let mut queue: VecDeque<IVec3> = VecDeque::new();
     for x in -1..=32 {
         for y in -1..=32 {
             for z in -1..=32 {
                 let cell = IVec3::new(x, y, z);
-                if map.get(cell) == LIGHT_MAX {
+                if map.get(cell) == LIGHT_MAX && !registry.is_opaque(sample(cell)) {
                     queue.push_back(cell);
                 }
             }
@@ -1110,12 +1112,13 @@ mod tests {
         );
         let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
         assert!(!mesh.opaque_vertices.is_empty(), "the slab must mesh");
-        // Everything is open sky except the cell under the slab: the vertical
-        // shadow rule gives the underside zero while the rest stays full.
+        // The slab overhead cuts the cell below from 15 to 0, but the open
+        // sides still bleed one step in (14/15 -> 238): the vertical shadow
+        // only reaches zero when no neighbour carries light, as specified.
         let mut undersides = 0;
         for v in &mesh.opaque_vertices {
             if v.packed_face == 1 {
-                assert_eq!(v.ao, 0, "the cell below the slab is in vertical shadow");
+                assert_eq!(v.ao, 238, "underside: sky cut, one bleed step remains");
                 undersides += 1;
             } else {
                 assert_eq!(v.ao, 255, "open sky lights every other face");
