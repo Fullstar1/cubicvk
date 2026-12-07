@@ -199,6 +199,14 @@ impl BlockRegistry {
         registry
             .apply_block_file("cubicvk", file, "embedded:cubicvk", &embedded_texture)
             .expect("mods/cubicvk/blocks.json must register");
+        // The JSON declares the ids; these consts are the engine's names for
+        // them (saves, raycast and tests refer to BlockId::Slab and friends).
+        debug_assert_eq!(registry.id("cubicvk:slab"), Some(BlockId::Slab));
+        debug_assert_eq!(registry.id("cubicvk:stairs"), Some(BlockId::Stairs));
+        debug_assert_eq!(
+            registry.id("cubicvk:vertical_slab"),
+            Some(BlockId::VerticalSlab)
+        );
         registry
     }
 
