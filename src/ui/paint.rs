@@ -92,7 +92,6 @@ impl UiFrame {
     }
 }
 
-
 pub(crate) struct Painter {
     pub(crate) frame: UiFrame,
     pub(crate) width: f32,
@@ -544,4 +543,3 @@ pub(crate) fn icon_faces(shape: BlockShape, data: u8, layers: [u32; 3]) -> Vec<I
     });
     faces
 }
-

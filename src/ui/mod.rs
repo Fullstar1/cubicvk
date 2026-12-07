@@ -16,9 +16,9 @@ mod screens;
 pub use paint::{HudVertex, UiFrame};
 pub use screens::build_ui;
 // Crate-internal plumbing the screens and their tests build on.
-pub(crate) use paint::{Button, Painter, Rect};
 #[cfg(test)]
 pub(crate) use paint::{icon_faces, icon_project};
+pub(crate) use paint::{Button, Painter, Rect};
 
 use crate::net::LanSession;
 use crate::player::Player;
@@ -52,7 +52,6 @@ pub enum UiScreen {
     /// Seven world slots; entering one loads or creates that world.
     Worlds,
 }
-
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UiAction {
@@ -88,7 +87,6 @@ pub enum UiAction {
     SettingValue(crate::settings::SettingKind, f32),
 }
 
-
 /// Texture-array layers of the optional interface skins (`ui/panel.png`,
 /// `ui/button.png`); `None` slots keep the flat fills.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -96,7 +94,6 @@ pub struct UiLayerIds {
     pub panel: Option<f32>,
     pub button: Option<f32>,
 }
-
 
 pub struct UiModel<'a> {
     pub screen: UiScreen,
@@ -123,4 +120,3 @@ pub struct UiModel<'a> {
     /// Slot waiting for a second DELETE click to confirm.
     pub delete_pending: Option<u8>,
 }
-
