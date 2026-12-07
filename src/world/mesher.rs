@@ -119,10 +119,13 @@ struct LightMap {
 }
 
 impl LightMap {
-    /// Cells per axis: `-1..=32`.
-    const SPAN: i32 = 34;
-    /// Above-domain rows scanned for a roof (`33..=64`).
-    const SKY_LOOKAHEAD: i32 = 32;
+    /// Cells per axis: `-16..=31`. A 16-cell halo on every side is the
+    /// reach of one light level (-1 per block), so sources beside the chunk
+    /// - a lamp in the neighbour, an opening at the left edge - enter the
+    /// flood instead of being silently ignored.
+    const SPAN: i32 = 48;
+    /// Above-domain rows scanned for a roof (`32..=96`).
+    const SKY_LOOKAHEAD: i32 = 64;
 
     fn new() -> Self {
         Self {
@@ -131,11 +134,15 @@ impl LightMap {
     }
 
     fn in_domain(cell: IVec3) -> bool {
-        (-1..=32).contains(&cell.x) && (-1..=32).contains(&cell.y) && (-1..=32).contains(&cell.z)
+        (-16..=31).contains(&cell.x)
+            && (-16..=31).contains(&cell.y)
+            && (-16..=31).contains(&cell.z)
     }
 
     fn index(cell: IVec3) -> usize {
-        ((cell.x + 1) + (cell.y + 1) * Self::SPAN + (cell.z + 1) * Self::SPAN * Self::SPAN) as usize
+        ((cell.x + 16)
+            + (cell.y + 16) * Self::SPAN
+            + (cell.z + 16) * Self::SPAN * Self::SPAN) as usize
     }
 
     fn get(&self, cell: IVec3) -> u8 {
@@ -179,16 +186,16 @@ where
                 BlockShape::Door | BlockShape::VerticalSlab
             )
     };
-    for x in -1..=32 {
-        for z in -1..=32 {
+    for x in -16..=31 {
+        for z in -16..=31 {
             let mut level = LIGHT_MAX;
-            for y in (33..=33 + LightMap::SKY_LOOKAHEAD).rev() {
+            for y in (32..=32 + LightMap::SKY_LOOKAHEAD).rev() {
                 if cuts_sky(sample(IVec3::new(x, y, z))) {
                     level = 0;
                     break;
                 }
             }
-            for y in (-1..=32).rev() {
+            for y in (-16..=31).rev() {
                 let cell = IVec3::new(x, y, z);
                 map.set(cell, level);
                 if cuts_sky(sample(cell)) {
@@ -203,9 +210,9 @@ where
     // lookups but never spread it - light must not leak down through the very
     // block that casts the vertical shadow.
     let mut queue: VecDeque<IVec3> = VecDeque::new();
-    for x in -1..=32 {
-        for y in -1..=32 {
-            for z in -1..=32 {
+    for x in -16..=31 {
+        for y in -16..=31 {
+            for z in -16..=31 {
                 let cell = IVec3::new(x, y, z);
                 if map.get(cell) == LIGHT_MAX && !registry.is_opaque(sample(cell)) {
                     queue.push_back(cell);
@@ -215,9 +222,9 @@ where
     }
 
     // Emissive blocks light their non-opaque neighbours at full strength.
-    for x in -1..=32 {
-        for y in -1..=32 {
-            for z in -1..=32 {
+    for x in -16..=31 {
+        for y in -16..=31 {
+            for z in -16..=31 {
                 let cell = IVec3::new(x, y, z);
                 let id = sample(cell);
                 if id == BlockId::Air || !registry.get(id).emissive {
@@ -1009,6 +1016,31 @@ mod tests {
         assert_eq!(map.get(IVec3::new(0, 5, 0)), LIGHT_MAX);
         // The column keeps falling past the door into the cell below it.
         assert_eq!(map.get(IVec3::new(0, 4, 0)), LIGHT_MAX);
+    }
+
+    #[test]
+    fn light_reaches_in_from_sixteen_blocks_beside_the_chunk() {
+        // The flood domain must extend a full bleed distance on every side.
+        // A lamp one chunk over used to be invisible from -x (the domain only
+        // reached one cell that way), so faces near that edge stayed unlit.
+        let registry = BlockRegistry::builtin();
+        let get = |x: i32, y: i32, z: i32| -> BlockId {
+            if (x, y, z) == (-10, 0, 0) {
+                BlockId::Lamp
+            } else if y > 0 {
+                BlockId::Stone // lid over everything: only the lamp shines
+            } else {
+                BlockId::Air
+            }
+        };
+        let map = compute_light(&registry, &get);
+        // The lamp's neighbour seeds at full strength, so a lamp ten cells
+        // away leaves 15 - 9 on the target cell.
+        assert_eq!(
+            map.get(IVec3::new(0, 0, 0)),
+            LIGHT_MAX - 9,
+            "attenuation from a lamp ten blocks to the -x side"
+        );
     }
 
     #[test]
