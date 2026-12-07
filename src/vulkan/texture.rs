@@ -277,7 +277,6 @@ impl TextureArray {
     }
 }
 
-
 /// Decode one embedded base-block PNG (must be exactly 16x16 RGBA).
 fn decode_base_png(bytes: &[u8], name: &str) -> Vec<u8> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -316,12 +315,21 @@ fn generate_pixels(registry: &BlockRegistry, ui: &UiTextures) -> Vec<u8> {
     // the slots the prototypes name). The art lives in files; the engine never
     // paints base block pixels itself.
     const BASE_PNGS: [(&str, &[u8]); 11] = [
-        ("grass_top", include_bytes!("../../assets/blocks/grass_top.png")),
-        ("grass_side", include_bytes!("../../assets/blocks/grass_side.png")),
+        (
+            "grass_top",
+            include_bytes!("../../assets/blocks/grass_top.png"),
+        ),
+        (
+            "grass_side",
+            include_bytes!("../../assets/blocks/grass_side.png"),
+        ),
         ("dirt", include_bytes!("../../assets/blocks/dirt.png")),
         ("stone", include_bytes!("../../assets/blocks/stone.png")),
         ("cobble", include_bytes!("../../assets/blocks/cobble.png")),
-        ("log_side", include_bytes!("../../assets/blocks/log_side.png")),
+        (
+            "log_side",
+            include_bytes!("../../assets/blocks/log_side.png"),
+        ),
         ("log_top", include_bytes!("../../assets/blocks/log_top.png")),
         ("planks", include_bytes!("../../assets/blocks/planks.png")),
         ("brick", include_bytes!("../../assets/blocks/brick.png")),
