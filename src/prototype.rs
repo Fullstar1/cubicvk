@@ -1154,17 +1154,17 @@ mod tests {
     }
 
     #[test]
-    fn grass_composition_matches_embedded_and_disk_assets() {
+    fn grass_composition_matches_base_and_disk_assets() {
         let disk =
             BlockRegistry::load_from_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("mods"))
                 .unwrap();
-        let embedded = BlockRegistry::builtin();
+        let base = BlockRegistry::builtin();
         let grass = disk.get(BlockId::Grass);
-        let built = embedded.get(BlockId::Grass);
+        let built = base.get(BlockId::Grass);
         for slot in 0..3 {
             assert_eq!(
                 disk.layer_pixels[&grass.layers[slot]],
-                embedded.layer_pixels[&built.layers[slot]]
+                base.layer_pixels[&built.layers[slot]]
             );
         }
         let json = fs::read_to_string(
