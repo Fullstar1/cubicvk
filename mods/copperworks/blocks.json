@@ -4,7 +4,6 @@
       "id": "copper_bricks",
       "name": "Copper Bricks",
       "color": "#ca7954",
-      "pattern": "bricks",
       "solid": true,
       "hotbar": true
     },
@@ -12,7 +11,6 @@
       "id": "smoked_glass",
       "name": "Smoked Glass",
       "color": "#7895a8",
-      "pattern": "glass",
       "solid": true,
       "transparent": true,
       "hotbar": true,

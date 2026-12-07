@@ -13,16 +13,6 @@ use crate::world::block::{BlockId, BUILTIN_HOTBAR, BUILTIN_TEX_LAYER_COUNT, GLAS
 
 const MAX_TEXTURE_LAYERS: u32 = 1024;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum Pattern {
-    #[default]
-    Mottled,
-    Bricks,
-    Planks,
-    Glass,
-}
-
 /// Which geometry a prototype's `data` byte selects (see `world::shape`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +43,6 @@ pub struct BlockPrototype {
     /// If present, 16 edge-frame variants live at `connected_start + mask`.
     pub connected_start: Option<u32>,
     pub connect_group: Option<String>,
-    pub pattern: Pattern,
     /// Cube, slab, vertical slab, stairs or door geometry; built-in shapes
     /// only for now.
     pub shape: BlockShape,
@@ -119,8 +108,10 @@ struct BlockSpec {
     id: String,
     name: String,
     color: String,
+    /// Accepted and ignored: procedural patterns are gone. Mod art ships as a
+    /// `texture` PNG; without one the block renders in its flat `color`.
     #[serde(default)]
-    pattern: Pattern,
+    pattern: Option<serde_json::Value>,
     #[serde(default = "yes")]
     solid: bool,
     #[serde(default)]
@@ -132,7 +123,7 @@ struct BlockSpec {
     #[serde(default)]
     connect_group: Option<String>,
     /// Optional texture file inside the mod folder (PNG, 16x16). When present it
-    /// replaces the procedural pattern for this block.
+    /// replaces the flat colour for this block.
     #[serde(default)]
     texture: Option<String>,
     /// Geometry: full cube (default), half-height slab, or stairs. The engine picks
@@ -284,7 +275,6 @@ impl BlockRegistry {
                 layers,
                 connected_start: (id == BlockId::Glass).then_some(GLASS_VARIANT_BASE),
                 connect_group: (id == BlockId::Glass).then(|| "cubicvk:glass".to_owned()),
-                pattern: Pattern::Mottled,
                 shape: BlockShape::Cube,
                 oriented: false,
                 texture_rgba: None,
@@ -438,7 +428,6 @@ impl BlockRegistry {
             layers: [next; 3],
             connected_start: spec.connect_group.as_ref().map(|_| next + 1),
             connect_group: spec.connect_group,
-            pattern: spec.pattern,
             shape: spec.shape,
             oriented: false,
             texture_rgba,
@@ -477,7 +466,6 @@ impl BlockRegistry {
                 u8::from(proto.solid),
                 u8::from(proto.transparent),
                 u8::from(proto.emissive),
-                proto.pattern as u8,
                 proto.shape as u8,
                 u8::from(proto.oriented),
             ]);
@@ -767,7 +755,7 @@ mod tests {
     #[test]
     fn connected_modded_glass_gets_sixteen_variant_layers() {
         let dir = TestMods::new();
-        dir.add("windows", &[], r##"{"blocks":[{"id":"smoke","name":"Smoke Glass","color":"#607a99","transparent":true,"pattern":"glass","connect_group":"windows:smoke"}]}"##);
+        dir.add("windows", &[], r##"{"blocks":[{"id":"smoke","name":"Smoke Glass","color":"#607a99","transparent":true,"connect_group":"windows:smoke"}]}"##);
         let reg = BlockRegistry::load_from_dir(&dir.0).unwrap();
         let id = reg.id("windows:smoke").unwrap();
         assert_eq!(reg.get(id).connected_start, Some(36));
@@ -846,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn mod_texture_file_replaces_the_pattern_and_enters_content_hash() {
+    fn mod_texture_file_replaces_the_flat_color_and_enters_content_hash() {
         let textured = TestMods::new();
         textured.add(
             "pixelart",
