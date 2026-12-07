@@ -312,7 +312,7 @@ fn generate_pixels(registry: &BlockRegistry, ui: &UiTextures) -> Vec<u8> {
         for &layer in &proto.layers {
             if let Some(pixels) = registry.layer_pixels.get(&layer) {
                 let at = layer as usize * 1024;
-                buf[at..at + 1024].copy_from_slice(pixels);
+                buf[at..at + 1024].copy_from_slice(&pixels[..]);
             }
         }
     }

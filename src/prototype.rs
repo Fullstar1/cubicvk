@@ -257,7 +257,7 @@ impl BlockRegistry {
         }
         for id in order {
             let (manifest, path) = &manifests[&id];
-            registry.load_one(id, manifest, path)?;
+            registry.load_one(&id, manifest, path)?;
         }
         Ok(registry)
     }

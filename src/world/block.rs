@@ -24,8 +24,6 @@ impl BlockId {
     pub const VerticalSlab: Self = Self(13);
 }
 
-/// The original hotbar remains the first page; registry hotbar pages include mods.
-
 /// Texture edge direction (left, right, bottom, top) for each face.
 /// Face order: +Y, -Y, +X, -X, +Z, -Z.
 pub const GLASS_EDGE_DIRS: [[(i32, i32, i32); 4]; 6] = [
