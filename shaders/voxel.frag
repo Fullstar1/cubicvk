@@ -45,7 +45,10 @@ void main() {
     vec3 n = NORMALS[fi];
     vec3 sun_dir = normalize(pc.sun_dir_fog_end.xyz);
 
-    float ndl = max(dot(n, sun_dir), 0.0);
+    // Wrap lighting: the terminator fades smoothly as a face turns away from
+    // the sun instead of flipping between lit and unlit at the ninety-degree
+    // edge, so adjacent faces grade into each other.
+    float ndl = smoothstep(-0.35, 0.65, dot(n, sun_dir));
     float hemi = n.y * 0.5 + 0.5;
     vec3 ambient = mix(vec3(0.42, 0.46, 0.54), vec3(0.66, 0.78, 0.94), hemi);
     // params.y = directional sun term, gated by shadow quality (off at "none").
@@ -53,7 +56,7 @@ void main() {
     float face_boost = (fi == 0) ? 1.04 : (fi == 1) ? 0.70 : (fi == 2 || fi == 3) ? 0.92 : 0.84;
     // The baked vertex light (room darkening, contact AO, cast shadows) always
     // applies; the quality stop lives in the bake, not behind this mix.
-    float ao_shade = mix(1.0, in_ao, 0.90);
+    float ao_shade = mix(1.0, in_ao, 0.65);
 
     vec3 lit = albedo.rgb * (ambient * 0.78 + sun_light) * face_boost * ao_shade;
     if (in_emissive > 0.5) {

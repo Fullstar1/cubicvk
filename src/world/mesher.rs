@@ -93,7 +93,7 @@ pub(crate) const FACES: [FaceDef; 6] = [
 
 // Contact shading stays readable: seams between blocks darken by at most ~40%
 // instead of the old 54%, which read as an unnaturally black line.
-const AO_CURVE: [f32; 4] = [0.62, 0.78, 0.90, 1.0];
+const AO_CURVE: [f32; 4] = [0.80, 0.89, 0.95, 1.0];
 
 /// Direction of the sun (unit length): baked into every vertex as a shadow
 /// test toward this vector, and drawn as the sky billboard's anchor. The
@@ -130,7 +130,8 @@ where
     }
     let open = clearance as f32 / OPEN_STEPS as f32;
     // A sealed cell keeps only a faint floor so caves read as dark, not as a
-    // black void on unlit faces.
+    // black void on unlit faces. Shadowed faces keep at least half the light so
+    // a shadow grades instead of going black.
     let ambient = 0.06 + 0.94 * open.powf(1.3);
     if quality == 0 {
         return ambient.clamp(0.0, 1.0);
@@ -155,7 +156,7 @@ where
         if reaches(sun) {
             1.0
         } else {
-            0.35
+            0.5
         }
     } else {
         // Soft: sample a small cone around the sun so the shadow edge
@@ -176,7 +177,7 @@ where
                 lit += 1;
             }
         }
-        0.35 + 0.65 * lit as f32 / 5.0
+        0.5 + 0.5 * lit as f32 / 5.0
     };
     (ambient * sun_factor).clamp(0.0, 1.0)
 }
