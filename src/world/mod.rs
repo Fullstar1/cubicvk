@@ -225,6 +225,7 @@ impl CubicWorld {
         let ly = world_to_local_coord(pos.y);
         let lz = world_to_local_coord(pos.z);
 
+        let old_id = self.get_block(pos);
         let registry = Arc::clone(&self.registry);
         if !self
             .get_or_create(ccoord)
@@ -235,6 +236,24 @@ impl CubicWorld {
 
         let mut touched = Vec::with_capacity(8);
         self.mark_dirty(ccoord, flash, &mut touched);
+
+        // Light reaches further than faces do. The sky column of the edited
+        // cell falls through every chunk above and below it, and sideways
+        // bleed travels up to 15 blocks (-1 per level) - a whole chunk away.
+        // Every loaded chunk in the 3x3 column neighbourhood, at any height,
+        // must re-mesh or it keeps a stale baked light (a room that stayed
+        // lit until you touched a block over there).
+        if old_id != id {
+            let columns: Vec<IVec3> = self
+                .chunks
+                .keys()
+                .filter(|c| (c.x - ccoord.x).abs() <= 1 && (c.z - ccoord.z).abs() <= 1)
+                .copied()
+                .collect();
+            for coord in columns {
+                self.mark_dirty(coord, flash, &mut touched);
+            }
+        }
 
         let border = |local: usize| -> &'static [i32] {
             if local == 0 {
@@ -506,20 +525,52 @@ mod tests {
     }
 
     #[test]
-    fn editing_interior_block_only_dirties_one_cubic_chunk() {
+    fn editing_interior_block_dirties_its_chunk_and_the_light_neighbourhood() {
         let mut world = world();
         world.dirty.clear();
 
-        // Interior block (5, 5, 5) of cube (0, 0, 0)
+        // Interior block (5, 5, 5) of cube (0, 0, 0): no face neighbour is
+        // needed for geometry, but the sky column and sideways bleed make
+        // every loaded chunk within one chunk in x/z re-mesh too.
         let touched = world.set_block(IVec3::new(5, 5, 5), BlockId::Brick, true);
-        assert_eq!(touched, vec![IVec3::new(0, 0, 0)]);
-        assert_eq!(world.dirty.len(), 1);
+        assert_eq!(touched.first(), Some(&IVec3::new(0, 0, 0)));
         assert!(world.dirty.contains(&IVec3::new(0, 0, 0)));
+        for &coord in &touched {
+            assert!(
+                coord.x.abs() <= 1 && coord.z.abs() <= 1,
+                "light reaches at most one chunk sideways: {coord:?}"
+            );
+        }
 
         // Setting the same block again changes nothing.
         assert!(world
             .set_block(IVec3::new(5, 5, 5), BlockId::Brick, true)
             .is_empty());
+    }
+
+    #[test]
+    fn an_edit_marks_the_chunk_below_it_for_the_sky_column() {
+        // Regression: a ceiling edit inside chunk y=1 left the floor in chunk
+        // y=0 with its old baked light until you touched a block over there.
+        let mut world = world();
+        world.dirty.clear();
+        world.set_block(IVec3::new(5, 5, 5), BlockId::Stone, false);
+        world.set_block(IVec3::new(5, 20, 5), BlockId::Stone, false);
+        world.dirty.clear();
+
+        // Interior edit (local y=5, not on any chunk face) in chunk (0, 1, 0).
+        // The cell starts as open air above the terrain: build the "roof"
+        // first, then take it away, so the edit is a real id change.
+        world.set_block(IVec3::new(5, 21, 5), BlockId::Stone, false);
+        let touched = world.set_block(IVec3::new(5, 21, 5), BlockId::Air, false);
+        assert!(
+            touched.contains(&IVec3::new(0, 0, 0)),
+            "the chunk under the edited column must re-mesh: {touched:?}"
+        );
+        assert!(
+            touched.contains(&IVec3::new(0, 1, 0)),
+            "the edited chunk itself: {touched:?}"
+        );
     }
 
     #[test]
@@ -531,7 +582,11 @@ mod tests {
         let touched = world.set_block(IVec3::new(0, 5, 5), BlockId::Glass, true);
         assert_eq!(touched.first(), Some(&IVec3::new(0, 0, 0)));
         assert!(touched.contains(&IVec3::new(-1, 0, 0)));
-        assert_eq!(touched.len(), 2);
+        // The light neighbourhood may add more chunks, but never beyond
+        // one chunk sideways in x/z.
+        for &coord in &touched {
+            assert!(coord.x.abs() <= 1 && coord.z.abs() <= 1, "{coord:?}");
+        }
     }
 
     #[test]
