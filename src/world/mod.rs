@@ -559,6 +559,9 @@ mod tests {
         world.dirty.clear();
 
         // Interior edit (local y=5, not on any chunk face) in chunk (0, 1, 0).
+        // The cell starts as open air above the terrain: build the "roof"
+        // first, then take it away, so the edit is a real id change.
+        world.set_block(IVec3::new(5, 21, 5), BlockId::Stone, false);
         let touched = world.set_block(IVec3::new(5, 21, 5), BlockId::Air, false);
         assert!(
             touched.contains(&IVec3::new(0, 0, 0)),

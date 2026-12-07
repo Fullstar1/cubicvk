@@ -120,9 +120,9 @@ struct LightMap {
 
 impl LightMap {
     /// Cells per axis: `-16..=31`. A 16-cell halo on every side is the
-    /// reach of one light level (-1 per block), so sources beside the chunk
-    /// - a lamp in the neighbour, an opening at the left edge - enter the
-    /// flood instead of being silently ignored.
+    /// reach of one light level (-1 per block), so a source beside the
+    /// chunk (a lamp in the neighbour, an opening at the left edge)
+    /// enters the flood instead of being silently ignored.
     const SPAN: i32 = 48;
     /// Above-domain rows scanned for a roof (`32..=96`).
     const SKY_LOOKAHEAD: i32 = 64;
