@@ -110,8 +110,8 @@ struct BlockSpec {
     color: String,
     /// Accepted and ignored: procedural patterns are gone. Mod art ships as a
     /// `texture` PNG; without one the block renders in its flat `color`.
-    #[serde(default)]
-    pattern: Option<serde_json::Value>,
+    #[serde(default, rename = "pattern")]
+    _pattern: Option<serde_json::Value>,
     #[serde(default = "yes")]
     solid: bool,
     #[serde(default)]
