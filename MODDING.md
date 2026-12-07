@@ -126,7 +126,36 @@ their flat `color`; the base blocks ship theirs in `mods/cubicvk/`):
   accepted; palette and 16-bit PNGs are expanded/stripped automatically.
 - `texture` covers every face; `texture_top` / `texture_side` /
   `texture_bottom` override it per face. The same file used by several faces
-  or blocks is decoded once and shared.
+  or blocks is shared when the same composition is used.
+- `texture_tint_top`, `texture_tint_side`, `texture_tint_bottom` — optional
+  `#RRGGBB` multipliers for the respective base face texture. White keeps the
+  original RGB; alpha is unchanged. `color` remains the fallback flat colour
+  and does not tint PNGs.
+- `texture_overlay_top`, `texture_overlay_side`, `texture_overlay_bottom` —
+  optional PNGs composited over the corresponding base face using their alpha.
+  `texture_overlay_tint_top`, `texture_overlay_tint_side`, and
+  `texture_overlay_tint_bottom` multiply only the overlay RGB. A tint or overlay
+  requires a base texture on that face; an overlay tint also requires its overlay.
+  Tints and overlays cannot be used with `connect_group`.
+- Faces are composed once at startup, not drawn as coplanar layers. They appear
+  consistently in the world, hand and hotbar. Colors are fixed per block in
+  JSON; biome-based or runtime tint changes are not implemented. Identical
+  compositions share an array layer; different tints or overlays use separate
+  layers and count toward the 1024-layer limit.
+
+For example, the included grass uses:
+
+```json
+{
+  "texture_top": "grass_top.png",
+  "texture_tint_top": "#7fb238",
+  "texture_side": "grass_side.png",
+  "texture_overlay_side": "grass_side_overlay.png",
+  "texture_overlay_tint_side": "#7fb238",
+  "texture_bottom": "dirt.png"
+}
+```
+
 - `texture` may be combined with `connect_group`: the file becomes the block's
   own face, while the sixteen edge-frame variants stay engine-generated.
 - The pixels feed the LAN content hash: multiplayer peers need byte-identical
