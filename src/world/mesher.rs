@@ -1097,7 +1097,7 @@ mod tests {
     }
 
     #[test]
-    fn lone_slab_in_the_sky_stays_fully_lit() {
+    fn lone_slab_in_the_sky_is_lit_except_its_underside() {
         let registry = BlockRegistry::builtin();
         let mut chunk = CubicChunk::new_flat(IVec3::new(0, 2, 0)); // empty sky cube
         chunk.set(
@@ -1110,14 +1110,18 @@ mod tests {
         );
         let mesh = mesh_cubic_chunk(&registry, &chunk, |p| flat_terrain_block(p.y), |_| false);
         assert!(!mesh.opaque_vertices.is_empty(), "the slab must mesh");
-        assert!(
-            mesh.opaque_vertices.iter().all(|v| v.ao == 255),
-            "nothing occludes a lone slab, got {:?}",
-            mesh.opaque_vertices
-                .iter()
-                .map(|v| v.ao)
-                .collect::<Vec<_>>()
-        );
+        // Everything is open sky except the cell under the slab: the vertical
+        // shadow rule gives the underside zero while the rest stays full.
+        let mut undersides = 0;
+        for v in &mesh.opaque_vertices {
+            if v.packed_face == 1 {
+                assert_eq!(v.ao, 0, "the cell below the slab is in vertical shadow");
+                undersides += 1;
+            } else {
+                assert_eq!(v.ao, 255, "open sky lights every other face");
+            }
+        }
+        assert_eq!(undersides, 4, "exactly the bottom face is shadowed");
     }
 
     #[test]
